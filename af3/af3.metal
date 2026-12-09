@@ -1745,6 +1745,7 @@ static void af3_rotation_from_h(thread const float* h, thread float* r) {
   r[3] = 2.f * (qy * qx + q0 * qz); r[4] = q0 * q0 - qx * qx + qy * qy - qz * qz; r[5] = 2.f * (qy * qz - q0 * qx);
   r[6] = 2.f * (qz * qx - q0 * qy); r[7] = 2.f * (qz * qy + q0 * qx); r[8] = q0 * q0 - qx * qx - qy * qy + qz * qz;
 }
+[[max_total_threads_per_threadgroup(1024)]]
 kernel void af3_rigid_align(constant RigidAlignArgs& a [[buffer(0)]], uint3 tg [[threadgroup_position_in_grid]],
                             uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]]) {
