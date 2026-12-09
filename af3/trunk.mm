@@ -288,6 +288,20 @@ static void embed(Trunk& t) {
                         pairs, (uint)C, 0});
   // ...and boltz2's: a job's pocket and contact constraints, each pair's term less the unspecified constant just added
   if (types) addBoltz2Constraints(t.pair, pairs, C, E);
+  // ...and helico's contact map: pair[i][j] += contact_conditioning[state[i][j]] (0 unknown, 1 no contact, 2 contact; a
+  // bias-free 3 -> C_z linear on its one-hot, so a row lookup). With no map nothing is added, as Helico's
+  // fold(contacts=None). The batch's own copy is the index - no table cached across a resident server's jobs
+  // (constraintTableFor keys on an address). UNBUILT (dev/HELICO.md); colabfold-cuda's trunk.cuh helicoContacts
+  {
+    const bool table = hasW(E + "helicoContact");
+    if (table && !flag("trunk.dialect.msaFree"))
+      die("these weights are Helico's (contact_conditioning) and the input was featurised for another model: fold them as --model=helico");
+    if (M.has("batch.contactState")) {
+      if (!table || lenW(E + "helicoContact") != (size_t)3 * C)
+        die("the input carries a contact map and these weights have no 3 x %d contact table (Helico's)", C);
+      addConstraintRows(t.pair, M.f("batch.contactState"), W(E + "helicoContact"), pairs, 0, C, C, 0);
+    }
+  }
   releaseScratch({"emb.prevln"});
   auto buildSingle = [&]() {      // the single: target_feat projected, plus the recycled single's (chai's first: s_init's)
     if (!flag("trunk.dialect.pairInitFromSingle")) lin(tfh, E + "singleActivations", t.single, np, t.F, t.Cs);
@@ -707,6 +721,9 @@ void runTrunk(Trunk& t) {
   embed(t);
   if (reclaim) releaseScratch({"emb."});
   int msaBlocks = 0; while (M.has("trunk.msaBlocks." + num(msaBlocks) + ".pairChannels")) ++msaBlocks;
+  // helico (msaFree) was trained with no MSA module: its blob carries the module's untrained initialisation, which no
+  // pass may run (Helico's model/helico.py: `if self.config.use_msa: z = self.msa_module(...)`)
+  if (flag("trunk.dialect.msaFree")) msaBlocks = 0;
   float* zIn = nullptr;
   if (flag("trunk.dialect.msaDoubleAddPair")) {     // boltz2 adds the pre-MSA pair back
     zIn = scratch<float>("trunk.zBeforeMsa", pairs * t.C);

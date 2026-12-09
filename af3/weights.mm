@@ -50,7 +50,7 @@ static void blockWeights(const std::string& pre, bool foldParallel) {
     const half* tw = triGateWeight(d, C);
     retire({d + ".projection", d + ".gate"});
     if (foldParallel) {
-      foldNorm("tg:" + d, tw, C, 4 * C, d + ".leftNormInput", nullptr, true);
+      foldNorm("tg:" + d, tw, C, 4 * triHidden(d, C), d + ".leftNormInput", nullptr, true);
       foldNorm("gl:" + d, Wh(d + ".gatingLinear"), C, C, d + ".leftNormInput", nullptr);
     }
   }

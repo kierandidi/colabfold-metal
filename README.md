@@ -15,7 +15,7 @@ the arithmetic chosen for Apple's GPUs rather than translated from CUDA.
 
 | Command | What it runs | Source |
 |---|---|---|
-| `./cf-af3` | AlphaFold 3 and eight models built on it: Boltz-2, Chai-1 (with its ESM2 3B), Protenix-2, IntelliFold-2, RoseTTAFold3, OpenDDE, OpenBind-0, Mol-1 | `af3/` |
+| `./cf-af3` | AlphaFold 3 and the models built on it: Boltz-2, Chai-1 (with its ESM2 3B), Protenix-2, IntelliFold-2, RoseTTAFold3, OpenDDE, OpenDDE-v2, OpenBind-0, Mol-1, Helico (contact-conditioned: `--contacts=`) | `af3/` |
 | `./cf-af2` | AlphaFold 2: the five monomer models and the five multimer models | `af2/` |
 | `./cf-ef2` | ESMFold2: a fold from the sequence alone, no alignment | `ef2/` |
 | `./cf-bioemu2` | BioEmu2: an ensemble of structures rather than one | `bioemu2/` |

@@ -56,6 +56,9 @@ static void adaCond(const float* cond, size_t rows, int C, int condC, const std:
   ln(cond, cn, rows, condC, w + "SingleCondLayerNormScale", "");
   lin(cn, w + "SingleCondScaleWeights", sc, rows, condC, C, 0.f, W(w + "SingleCondScaleBias"));
   lin(cn, w + "SingleCondBias", sh, rows, condC, C);
+  // helico: the shift's own bias - its norm_s carries a bias whose shift half folds into nothing else (UNBUILT,
+  // dev/HELICO.md; colabfold-cuda's atom.cuh adaCond)
+  if (hasW(w + "SingleCondShift")) addBias(sh, W(w + "SingleCondShift"), rows, C);
 }
 AtomBlockCache prepareAtomBlock(const std::string& B, const float* qCond, size_t qRows, int C, float* pairLogits) {
   AtomBlockCache c{};

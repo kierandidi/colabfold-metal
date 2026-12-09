@@ -11,6 +11,7 @@ version for an agent working here.
 | [`METAL.md`](METAL.md) | The full record: the layout, the website through `localfold serve`, the gates and their numbers, how fast, memory, the traps that each cost time, what is next, and whether every capability is ported |
 | [`DEEP-MSA.md`](DEEP-MSA.md) | The handoff for the row-blocked MSA path (Protenix-2, Mol-1 and Chai-1 reading past 1,024 rows), the fit check that counts those rows, and `die()` ending a served job: written on the A100 box, then built and checked on an M2 (2026-12-08: its log) - what was compared and measured, with CUDA's numbers |
 | [`OPENDDE-V2.md`](OPENDDE-V2.md) | The handoff for OpenDDE-v2 (cpp/ to 0356327, the move CUDA made with no port-code change) and ESMFold2.1 fetched as int8, on branch `opendde-v2`: unbuilt on the A100 box - what changed, what to run on a Mac, the A100's numbers, and a log for the result |
+| [`HELICO.md`](HELICO.md) | The handoff for Helico (cpp/ to f7a6a02; the template triangle's hidden width, the contact table, the AdaLN shift bias, no MSA module), on branch `helico`: unbuilt on the GH200 box - what changed, what to run on a Mac, CUDA's numbers, what to watch, and a log for the result |
 | [`EF2-BLOBS.md`](EF2-BLOBS.md) | The handoff for reading biohub's released ESMFold2 and ESMFold2-Fast straight from af3-any-model's blobs (`--model=ef2`, `--model=ef2-fast`): what changed and how to check it on a Mac |
 | [`../fixtures/af3-jobs/README.md`](../fixtures/af3-jobs/README.md) | Where AlphaFold 3's own example jobs, which the AF3 gate folds, come from |
 

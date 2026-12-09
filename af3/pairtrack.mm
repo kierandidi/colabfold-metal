@@ -22,11 +22,21 @@ half* biasLayout(const float* raw, const std::string& name, int n, int heads, in
 }
 
 // ---------------------------------------------------------------- triangle multiplication
+// the triangle's hidden width H: the projection's 2H columns over two - C in every model but one, Protenix v1's
+// (Helico's) template stack, 128 wide on a 64-channel pair (a retired tensor keeps its length, so this reads after
+// prepareWeights has given the projection back)
+int triHidden(const std::string& pre, int C) {
+  const size_t w = lenW(pre + ".projection");
+  if (w == 0 || w % (2 * (size_t)C)) die("%s.projection has %zu elements, not C %d x 2H", pre.c_str(), w, C);
+  return (int)(w / (2 * (size_t)C));
+}
+// (af3_trigate_weight takes the input width as `rows` and the hidden width as `C`; at H == C this is the weight it was)
 const half* triGateWeight(const std::string& pre, int C) {
-  const bool q = triQuartersApply(C);
-  return M.derived<half>((q ? "trigateQ:" : "trigate:") + pre, (size_t)C * 4 * C, [&](half* out) {
-    run1d("af3_trigate_weight", (C & 1) ? (size_t)C * 4 * C : (size_t)C * C,
-          TriGateWArgs{Wh(pre + ".projection"), Wh(pre + ".gate"), out, 0, (uint)C, (uint)C, q ? 1u : 0u, 0});
+  const int H = triHidden(pre, C);
+  const bool q = triQuartersApply(H);
+  return M.derived<half>((q ? "trigateQ:" : "trigate:") + pre, (size_t)C * 4 * H, [&](half* out) {
+    run1d("af3_trigate_weight", (H & 1) ? (size_t)C * 4 * H : (size_t)C * H,
+          TriGateWArgs{Wh(pre + ".projection"), Wh(pre + ".gate"), out, 0, (uint)C, (uint)H, q ? 1u : 0u, 0});
   });
 }
 // LN -> one GEMM gating a and b into channel-major padded planes (gemmTriGate; AF3 interleaves a and b by channel) ->
@@ -94,9 +104,30 @@ static half* lnTarget(size_t P, int C, const half* inUse) {
   half* x1 = scratch<half>("pr.x", P * C);
   return inUse == x1 ? scratch<half>("pr.x2", P * C) : x1;
 }
+// helico (Protenix v1's template stack): a triangle H wide on a C-channel pair, H != C. gemmGatedAddDual takes ONE input
+// width for its gate and its value, so the output projection (H -> C) runs on its own and gemmGatedAdd gates it into the
+// pair - rfd4p's unfused tail. The planes, the contraction and the centre norm are at H; no LayerNorm is emitted for the
+// next update (it takes its own). UNBUILT (dev/HELICO.md): the CUDA port's same form is exact against Helico
+template <class T>
+static void triangleWide(T* pair, const Masks& m, int n, int C, int H, const std::string& pre, bool outgoing, bool divide) {
+  if (sharedNorm(pair)) die("%s: a triangle %d wide on a %d-channel pair has no parallel (chai-1) form", pre.c_str(), H, C);
+  size_t P = (size_t)n * n;
+  int np = round8(n); size_t plane = (size_t)np * np;
+  half* xn = pairLn(pair, P, C, pre + ".leftNormInput");
+  void* big = bigBuffer(triBytes(H, np));
+  half* a = triPlanes(big, n, H, np);
+  gemmTriGate(xn, triGateWeight(pre, C), m.pair, a, a + plane, 0, P, H, 2 * plane, n, np, nullptr, triQuartersApply(H), C);
+  TriMid mid = triContract(big, n, H, outgoing, divide ? 1.f / n : 1.f, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                           halfProductScale() ? nullptr : scratch<half>("pr.h1", P * H),
+                           outgoing ? "triangle out contraction" : "triangle in contraction");
+  half* v = scratch<half>("pr.wideV", P * C);
+  linH(mid.cn, pre + ".outputProjection", v, P, H, C);
+  gemmGatedAdd(xn, Wh(pre + ".gatingLinear"), v, pair, P, C, C);
+}
 template <class T>
 static void triangleT(T* pair, const Masks& m, int n, int C, const std::string& pre, bool outgoing, bool divide,
                       const std::string& nextNorm) {
+  if (const int H = triHidden(pre, C); H != C) { triangleWide(pair, m, n, C, H, pre, outgoing, divide); return; }
   size_t P = (size_t)n * n;
   int np = round8(n); size_t plane = (size_t)np * np;
   const half* xs = sharedNorm(pair);

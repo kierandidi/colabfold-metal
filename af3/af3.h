@@ -71,6 +71,7 @@ half* pairLn(const float* pair, size_t P, int C, const std::string& norm, const 
 half* pairLn(const half* pair, size_t P, int C, const std::string& norm, const std::string& nextNorm = "");
 void triangle(float* pair, const Masks& m, int n, int C, const std::string& pre, bool outgoing, bool divide,
               const std::string& nextNorm = "");
+int triHidden(const std::string& pre, int C);                   // the triangle's hidden width (C but for helico's template stack)
 const half* triGateWeight(const std::string& pre, int C);     // the projection and gate as gemmTriGate's one weight
 void gridAttention(float* pair, const Masks& m, int n, int C, const std::string& pre, bool tr, bool swap,
                    bool untransposed = false, const std::string& nextNorm = "");

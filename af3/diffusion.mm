@@ -217,7 +217,13 @@ void transformerWeights() {
         if (ADA_RAW) {      // chai: the scale's + 1 as its bias
           std::vector<float> ones((size_t)C, 1.f);
           upload(out + b * 4 * C + slot * 2 * C, ones.data(), (size_t)C * 4);
-        } else copy(out + b * 4 * C + slot * 2 * C, W(blockName(b) + (slot ? ".ffw" : ".") + "SingleCondScaleBias"), (size_t)C * 4);
+        } else {
+          const std::string pre = blockName(b) + (slot ? ".ffw" : ".");
+          copy(out + b * 4 * C + slot * 2 * C, W(pre + "SingleCondScaleBias"), (size_t)C * 4);
+          // ...and the shift's bias beside it, where a model has one (helico: its norm_s bias's shift half, a constant;
+          // zero for every other model, which alloc's zero fill already gives). UNBUILT (dev/HELICO.md)
+          if (hasW(pre + "SingleCondShift")) copy(out + b * 4 * C + slot * 2 * C + C, W(pre + "SingleCondShift"), (size_t)C * 4);
+        }
   });
   D.bRaw = M.derived<float>("difftx.bRaw", D.ldr, [&](float* out) {
     for (int b = 0; b < D.nblocks; ++b)
