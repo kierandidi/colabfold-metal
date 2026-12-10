@@ -261,8 +261,12 @@ ConfidenceOut confidenceHead(Trunk& t, const float* pseudoBeta, bool lastSample)
   if (np > (size_t)n) fill(sln + (size_t)n * Cs, 0, (np - n) * Cs * sizeof(half));
   if (hasW(P + ".plddtLnScale")) ln(single, sln, n, Cs, P + ".plddtLnScale", P + ".plddtLnOffset");
   else toHalf(single, sln, (size_t)n * Cs);
-  float* pl = scratch<float>("conf.plddtLogits", np * dense * PB);
-  if (flag("trunk.dialect.chaiConfidence")) {
+  // the head's slots: 24 a token (boltz2's modified residues wider than that under --wide-tokens - colabfold-cuda dba764d -
+  // take the token's pLDDT in every slot, below); chai-1's gathers every dense slot by name
+  const bool chaiPlddt = flag("trunk.dialect.chaiConfidence");
+  const int hd = chaiPlddt ? dense : std::min(dense, 24);
+  float* pl = scratch<float>("conf.plddtLogits", np * hd * PB);
+  if (chaiPlddt) {
     // chai-1 predicts pLDDT over the 37 ATOM37 slots and gathers each dense slot's by its atom NAME (no match: slot 0)
     static const char* ATOM37[37] = {"N", "CA", "C", "CB", "O", "CG", "CG1", "CG2", "OG", "OG1", "SG", "CD", "CD1", "CD2", "ND1", "ND2",
       "OD1", "OD2", "SD", "CE", "CE1", "CE2", "CE3", "NE", "NE1", "NE2", "OE1", "OE2", "CH2", "NH1", "NH2", "OH", "CZ", "CZ2", "CZ3",
@@ -283,10 +287,15 @@ ConfidenceOut confidenceHead(Trunk& t, const float* pseudoBeta, bool lastSample)
     float* p37 = scratch<float>("conf.plddt37", np * 37 * PB);
     lin(sln, P + ".plddtLogits", p37, np, Cs, 37 * PB);
     run1d("af3_plddt37", (size_t)n * dense * PB, Plddt37Args{p37, dIdx, pl, (uint)n, (uint)dense, (uint)PB, 0});
-  } else lin(sln, P + ".plddtLogits", pl, np, Cs, dense * PB);
-  float* plddt = scratch<float>("conf.plddt", (size_t)n * dense);
-  run1d("af3_expectation", (size_t)n * dense, ExpectationArgs{pl, plddt, nullptr, dpc, nullptr, nullptr, (u64)n * dense, (uint)PB, 0, 100.f, 0});
-  out.plddt = download(plddt, (size_t)n * dense);
+  } else lin(sln, P + ".plddtLogits", pl, np, Cs, hd * PB);
+  float* plddt = scratch<float>("conf.plddt", (size_t)n * hd);
+  run1d("af3_expectation", (size_t)n * hd, ExpectationArgs{pl, plddt, nullptr, dpc, nullptr, nullptr, (u64)n * hd, (uint)PB, 0, 100.f, 0});
+  out.plddt = download(plddt, (size_t)n * hd);
+  if (hd < dense) {           // (boltz2's large modified residues; its pLDDT is the token's, the same in every slot)
+    std::vector<float> wide((size_t)n * dense);
+    for (size_t a = 0; a < wide.size(); ++a) wide[a] = out.plddt[a / dense * hd];
+    out.plddt.swap(wide);
+  }
   if (flag("trunk.dialect.perAtomHeadsByRank")) {   // (each atom's by its rank among the token's real atoms: cuda/af3)
     const int* chars = M.hostI("batch.refAtomNameChars");
     std::vector<float> ranked(out.plddt.size());

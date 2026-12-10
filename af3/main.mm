@@ -532,6 +532,9 @@ int main(int argc, char** argv) {
   if (argc == 2 && !strcmp(argv[1], "--specs-name")) { printf("%s\n", specsName("af3").c_str()); return 0; }
   // (before the standalone path fetches its weights: a model this port cannot fold is refused up front)
   for (int i = 1; i < argc; ++i) if (!strncmp(argv[i], "--model=", 8) && helicoRefused(argv[i] + 8)) return 1;
+  // boltz2's modified residues of over 24 atoms keep every atom (the featuriser's --wide-tokens, colabfold-cuda dba764d):
+  // everything here sized by batch.dense takes a wider token, and the pLDDT head's 24 slots are spread (confidence.mm)
+  lf::standalone::WIDE_TOKENS = true;
   if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) return lf::standalone::main("af3", argc, argv, foldMain);
   return foldMain(argc, argv);
 }
