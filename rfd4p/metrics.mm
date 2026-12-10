@@ -56,7 +56,15 @@ bool writeMetrics(const MetricsRun& run, const Design& d, int n, bool* pass) {
   in.tokMol = ints("g/mTokMol", (size_t)n * 2);
   in.inAtom = ints("g/mInAtom", M.len("g/mInAtom"));
   if (M.has("g/mInBonds") && M.len("g/mInBonds") > 0) in.inBonds = ints("g/mInBonds", M.len("g/mInBonds"));
-  in.condCoord = M.has("g/condCoord") ? M.hostF("g/condCoord") : nullptr;
+  // 🔴 C_CRD IN THE RECORDS' FRAME (colabfold-cuda 15055f6): the featuriser centred it, and `alignToInputFrame` moved the
+  // design back out by meta/centerShift (output.mm) - left centred, a target held by C_CRD alone gave --refold=af2 a
+  // template whose side chains sat ~50 A from its backbone
+  const double centerShift[3] = {M.meta("meta/centerShift0", 0.0), M.meta("meta/centerShift1", 0.0),
+                                M.meta("meta/centerShift2", 0.0)};
+  std::vector<float> condCoordIn;
+  if (M.has("g/condCoord")) condCoordIn.assign(M.hostF("g/condCoord"), M.hostF("g/condCoord") + (size_t)n * 111);
+  for (size_t k = 0; k < condCoordIn.size(); ++k) condCoordIn[k] = (float)(condCoordIn[k] + centerShift[k % 3]);
+  in.condCoord = condCoordIn.empty() ? nullptr : condCoordIn.data();
   in.condIntCrd = M.has("g/condIntCrd") ? M.hostF("g/condIntCrd") : nullptr;
   in.coordGroup = M.has("g/coordGroup") ? M.hostI("g/coordGroup") : nullptr;
   in.resName = ints("g/outResName", (size_t)n * 2);
