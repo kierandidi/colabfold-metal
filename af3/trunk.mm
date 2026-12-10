@@ -816,8 +816,12 @@ static float contactAngstroms(int a, int b) {
 }
 static const int* contactBins(int n, int bins) {
   const int CLASSES = 23;
+  // AF3's distogram breaks, as float32 - and OpenDDE's (v1 and v2), which run from 2.25 to 25.75 A
+  // (opendde 1.1.1 config/model_base.py:255; colabfold-cuda 6c99cc1): AF3's range put the 8 A cut near 9 there
+  const bool dde = flag("trunk.dialect.structuralTokens");
+  const double first = dde ? 2.25 : 2.3125, last = dde ? 25.75 : 21.6875;
   std::vector<float> breaks(bins - 1);
-  for (int i = 0; i < bins - 1; ++i) breaks[i] = (float)(2.3125 + (21.6875 - 2.3125) * i / (double)(bins - 2));
+  for (int i = 0; i < bins - 1; ++i) breaks[i] = (float)(first + (last - first) * i / (double)(bins - 2));
   double spacing = (double)breaks[bins - 2] - (double)breaks[bins - 3];
   auto top = [&](int bin) { return bin < bins - 1 ? (double)breaks[bin] : (double)breaks[bins - 2] + spacing; };
   std::vector<int> table(CLASSES * CLASSES);
