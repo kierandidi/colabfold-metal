@@ -389,6 +389,15 @@ int foldInput(const std::string& dir, Options o) {
 }
 }  // namespace
 
+// Helico (colabfold-cpp f7a6a02: a protenix2 variant read with a contact map) is a model cpp/featurise now names and
+// this port has not ported - its contact table into z_init, the adaptive LayerNorm's shift biases, the MSA stack skipped
+// (colabfold-cuda 0f6075f) - so it is refused by name rather than folded without them
+static bool helicoRefused(const std::string& family) {
+  if (family != "helico") return false;
+  fprintf(stderr, "helico is not ported to Metal (its contact conditioning is colabfold-cuda's alone): fold it with cf-af3 on CUDA\n");
+  return true;
+}
+
 // --defaults: cpp/featurise/run_defaults.h - each model's own package's recycles, samples and steps where unset
 static bool applyRunDefaults(const std::string& family, bool setR, bool setS, bool setSteps, Options& o) {
   lf::RunDefaults d;
@@ -451,6 +460,7 @@ int foldMain(int argc, char** argv) {
     else { fprintf(stderr, "unknown flag %s\n", a); return 1; }
   }
   if (bundleDir.empty() || family.empty()) { fprintf(stderr, "--bundle=<dir> --family=<model>\n"); return 1; }
+  if (helicoRefused(family)) return 1;
   if (af3Defaults && modelDefaults) { fprintf(stderr, "--af3-defaults and --defaults are two settings: give one\n"); return 1; }
   if (af3Defaults) { if (!setR) o.recycles = 10; if (!setS) o.samples = 5; }
   if (modelDefaults && !applyRunDefaults(family, setR, setS, setSteps, o)) return 1;
@@ -520,6 +530,8 @@ int foldMain(int argc, char** argv) {
 
 int main(int argc, char** argv) {
   if (argc == 2 && !strcmp(argv[1], "--specs-name")) { printf("%s\n", specsName("af3").c_str()); return 0; }
+  // (before the standalone path fetches its weights: a model this port cannot fold is refused up front)
+  for (int i = 1; i < argc; ++i) if (!strncmp(argv[i], "--model=", 8) && helicoRefused(argv[i] + 8)) return 1;
   if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) return lf::standalone::main("af3", argc, argv, foldMain);
   return foldMain(argc, argv);
 }
