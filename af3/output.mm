@@ -92,7 +92,8 @@ void writeConfidences(const std::string& pdbPath, const std::vector<size_t>& ord
                       double iptm, double ranking, double meanPlddt, bool hasClashed, double fractionDisorder) {
   std::string stem = pdbPath.size() > 4 && (pdbPath.substr(pdbPath.size() - 4) == ".pdb" || pdbPath.substr(pdbPath.size() - 4) == ".cif")
     ? pdbPath.substr(0, pdbPath.size() - 4) : pdbPath;
-  const int* asym = M.i("batch.asymId"); const int* res = M.i("batch.residueIndex");
+  // (the chains as written: rf3's batch.asymId holds its model units, a ligand-bonded residue in the ligand's - d58f7b9)
+  const int* asym = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId"); const int* res = M.i("batch.residueIndex");
   const float* seq = M.f("batch.seqMask");
   auto chainId = [](int a) {
     std::string id; for (a = a - 1; ; a = a / 26 - 1) { id.insert(id.begin(), (char)('A' + a % 26)); if (a < 26) break; }

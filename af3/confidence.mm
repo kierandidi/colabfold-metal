@@ -232,7 +232,10 @@ ConfidenceOut confidenceHead(Trunk& t, const float* pseudoBeta, bool lastSample)
     std::vector<float> chainTerm, others;
     {
       const std::vector<float> lg = download(logits, (size_t)pairs * NB);
-      chainTerm = interfaceTmTerm(lg.data(), n, NB, centres.data(), asymH, seq.data(), asymH, seq.data(), n);
+      // (the chain-level scores' chains are the WRITTEN ones, batch.outputAsymId: rf3 groups a ligand-bonded residue into
+      // the ligand's unit in batch.asymId, and its d0 must count it in its own chain - colabfold-cuda d58f7b9)
+      const int* outAsym = M.has("batch.outputAsymId") ? M.hostI("batch.outputAsymId") : asymH;
+      chainTerm = interfaceTmTerm(lg.data(), n, NB, centres.data(), outAsym, seq.data(), outAsym, seq.data(), n);
       // 🔴 CHAI-1's ipTM TAKES d0 FROM THE TOKENS OUTSIDE THE ANCHOR'S CHAIN (chai_lab 0.6.1 ranking/ptm.py:50,111), not
       // from every token as AlphaFold 3's does - a port keeps its vendor's two global numbers (ptm.h; colabfold-cuda
       // cf01221). A protein with one ion read 0.69 where chai-lab reads 0.04. The chain-level scores keep AF3's
