@@ -501,8 +501,9 @@ std::vector<std::string> npzShards(const std::string& npz) {
   return {shard};
 }
 // every tensor of a decompressed blob - and of a companion *.lm.npz beside it - as a source: float32, float16, bfloat16, or
-// int8 with its float32 scales
-std::map<std::string, Src> blobSources(const std::string& blob) {
+// int8 with its float32 scales. `convention`: af3-any-model's `__meta__/__convention__` record, 0 where there is none -
+// read by its dtype (one int32; anything else is refused rather than reinterpreted: colabfold-cuda 156cde6)
+std::map<std::string, Src> blobSources(const std::string& blob, int32_t* convention = nullptr) {
   struct Rec { std::string dtype; std::vector<long long> shape; size_t offset, bytes; std::string file; };
   std::map<std::string, Rec> recs;
   std::vector<std::string> shards = blobShards(blob);
@@ -529,6 +530,15 @@ std::map<std::string, Src> blobSources(const std::string& blob) {
         die("%s: a truncated record", shard.c_str());
       at += 20 + h[0] + h[1] + h[2] + 4 * (size_t)h[3];
       recs[scope + "/" + name] = {dtype, std::vector<long long>(shape.begin(), shape.end()), at, (size_t)(uint32_t)h[4], shard};
+      if (scope == "__meta__" && name == "__convention__") {
+        size_t count = 1; for (int32_t d : shape) count *= (size_t)d;
+        if (dtype != "int32" || count != 1 || (uint32_t)h[4] != 4)
+          die("%s: __meta__/__convention__ is %s with %zu element(s) in %u bytes, not one int32", shard.c_str(), dtype.c_str(),
+              count, (unsigned)(uint32_t)h[4]);
+        int32_t v = 0;
+        if (fread(&v, 4, 1, f) != 1) die("%s: a truncated record", shard.c_str());
+        if (convention) *convention = v;
+      }
       at += (size_t)(uint32_t)h[4];
       fseek(f, (long)at, SEEK_SET);
     }
@@ -558,11 +568,12 @@ std::map<std::string, Src> blobSources(const std::string& blob) {
   return out;
 }
 
-std::map<std::string, Src> sources(const std::string& dir, const std::string& deltaDir, std::map<std::string, double>* meta) {
+std::map<std::string, Src> sources(const std::string& dir, const std::string& deltaDir, std::map<std::string, double>* meta,
+                                   int32_t* convention = nullptr) {
   std::string blob = findBlob(dir);
   if (!blob.empty()) {
     if (!deltaDir.empty()) die("a delta over an af3-any-model blob");
-    return blobSources(blob);
+    return blobSources(blob, convention);
   }
   Json m = readJson(dir + "/manifest.json");
   if (meta)
@@ -640,9 +651,16 @@ void Model::loadBlobResident(const std::string& dir, const std::string& prefix, 
   }
   loadBundleWalk(dir, lines);
 }
-std::map<std::string, std::vector<long long>> Model::bundleShapes(const std::string& dir, const std::string& deltaDir) {
+std::map<std::string, std::vector<long long>> Model::bundleShapes(const std::string& dir, const std::string& deltaDir, bool forWalk) {
   std::map<std::string, std::vector<long long>> out;
-  for (auto& [n, s] : sources(dir, deltaDir, nullptr)) out[n] = s.shape;
+  int32_t convention = 0;
+  for (auto& [n, s] : sources(dir, deltaDir, nullptr, &convention)) out[n] = s.shape;
+  // 🔴 THE CONVENTION RECORD NAMED TO A WEIGHT WALK (colabfold-cuda a661091): af3_weights.h reads its presence as a blob
+  // converted at af3-any-model's convention 3 or later, whose chai-1 confidence single->pair halves are stored straight,
+  // and its absence as an older blob's crossed halves. blobSources leaves every __meta__ record out, so the walk saw
+  // none and "uncrossed" any blob stamped 3 or later - its two projections swapped (on CUDA, PAE up to 0.3 A against
+  // the same weights stored with no record)
+  if (forWalk && convention >= 3) out["__meta__/__convention__"] = {1};
   return out;
 }
 

@@ -467,7 +467,7 @@ int foldMain(int argc, char** argv) {
   double t0 = now();
   setSource("af3", PORT_SOURCE);
   {   // the bundle read as published, through the family's weight walk
-    lf::weights::Shapes S; S.shape = Model::bundleShapes(bundleDir);
+    lf::weights::Shapes S; S.shape = Model::bundleShapes(bundleDir, "", true);
     std::vector<std::string> lines = lf::weights::af3WeightLines(family, S);
     M.loadBundleWalk(bundleDir, lines, "", halfWeight, derivedSource);
   }
