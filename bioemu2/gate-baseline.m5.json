@@ -1,0 +1,34 @@
+{
+ "6mrr": {
+  "best": 1.547,
+  "caca": 3.837,
+  "mean": 1.588,
+  "ms": 9150.8,
+  "rmsd": 1.547
+ },
+ "6mrr-equilibrium": {
+  "best": 1.299,
+  "caca": 3.85,
+  "mean": 1.601,
+  "ms": 8385.7,
+  "rmsd": 1.299
+ },
+ "6mrr-gol-sep": {
+  "best": 2.607,
+  "caca": 3.791,
+  "ligand": 0.068,
+  "mean": 3.203,
+  "ms": 10090.1,
+  "rmsd": 3.581
+ },
+ "6mrr-propagation": {
+  "caca": 3.861,
+  "frames": 10,
+  "ms": 16876.6,
+  "step1": 0.734
+ },
+ "rna-dna": {
+  "ms": 4809.8,
+  "nucleic": 0.036
+ }
+}

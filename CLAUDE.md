@@ -33,8 +33,16 @@ python3 af3/gate.py       # colabfold-cuda's AF3 cases and two of Chai-1's, this
 python3 af2/gate.py       # the same file as colabfold-cuda's: on a Mac it folds ./cf-af2 against this chip's baseline
 python3 ef2/gate.py
 python3 rfd4p/gate.py     # the same file as colabfold-cuda's; no Mac baseline yet: its first run is NEW, --write records it
+python3 bioemu2/gate.py   # colabfold-cuda's folds and served arms (not its oracle arm: hand-made dumps), this chip's baseline
 python3 bench/gate.py     # the GEMM's speed, this chip's own times
 ```
+
+🔴 **`af3/gate.py`'s nine `af3-*` cases fold the website's int5 bundle, `model-af3-int5/` in this checkout** - link
+LocalFold's (no DeepMind terms are involved), or they fail "holds no *.bin.zst". The A100's figures beside them are
+colabfold-cuda's `--model=af3`, the af3-any-model blob, so they are not the same weights: the kitchen sink reads 68-73
+here over six seeds against the A100's 83.1, and 80.1 / 80.5 through the blob on an M5 (2026-12-09). The int5 bundle
+costs that job ~10 pLDDT since colabfold-cpp 19a41a1's conformer augmentation (before it, int5 read 74.9 here and the
+blob 69.5 there) - a property of the bundle, which the page folds too, not of this port.
 
 A baseline is one chip's (`<port>/gate-baseline.<chip>.json`, gate_baseline.py); one with none of its own is held
 to its generation's, else the M2's. `--write` re-records after a deliberate change - only then.
