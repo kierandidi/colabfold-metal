@@ -46,11 +46,17 @@ inline void addBoltz2Constraints(float* pair, size_t pairs, int C, const std::st
   const float *fw = M.f(pre + "contactFourierWeights"), *fb = M.f(pre + "contactFourierBias");
   const float *ew = M.f(pre + "contactEncoderWeights"), *eb = M.f(pre + "contactEncoderBias");
   const float *un = M.f(pre + "contactEncodingUnspecified"), *us = M.f(pre + "contactEncodingUnselected");
+  (void)fw; (void)fb; (void)ew; (void)eb; (void)un; (void)us;   // (read either way: the never-read list)
   const float *index = nullptr, *table = nullptr;
   if (!constraintTableFor(pre, "batch.contactConditioning", [&] {
+        // (the table is built on the HOST: M.f is a GPU address, which the host faults on - M.hostF maps it)
+        const float* hun = M.hostF(pre + "contactEncodingUnspecified");
         lf::ContactTable t = lf::boltz2ContactTable(constraintHostCopy("batch.contactConditioning"),
-                                                    constraintHostCopy("batch.contactThreshold"), fw, fb, ew, eb, un, us, C);
-        for (int r = 0; r < t.entries; ++r) for (int c = 0; c < C; ++c) t.table[(size_t)r * C + c] -= un[c];
+                                                    constraintHostCopy("batch.contactThreshold"),
+                                                    M.hostF(pre + "contactFourierWeights"), M.hostF(pre + "contactFourierBias"),
+                                                    M.hostF(pre + "contactEncoderWeights"), M.hostF(pre + "contactEncoderBias"),
+                                                    hun, M.hostF(pre + "contactEncodingUnselected"), C);
+        for (int r = 0; r < t.entries; ++r) for (int c = 0; c < C; ++c) t.table[(size_t)r * C + c] -= hun[c];
         return t;
       }, &index, &table)) return;
   addConstraintRows(pair, index, table, pairs, 0, C, C, 0);
@@ -65,7 +71,7 @@ inline void addChai1Constraints(float* out, size_t rows, size_t p0, int C, int s
   const float *index = nullptr, *table = nullptr;
   if (!constraintTableFor(site, "batch.tokenDistanceRestraint", [&] {
         return lf::chai1RestraintTable(constraintHostCopy("batch.tokenDistanceRestraint"),
-                                       constraintHostCopy("batch.tokenPairPocketRestraint"), M.f(key) + (size_t)first * C, C);
+                                       constraintHostCopy("batch.tokenPairPocketRestraint"), M.hostF(key) + (size_t)first * C, C);   // (host: M.hostF, not M.f)
       }, &index, &table)) return;
   addConstraintRows(out, index, table, rows, p0, C, stride, offset);
 }

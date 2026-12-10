@@ -92,3 +92,50 @@ Everything else should hold its baseline. Seeds below 2^32 are untouched by `df3
 - **`--relax` refusal of X** (in 7a005b5): Metal's af2 has no `--relax`.
 - **Metal's bioemu2 README**: not updated for `--propagate-from` defaulting to equilibrium (CUDA c253e15 changed only
   its README and baseline; the behaviour comes with the featuriser).
+
+## Log
+
+### 2026-12-09, Apple M2, 16 GB (macOS 13.2.1)
+
+**Built.** `bash build.sh featurise af3 af2 ef2 bioemu2 rfd4p` is clean; every shader the gates reach compiled at run
+time, `rint` included.
+
+**Gates, every baseline held, none re-recorded:**
+
+| gate | result |
+|---|---|
+| `af3/gate.py` | 11 of 11 non-AF3 cases `ok`: protenix2, boltz2, intellifold2, rosettafold3, openbind0, opendde, opendde_v2, mol1 on 6MRR, boltz2-5caj-template, chai1-6mrr, chai1-6mrr-gol-sep3. The 9 `af3-*` cases need AlphaFold 3's weights, which this Mac does not hold (its terms are not accepted here), so the kitchen-sink and glycan moves are unchecked |
+| `af2/gate.py` | 7 of 7 `ok`, `served` ok (all 0.0000 A) |
+| `ef2/gate.py` | 8 of 8 `ok`, `served` ok |
+| `rfd4p/gate.py` | ok, every case (groups, order and crdgroups did not leave the gate's bands) |
+
+**Item 0 by hand (`ecfa230`), and a crash it found that predates this branch.** Every Boltz-2 or Chai-1 job with a
+pocket or contact constraint died with SIGBUS on Metal - on `main` too: `af3/constraint_tables.h` built its tables on
+the host from `M.f(...)`, which is a GPU address (20b4911 was written without a Mac and never run on one). The tables
+now read their weights through `M.hostF` inside the builders, so an unconstrained fold takes no extra sync. Then,
+`fixtures/constraints/contact.json` with three different contact sets, Boltz-2, seed 1:
+
+- the three cold folds lie 14.1-20.5 A apart (rms), so the contacts are seen;
+- on one `--serve` server, c1, c2, c3 and c1 again: each **0.0000 A** from its own cold fold;
+- the contacts act: c3's A20-B1 CA-CA 40.5 A unconstrained -> 10.8 A (Boltz-2); Chai-1 43.5 -> 6.3 A, ipTM 0.11 -> 0.20.
+
+**`c531443`, the OPM scale (the high-risk row): rounding.** 5CAJ with its 7,907-row alignment, seed 1, three arms
+built into one binary (the old shift; this branch's operand shift; the same shift as the product GEMM's alpha):
+
+| | old -> this branch | old -> alpha arm |
+|---|---|---|
+| boltz2, `--max-msa=1024` | 0.047 A rms, 0.094 max; pLDDT 95.17 -> 95.19 | 0.040, 0.157 |
+| boltz2, `--max-msa=8192` | 0.032, 0.096; 95.27 both | 0.042, 0.169 |
+| protenix2, 1024 and 8192 | 0.011, 0.257; 94.60 both | 0.016, 0.146 |
+
+The alpha arm is no closer, so the operand form stays.
+
+**`47a9e97`, wide tokens:** Boltz-2 on 6MRR with LYR at K8 plus an RNA with a 5' GTP: LYR keeps 29 atoms and GTP 32,
+ligand-class bond rms 0.426 A (CUDA: GTP 0.26, LYR 0.60), no fault.
+
+**Seen, not this branch's:** a single-chain Boltz-2 fold prints `ipTM nan` on the console (the build before d33930c
+does too); the summary JSON leaves `iptm` out, as AF3 does, so only the line is affected.
+
+**Not checked here:** Chai-1's ipTM change (`2ac4bfa`) - no gate case is a complex; the served constraint test was not
+run against the old keys, so it shows the fix holds, not that the old code failed on this Mac; bioemu2 (Metal has no
+gate for it).
