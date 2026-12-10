@@ -1354,6 +1354,9 @@ kernel void ef2_plddt_atom(constant PlddtArgs& a [[buffer(0)]], uint3 tg [[threa
     float w = tid < a.bins ? exp(lg - mx) : 0.f;
     float e = w * (float(tid) + 0.5f) / float(a.bins);
     w = simd_sum(w); e = simd_sum(e);
+    // (every simdgroup has read the maximum out of red[0], red[1] before either writes its sum there - without this
+    // barrier simdgroup 1 could take simdgroup 0's sum for the maximum: the class of colabfold-cuda 52011d3)
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (lane == 0) { red[sg] = w; red[sg + 2] = e; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) a.plddt[at] = (red[2] + red[3]) / (red[0] + red[1]);
