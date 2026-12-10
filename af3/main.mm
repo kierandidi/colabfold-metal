@@ -214,7 +214,7 @@ int foldInput(const std::string& dir, Options o) {
   if (t.drawn || mcPossible) for (uint64_t s : seeds) seedGroups.push_back({s});
   else seedGroups.push_back(seeds);
   const int G = (int)seedGroups.size();
-  if (t.native && t.drawn) printf("trunk: protenix's MSA draw - a count of 1 to %d rows %s%s\n", t.P,
+  if (t.native && t.drawn) printf("trunk: protenix's MSA draw - a count of 1 to %d rows %s%s\n", t.Smax,
                                   t.drawMode == "once" ? "once, for every pass" : "afresh each pass",
                                   G > 1 ? (", a trunk for each of " + std::to_string(G) + " seeds").c_str() : "");
   else if (t.drawn) printf("trunk: %d MSA rows drawn from %d %s%s\n", t.S, t.P, t.drawMode == "once" ? "once, for every pass" : "afresh each pass",
@@ -235,7 +235,7 @@ int foldInput(const std::string& dir, Options o) {
   for (int gi = 0; gi < G; ++gi) {
   double g0 = gi == 0 ? f0 : now();
   if (gi > 0) t = makeTrunk(tf, o.msaCap);          // (the last seed's was freed with its fold)
-  t.drawSeed = seedGroups[gi][0];
+  t.drawSeed = (uint32_t)seedGroups[gi][0];     // (the high word is the sample's index, sampleSeed: not the trunk's)
   t.mcOn = mcPossible && lf::mcDropoutApplies(t.drawSeed, mcOdds);
   if (t.mcOn) printf("trunk: protenix's MC dropout on the recycled pair (seed %llu)\n", (unsigned long long)t.drawSeed);
   if (gi + 1 == G) releaseScratch({"targetFeat"});
@@ -389,6 +389,15 @@ int foldInput(const std::string& dir, Options o) {
 }
 }  // namespace
 
+// Helico (colabfold-cpp f7a6a02: a protenix2 variant read with a contact map) is a model cpp/featurise now names and
+// this port has not ported - its contact table into z_init, the adaptive LayerNorm's shift biases, the MSA stack skipped
+// (colabfold-cuda 0f6075f) - so it is refused by name rather than folded without them
+static bool helicoRefused(const std::string& family) {
+  if (family != "helico") return false;
+  fprintf(stderr, "helico is not ported to Metal (its contact conditioning is colabfold-cuda's alone): fold it with cf-af3 on CUDA\n");
+  return true;
+}
+
 // --defaults: cpp/featurise/run_defaults.h - each model's own package's recycles, samples and steps where unset
 static bool applyRunDefaults(const std::string& family, bool setR, bool setS, bool setSteps, Options& o) {
   lf::RunDefaults d;
@@ -451,13 +460,14 @@ int foldMain(int argc, char** argv) {
     else { fprintf(stderr, "unknown flag %s\n", a); return 1; }
   }
   if (bundleDir.empty() || family.empty()) { fprintf(stderr, "--bundle=<dir> --family=<model>\n"); return 1; }
+  if (helicoRefused(family)) return 1;
   if (af3Defaults && modelDefaults) { fprintf(stderr, "--af3-defaults and --defaults are two settings: give one\n"); return 1; }
   if (af3Defaults) { if (!setR) o.recycles = 10; if (!setS) o.samples = 5; }
   if (modelDefaults && !applyRunDefaults(family, setR, setS, setSteps, o)) return 1;
   double t0 = now();
   setSource("af3", PORT_SOURCE);
   {   // the bundle read as published, through the family's weight walk
-    lf::weights::Shapes S; S.shape = Model::bundleShapes(bundleDir);
+    lf::weights::Shapes S; S.shape = Model::bundleShapes(bundleDir, "", true);
     std::vector<std::string> lines = lf::weights::af3WeightLines(family, S);
     M.loadBundleWalk(bundleDir, lines, "", halfWeight, derivedSource);
   }
@@ -520,6 +530,11 @@ int foldMain(int argc, char** argv) {
 
 int main(int argc, char** argv) {
   if (argc == 2 && !strcmp(argv[1], "--specs-name")) { printf("%s\n", specsName("af3").c_str()); return 0; }
+  // (before the standalone path fetches its weights: a model this port cannot fold is refused up front)
+  for (int i = 1; i < argc; ++i) if (!strncmp(argv[i], "--model=", 8) && helicoRefused(argv[i] + 8)) return 1;
+  // boltz2's modified residues of over 24 atoms keep every atom (the featuriser's --wide-tokens, colabfold-cuda dba764d):
+  // everything here sized by batch.dense takes a wider token, and the pLDDT head's 24 slots are spread (confidence.mm)
+  lf::standalone::WIDE_TOKENS = true;
   if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) return lf::standalone::main("af3", argc, argv, foldMain);
   return foldMain(argc, argv);
 }

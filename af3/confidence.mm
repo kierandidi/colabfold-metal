@@ -229,27 +229,37 @@ ConfidenceOut confidenceHead(Trunk& t, const float* pseudoBeta, bool lastSample)
     run1d("af3_expectation", pairs, ExpectationArgs{logits, pae, t.pairMask, dCentres, dTerm, dPerBin, pairs, (uint)NB, 0, 1.f, 0});
     std::vector<float> term = download(dTerm, pairs);
     // AF3's interface term off the same logits (frames.h), and pTM's anchors the tokens with frames
-    std::vector<float> chainTerm;
+    std::vector<float> chainTerm, others;
     {
       const std::vector<float> lg = download(logits, (size_t)pairs * NB);
-      chainTerm = interfaceTmTerm(lg.data(), n, NB, centres.data(), asymH, seq.data(), asymH, seq.data(), n);
+      // (the chain-level scores' chains are the WRITTEN ones, batch.outputAsymId: rf3 groups a ligand-bonded residue into
+      // the ligand's unit in batch.asymId, and its d0 must count it in its own chain - colabfold-cuda d58f7b9)
+      const int* outAsym = M.has("batch.outputAsymId") ? M.hostI("batch.outputAsymId") : asymH;
+      chainTerm = interfaceTmTerm(lg.data(), n, NB, centres.data(), outAsym, seq.data(), outAsym, seq.data(), n);
+      // 🔴 CHAI-1's ipTM TAKES d0 FROM THE TOKENS OUTSIDE THE ANCHOR'S CHAIN (chai_lab 0.6.1 ranking/ptm.py:50,111), not
+      // from every token as AlphaFold 3's does - a port keeps its vendor's two global numbers (ptm.h; colabfold-cuda
+      // cf01221). A protein with one ion read 0.69 where chai-lab reads 0.04. The chain-level scores keep AF3's
+      if (flag("trunk.dialect.chaiConfidence") && ptm::layout(asymH, seq.data(), n).nc() > 1)
+        others = interfaceTmTerm(lg.data(), n, NB, centres.data(), asymH, seq.data(), asymH, seq.data(), n, true);
     }
     const std::vector<char> frame = tokenFrameMask(n);
-    auto reduce = [&](bool interOnly) {
+    auto reduceOver = [&](const std::vector<float>& tm, bool interOnly) {
       double best = -1e30; bool any = false;
       for (int i = 0; i < n; ++i) {
         if (!frame[i]) continue;
         double tot = 0; int cnt = 0;
         for (int j = 0; j < n; ++j) {
           if (!(seq[i] > 0 && seq[j] > 0) || (interOnly && asymH[i] == asymH[j])) continue;
-          tot += term[(size_t)i * n + j]; ++cnt;
+          tot += tm[(size_t)i * n + j]; ++cnt;
         }
         if (cnt && std::isnan(tot / cnt)) return (double)NAN;     // (std::max passes a NaN by: the score must not)
         if (cnt) { any = true; best = std::max(best, tot / cnt); }
       }
       return any ? best : NAN;
     };
+    auto reduce = [&](bool interOnly) { return reduceOver(term, interOnly); };
     out.ptm = reduce(false); out.iptm = familyIptm(reduce(true));     // (protenix's: one chain's ipTM is 0)
+    if (!others.empty()) out.iptm = familyIptm(reduceOver(others, true));
     out.tmTerm = std::move(chainTerm);   // (the chain-level scores': the interface term)
   }
   const int PB = 50;
@@ -261,8 +271,12 @@ ConfidenceOut confidenceHead(Trunk& t, const float* pseudoBeta, bool lastSample)
   if (np > (size_t)n) fill(sln + (size_t)n * Cs, 0, (np - n) * Cs * sizeof(half));
   if (hasW(P + ".plddtLnScale")) ln(single, sln, n, Cs, P + ".plddtLnScale", P + ".plddtLnOffset");
   else toHalf(single, sln, (size_t)n * Cs);
-  float* pl = scratch<float>("conf.plddtLogits", np * dense * PB);
-  if (flag("trunk.dialect.chaiConfidence")) {
+  // the head's slots: 24 a token (boltz2's modified residues wider than that under --wide-tokens - colabfold-cuda dba764d -
+  // take the token's pLDDT in every slot, below); chai-1's gathers every dense slot by name
+  const bool chaiPlddt = flag("trunk.dialect.chaiConfidence");
+  const int hd = chaiPlddt ? dense : std::min(dense, 24);
+  float* pl = scratch<float>("conf.plddtLogits", np * hd * PB);
+  if (chaiPlddt) {
     // chai-1 predicts pLDDT over the 37 ATOM37 slots and gathers each dense slot's by its atom NAME (no match: slot 0)
     static const char* ATOM37[37] = {"N", "CA", "C", "CB", "O", "CG", "CG1", "CG2", "OG", "OG1", "SG", "CD", "CD1", "CD2", "ND1", "ND2",
       "OD1", "OD2", "SD", "CE", "CE1", "CE2", "CE3", "NE", "NE1", "NE2", "OE1", "OE2", "CH2", "NH1", "NH2", "OH", "CZ", "CZ2", "CZ3",
@@ -283,10 +297,15 @@ ConfidenceOut confidenceHead(Trunk& t, const float* pseudoBeta, bool lastSample)
     float* p37 = scratch<float>("conf.plddt37", np * 37 * PB);
     lin(sln, P + ".plddtLogits", p37, np, Cs, 37 * PB);
     run1d("af3_plddt37", (size_t)n * dense * PB, Plddt37Args{p37, dIdx, pl, (uint)n, (uint)dense, (uint)PB, 0});
-  } else lin(sln, P + ".plddtLogits", pl, np, Cs, dense * PB);
-  float* plddt = scratch<float>("conf.plddt", (size_t)n * dense);
-  run1d("af3_expectation", (size_t)n * dense, ExpectationArgs{pl, plddt, nullptr, dpc, nullptr, nullptr, (u64)n * dense, (uint)PB, 0, 100.f, 0});
-  out.plddt = download(plddt, (size_t)n * dense);
+  } else lin(sln, P + ".plddtLogits", pl, np, Cs, hd * PB);
+  float* plddt = scratch<float>("conf.plddt", (size_t)n * hd);
+  run1d("af3_expectation", (size_t)n * hd, ExpectationArgs{pl, plddt, nullptr, dpc, nullptr, nullptr, (u64)n * hd, (uint)PB, 0, 100.f, 0});
+  out.plddt = download(plddt, (size_t)n * hd);
+  if (hd < dense) {           // (boltz2's large modified residues; its pLDDT is the token's, the same in every slot)
+    std::vector<float> wide((size_t)n * dense);
+    for (size_t a = 0; a < wide.size(); ++a) wide[a] = out.plddt[a / dense * hd];
+    out.plddt.swap(wide);
+  }
   if (flag("trunk.dialect.perAtomHeadsByRank")) {   // (each atom's by its rank among the token's real atoms: cuda/af3)
     const int* chars = M.hostI("batch.refAtomNameChars");
     std::vector<float> ranked(out.plddt.size());

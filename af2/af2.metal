@@ -2,11 +2,11 @@
 // the template features, and the structure module's frames and side chains. cuda/af2/src is the reading.
 
 // ---------------------------------------------------------------- the embedder
-kernel void af2_target_feat(LF_ARGS(TargetFeatArgs)) {      // one-hot 20 (X as V), a zero 21st
+kernel void af2_target_feat(LF_ARGS(TargetFeatArgs)) {      // one-hot 21 (X the 21st, as AlphaFold 2 gives it)
   uint t = (uint)LF_INDEX;
   if (t >= a.L * 21) return;
   uint i = t / 21, c = t - i * 21;
-  int aa = clamp(a.aatype[i], 0, 19);
+  int aa = clamp(a.aatype[i], 0, 20);
   a.tf[t] = (int)c == aa ? (half)1.f : (half)0.f;
 }
 kernel void af2_broadcast_rows(LF_ARGS(BroadcastRowsArgs)) {   // msa[s, i] += row[i]
@@ -853,7 +853,7 @@ kernel void af2_softplus_scale(LF_ARGS(SoftplusArgs)) {
 kernel void af2_sidechains(LF_ARGS(SidechainArgs)) {
   uint i = (uint)LF_INDEX;
   if (i >= a.L) return;
-  int aa = clamp(a.aatype[i], 0, 19);
+  int aa = clamp(a.aatype[i], 0, 20);    // X: the tables' 21st row, which has no atoms (colabfold-cuda 7a005b5)
   float bb[12];
   for (int k = 0; k < 12; ++k) bb[k] = a.rig[i * 12 + k];
   for (int k = 9; k < 12; ++k) bb[k] *= a.positionScale;

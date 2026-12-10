@@ -51,13 +51,18 @@ class Model {
   bool hasInt8(const std::string& name) const { return int8s.count(name) > 0; }                         //  any alignment)
   const Int8Matrix& int8(const std::string& name) const;
   // the tensors a bundle holds, by name and shape (a delta's absent ones gone): what a walk is worked out from
-  static std::map<std::string, std::vector<long long>> bundleShapes(const std::string& dir, const std::string& deltaDir = "");
+  // forWalk: and `__meta__/__convention__` (shape {1}) where a blob's record is 3 or more, which af3_weights.h's chai-1 walk reads
+  static std::map<std::string, std::vector<long long>> bundleShapes(const std::string& dir, const std::string& deltaDir = "",
+                                                                     bool forWalk = false);
   // a bundle given back whole: its tensors (and their conversions), and every derived weight made from one of them (a
   // derived key is "<what>:<tensor name>") - a model read once, ESMFold2's language model, in a process that folds once
   void unloadBundle(const std::string& prefix);
   // an input directory; unloadInput() forgets it
   void loadInput(const std::string& dir);
   void unloadInput();
+  // which input is loaded: a new number every loadInput, never reused. A cache built from one job's input is keyed on
+  // this, never on the input's host address - the next job of the same size can be handed the same buffer back
+  uint64_t inputGeneration() const { return inputGen; }
 
   bool has(const std::string& name) const { return t.count(name) || metaV.count(name); }
   double meta(const std::string& name) const;
@@ -112,6 +117,7 @@ class Model {
   std::map<std::string, void*> derivedW;
   std::vector<void*> inputBuffers;
   std::vector<std::string> inputNames;
+  uint64_t inputGen = 0;
   size_t weightHeld = 0;
 };
 extern Model M;

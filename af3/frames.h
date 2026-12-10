@@ -8,12 +8,13 @@
 #include "ptm.h"
 
 // the interface term off PAE logits [n x n, bins]: chainOf any id a token (< 0: none), live its mask; countOf /
-// countLive the tokens d0 counts (OpenDDE: the residues, where the pairs are structural); 0 where either has no chain
+// countLive the tokens d0 counts (OpenDDE: the residues, where the pairs are structural); 0 where either has no chain.
+// otherChains: d0 of the tokens outside the row's chain (chai-1's ipTM, chai_lab ranking/ptm.py; ptm::tables)
 inline std::vector<float> interfaceTmTerm(const float* logits, int n, int bins, const float* centres,
                                           const int* chainOf, const float* live, const int* countOf, const float* countLive,
-                                          int countN) {
+                                          int countN, bool otherChains = false) {
   const ptm::Layout L = ptm::layout(chainOf, live, n, countOf, countLive, countN);
-  return ptm::interfaceTerm(logits, n, bins, L, ptm::tables(L, centres, bins));
+  return ptm::interfaceTerm(logits, n, bins, L, ptm::tables(L, centres, bins, otherChains));
 }
 
 // AlphaFold 3's token frames' validity (ptm::frameMask), the pTM anchors, off the batch: a ligand token's position its

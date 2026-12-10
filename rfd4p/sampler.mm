@@ -459,6 +459,18 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
       }
     }
     noiseAt += (size_t)n * latent;
+    // 🔴 ONE UNRESOLVED INPUT ATOM MAKES EVERY LATENT NaN, and the run went on to write a design with no atoms and exit 0
+    // (colabfold-cuda ffe58a5). Inverse folding starts its latents at t = 0 and needs only the CAs, so it goes ahead
+    // from zero latents when every emitted CA is there; partial diffusion stops and says why.
+    if (!std::all_of(x1LlHost.begin(), x1LlHost.end(), [](float v) { return std::isfinite(v); })) {
+      const float* ca = M.hostF("e/coorsNm");
+      bool usable = inverse;
+      for (int i = 0; i < n && usable; ++i) usable = emitBb[i] == 0 || std::isfinite(ca[((size_t)i * 37 + 1) * 3]);
+      if (!usable)
+        die("the input has unresolved atoms, which this run cannot start from: complete them, or leave those residues "
+            "out of the contig");
+      std::fill(x1LlHost.begin(), x1LlHost.end(), 0.f);
+    }
 
     // 🔴 THE CLEAN BACKBONE IS `e/coorsNm`'S CA SLOT, NOT `in/caNm`. This read `in/caNm` and called it "the
     // input's own alpha carbons"; the exporter's own comment over that tensor says "`caNm` IS THE SAMPLE'S CA,
@@ -771,7 +783,9 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
     // overwrote its own output would report N designs and leave the last.
     std::string path = outPath;
     if (std::max(designs, 1) > 1) {
-      const size_t dot = outPath.find_last_of('.');
+      // (a dot in a directory's name is not an extension: ./out/design numbers as ./out/design_2 - colabfold-cuda cdb939f)
+      size_t dot = outPath.find_last_of('.');
+      if (dot != std::string::npos && outPath.find_last_of('/') != std::string::npos && dot < outPath.find_last_of('/')) dot = std::string::npos;
       const std::string stem = dot == std::string::npos ? outPath : outPath.substr(0, dot);
       const std::string ext = dot == std::string::npos ? std::string(".pdb") : outPath.substr(dot);
       path = stem + "_" + std::to_string(design + 1) + ext;
@@ -870,7 +884,8 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
     if (!metricsPath.empty()) {
       std::string mpath = metricsPath;
       if (design > 0) {
-        const size_t dot = mpath.rfind('.');
+        size_t dot = mpath.rfind('.');
+        if (dot != std::string::npos && mpath.rfind('/') != std::string::npos && dot < mpath.rfind('/')) dot = std::string::npos;
         mpath = (dot == std::string::npos ? mpath : mpath.substr(0, dot)) + "_" + std::to_string(design + 1) +
                 (dot == std::string::npos ? "" : mpath.substr(dot));
       }

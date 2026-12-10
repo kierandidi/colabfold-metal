@@ -2168,6 +2168,10 @@ kernel void af3_chiral_grad(LF_ARGS(ChiralGradArgs)) {
     int4 c4 = ((device const int4*)a.centers)[centre];
     float3 p0 = lf_chiral_pos(x, a, c4.x), p1 = lf_chiral_pos(x, a, c4.y);
     float3 p2 = lf_chiral_pos(x, a, c4.z), p3 = lf_chiral_pos(x, a, c4.w);
+    // d/dx (angle - ideal)^2 = 2 (angle - ideal) d angle, the angle's change taken THE SHORT WAY ROUND: atan2 jumps by
+    // 2 pi at 180 degrees, and (up^2 - down^2) / 2 step across the jump gave 77,290 where the closed form gives 90 and
+    // occasionally tore a residue (colabfold-cuda 5b0f078; rint, not remainder, which the Metal library lacks)
+    const float mid = lf_improper(p0, p1, p2, p3) - ideal;
     _Pragma("clang loop unroll(full)")
     for (int d = 0; d < 3; ++d) {
       float3 p0u = p0, p1u = p1, p2u = p2, p3u = p3;
@@ -2176,9 +2180,9 @@ kernel void af3_chiral_grad(LF_ARGS(ChiralGradArgs)) {
       else if (corner == 1) { p1u[d] += step; p1d[d] -= step; }
       else if (corner == 2) { p2u[d] += step; p2d[d] -= step; }
       else { p3u[d] += step; p3d[d] -= step; }
-      float up = lf_improper(p0u, p1u, p2u, p3u) - ideal;
-      float down = lf_improper(p0d, p1d, p2d, p3d) - ideal;
-      float derivative = (up * up - down * down) / (2.f * step);
+      float change = lf_improper(p0u, p1u, p2u, p3u) - lf_improper(p0d, p1d, p2d, p3d);
+      change -= 6.283185307179586f * rint(change * 0.15915494309189535f);
+      float derivative = 2.f * mid * change / (2.f * step);
       if (isfinite(derivative)) g[d] += derivative;
     }
   }
