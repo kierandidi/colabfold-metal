@@ -22,6 +22,12 @@ with that bump and needs nothing of Metal but the port-side changes it implies. 
 
 ## Metal's own code, by what a user would notice
 
+0. **A served or batched job can fold with the previous job's constraints** (CUDA `ac2b24b`; the review's top-ten fix 3).
+   `af3/constraint_tables.h:20-24` keeps each site's table keyed on `M.hostF(batchKey)`, the input's host address -
+   which the next job of the same size can get back after `unloadInput`. RF3's chirality index is keyed the same way
+   (`af3/atom.mm:354`, `CHIRAL.input == M.i("chiral.centers")`). CUDA keys both on the input's segment, which is never
+   reused; or forget them at the start of every job. CUDA's test: six Boltz-2 jobs with different contacts each match
+   the same job folded alone, in a batch and on a server. Add such a case to the served arm.
 1. **The trunk's seed takes all 64 bits** (CUDA `7ca5a32`). `af3/main.mm:238` sets `t.drawSeed = seedGroups[gi][0]`,
    while `sampleSeed` (`main.mm:25`) puts the sample index in the high word - so the README's way of rerunning sample
    k alone (seed s + k·2^32) draws different alignment rows and does not reproduce it. Seed the trunk from the low 32
@@ -64,6 +70,12 @@ with that bump and needs nothing of Metal but the port-side changes it implies. 
     read high (6MRR: 136 pairs above 0.5 against 98 within 8 Å). Use the model's own range, OpenDDE-v2 too.
 13. **chain_pair_pae_min includes rows aligned on an ion** (CUDA `c94b68a`): `af3/output.mm:193-197` has no frame test;
     an ion's row should be null, as in AlphaFold 3.
+
+14. **RF3's chirality gradient spikes near 180 degrees** (CUDA `5b0f078`). `af3/af3.metal:2178-2180` takes
+    `(up*up - down*down) / 2 step` straight across atan2's jump, which gave 77,290 where the closed form gives 90 and
+    occasionally tore a residue. Take the angle's change the short way round. Every RF3 fold moves slightly; on CUDA,
+    samples with a bond over 0.5 A off fell from 10 to 3 of 400.
+15. **README clone line** (CUDA `2ee09cf`): `README.md:36` clones without `--recursive` (build.sh stops with the fix).
 
 ## Already right in Metal (checked, nothing to do)
 
