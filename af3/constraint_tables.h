@@ -12,16 +12,18 @@
 #include "af3.h"
 #include "constraints.h"   // (cpp/featurise/constraints.h: on the include path, beside af3_weights.h)
 
-struct ConstraintTableHost { const float* key = nullptr; lf::ContactTable t; };
+struct ConstraintTableHost { uint64_t input = 0; lf::ContactTable t; };
 
-// the site's table, rebuilt when the batch changes (a new input: its host array moves), uploaded into scratch
+// the site's table, rebuilt for each input (M.inputGeneration(): keyed on the input's host address, a served or batched
+// job of the same size got the last job's buffer back and folded with its constraints - colabfold-cuda ac2b24b),
+// uploaded into scratch
 inline bool constraintTableFor(const std::string& site, const std::string& batchKey,
                                const std::function<lf::ContactTable()>& build, const float** index, const float** table) {
   static std::map<std::string, ConstraintTableHost> cache;
   if (!M.has(batchKey)) return false;
-  const float* key = M.hostF(batchKey);
+  const uint64_t input = M.inputGeneration();
   ConstraintTableHost& c = cache[site];
-  if (c.key != key) { c.t = build(); c.key = key; }
+  if (c.input != input) { c.t = build(); c.input = input; }
   float* i = scratch<float>("ct.index." + site, c.t.index.size());
   float* tb = scratch<float>("ct.table." + site, c.t.table.size());
   upload(i, c.t.index.data(), c.t.index.size() * 4);

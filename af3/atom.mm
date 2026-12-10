@@ -346,12 +346,13 @@ EncoderOut prepareEncoder(const std::string& E, const std::string& refPrefix, co
   releaseScratch({"enc.", "apl.", "ada."});
   return o;
 }
-// rf3's chirality centres inverted: each atom's (centre, corner) entries, built once an input
-struct ChiralIndex { const int* offsets; const int* entries; const void* input; };
+// rf3's chirality centres inverted: each atom's (centre, corner) entries, built once an input - known by
+// M.inputGeneration(), never by the centres' host address, which the next job can share (colabfold-cuda ac2b24b)
+struct ChiralIndex { const int* offsets; const int* entries; uint64_t input; };
 static ChiralIndex CHIRAL{};
 static const ChiralIndex& chiralIndex(size_t atoms) {
   const int* centers = M.hostI("chiral.centers");
-  if (CHIRAL.input == (const void*)M.i("chiral.centers")) return CHIRAL;
+  if (CHIRAL.offsets && CHIRAL.input == M.inputGeneration()) return CHIRAL;
   int count = (int)M.meta("chiral.count");
   std::vector<int> offsets(atoms + 1, 0), entries((size_t)count * 4);
   for (int i = 0; i < count * 4; ++i) offsets[centers[i] + 1]++;
@@ -359,7 +360,7 @@ static const ChiralIndex& chiralIndex(size_t atoms) {
   std::vector<int> fillAt(offsets.begin(), offsets.end() - 1);
   for (int i = 0; i < count * 4; ++i) entries[fillAt[centers[i]]++] = i;    // (centre << 2) | corner
   if (CHIRAL.offsets) { release(CHIRAL.offsets); release(CHIRAL.entries); }
-  CHIRAL = {uploadNew(offsets.data(), offsets.size()), uploadNew(entries.data(), std::max<size_t>(1, entries.size())), M.i("chiral.centers")};
+  CHIRAL = {uploadNew(offsets.data(), offsets.size()), uploadNew(entries.data(), std::max<size_t>(1, entries.size())), M.inputGeneration()};
   return CHIRAL;
 }
 // The encoder's per-step part: the activation from (scaled) positions, the blocks, the per-token aggregation

@@ -60,6 +60,9 @@ class Model {
   // an input directory; unloadInput() forgets it
   void loadInput(const std::string& dir);
   void unloadInput();
+  // which input is loaded: a new number every loadInput, never reused. A cache built from one job's input is keyed on
+  // this, never on the input's host address - the next job of the same size can be handed the same buffer back
+  uint64_t inputGeneration() const { return inputGen; }
 
   bool has(const std::string& name) const { return t.count(name) || metaV.count(name); }
   double meta(const std::string& name) const;
@@ -114,6 +117,7 @@ class Model {
   std::map<std::string, void*> derivedW;
   std::vector<void*> inputBuffers;
   std::vector<std::string> inputNames;
+  uint64_t inputGen = 0;
   size_t weightHeld = 0;
 };
 extern Model M;

@@ -800,6 +800,7 @@ void Model::loadBundleWalk(const std::string& dir, const std::vector<std::string
 }
 
 void Model::loadInput(const std::string& dir) {
+  ++inputGen;
   std::ifstream idx(dir + "/model.idx");
   if (!idx) die("no %s/model.idx", dir.c_str());
   int fd = open((dir + "/model.bin").c_str(), O_RDONLY);
