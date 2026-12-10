@@ -394,10 +394,12 @@ static void outerProductMean(Trunk& t, const std::string& pre, const std::string
     linH(xn, pre + ".leftProjection", lt, rows, Cm, O, Wopt(pre + ".leftProjectionBias"));      // (rf3's biases, before the mask)
     linH(xn, pre + ".rightProjection", rt, rows, Cm, O, Wopt(pre + ".rightProjectionBias"));
   }
-  // 🔴 PAST 1024 ROWS THE SUM BELOW IS HELD AT 1024 ROWS' MAGNITUDE (cuda/af3's outerProductMean, where protenix2's
-  // 128-channel MSA overflowed float16 at ~4,700 rows of 8S83 - one token's sums inf, its pair row NaN): the left operand
-  // scaled down by a power of two, the projection's alpha back up. Exact, and nothing at or under 1024 rows moves.
-  const int shift = S > 1024 ? (int)std::ceil(std::log2((double)S / 1024)) : 0;
+  // 🔴 THE STANDARD FORM'S SUM BELOW IS HELD AT 32 ROWS' MAGNITUDE (cuda/af3's outerProductMean, 419f717): protenix2's
+  // 128-channel MSA overflowed float16 at ~4,700 rows of 8S83 (one token's sums inf, its pair row NaN), and openbind0's
+  // last MSA block gets there at the default 1024 rows. The left operand is scaled down by a power of two, the
+  // projection's alpha back up. Only where that sum is held in half - the standard form, above 128 rows: the shallow
+  // form's projection takes alpha 1 and accumulates in float, so it is never scaled (as on CUDA, which returns first)
+  const int shift = S > 128 ? (int)std::ceil(std::log2((double)S / 32)) : 0;
   const float up = std::ldexp(1.f, shift);
   run1d("af3_scale_rows_h", (O & 3) ? rows * O : rows * (O >> 2), ScaleRowsHArgs{lt, rt, t.msaMask, rows, (uint)O, (uint)shift});
   float* norm = scratch<float>("mnorm.opm", pairs);
@@ -453,8 +455,9 @@ static void outerProductMean(Trunk& t, const std::string& pre, const std::string
   // too at 8,076. AF2's own k (~rows / 64, 7 there) instead MOVED the fold - small entries pushed into float16's
   // subnormals - so the AF2 fix copied here would cost precision for nothing.
   // 🔴 ...BUT THAT WAS ONE 59-RESIDUE ALIGNMENT, AND 8S83 OVERFLOWED: cuda/af3's protenix2 went NaN at ~4,700 rows there
-  // (2026-10-27), once protenix's native draw read past 1024 rows. So past 1024 rows only, and by 2^k with k at most 4 -
-  // the k = 1-3 that read byte for byte the same above - the sum is held at 1024 rows' magnitude (the shift above).
+  // (2026-10-27), once protenix's native draw read past 1024 rows - and openbind0's last block at 1024 (colabfold-cuda
+  // 419f717). So above 128 rows the sum is held at 32 rows' magnitude (the shift above); folds with that many rows move
+  // by rounding.
   size_t per = (size_t)L * O * O;
   int Bi = (int)std::max<size_t>(1, std::min<size_t>(L, ((size_t)64 << 20) / per));
   half* X = scratch<half>("opm.X", (size_t)Bi * per);
