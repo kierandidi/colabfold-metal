@@ -93,7 +93,7 @@ std::string pdbText(const std::vector<float>& pos, const std::vector<float>& pld
   int firstAsym = *std::min_element(asym.begin(), asym.end());
   std::string out; char line[128]; int serial = 1;
   for (int i = 0; i < L; ++i) {
-    int aa = std::min(std::max(aatype[i], 0), 19);
+    int aa = std::min(std::max(aatype[i], 0), 20);
     char chain = pdbChain(asym[i] - firstAsym);
     for (int a = 0; a < 37; ++a) {
       if (mask37[aa * 37 + a] == 0) continue;
@@ -236,7 +236,7 @@ int foldInput(const std::string& dir, const std::string& out, int recycles) {
       std::string base = FRAMES_DIR + "/", id = tag;
       std::vector<double> pts; double c[3] = {};
       for (int i = 0; i < L; ++i) {
-        int aa = std::min(std::max(aatype[i], 0), 19);
+        int aa = std::min(std::max(aatype[i], 0), 20);
         for (int q = 0; q < 37; ++q) if (mask37[aa * 37 + q] != 0) for (int d = 0; d < 3; ++d) pts.push_back(pos[((size_t)i * 37 + q) * 3 + d]);
       }
       size_t na = pts.size() / 3;
@@ -346,7 +346,7 @@ int foldInput(const std::string& dir, const std::string& out, int recycles) {
     std::string j = "{\"atom_chain_ids\": [", values;
     bool firstAtom = true;
     for (int i = 0; i < L; ++i) {
-      int aa = std::min(std::max(aatype[i], 0), 19);
+      int aa = std::min(std::max(aatype[i], 0), 20);
       for (int a = 0; a < 37; ++a) {
         if (mask37[aa * 37 + a] == 0) continue;
         char v[24]; snprintf(v, sizeof v, "%.2f", plddt[i]);
