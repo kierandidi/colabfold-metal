@@ -459,6 +459,18 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
       }
     }
     noiseAt += (size_t)n * latent;
+    // 🔴 ONE UNRESOLVED INPUT ATOM MAKES EVERY LATENT NaN, and the run went on to write a design with no atoms and exit 0
+    // (colabfold-cuda ffe58a5). Inverse folding starts its latents at t = 0 and needs only the CAs, so it goes ahead
+    // from zero latents when every emitted CA is there; partial diffusion stops and says why.
+    if (!std::all_of(x1LlHost.begin(), x1LlHost.end(), [](float v) { return std::isfinite(v); })) {
+      const float* ca = M.hostF("e/coorsNm");
+      bool usable = inverse;
+      for (int i = 0; i < n && usable; ++i) usable = emitBb[i] == 0 || std::isfinite(ca[((size_t)i * 37 + 1) * 3]);
+      if (!usable)
+        die("the input has unresolved atoms, which this run cannot start from: complete them, or leave those residues "
+            "out of the contig");
+      std::fill(x1LlHost.begin(), x1LlHost.end(), 0.f);
+    }
 
     // 🔴 THE CLEAN BACKBONE IS `e/coorsNm`'S CA SLOT, NOT `in/caNm`. This read `in/caNm` and called it "the
     // input's own alpha carbons"; the exporter's own comment over that tensor says "`caNm` IS THE SAMPLE'S CA,
