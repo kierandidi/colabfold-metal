@@ -229,27 +229,34 @@ ConfidenceOut confidenceHead(Trunk& t, const float* pseudoBeta, bool lastSample)
     run1d("af3_expectation", pairs, ExpectationArgs{logits, pae, t.pairMask, dCentres, dTerm, dPerBin, pairs, (uint)NB, 0, 1.f, 0});
     std::vector<float> term = download(dTerm, pairs);
     // AF3's interface term off the same logits (frames.h), and pTM's anchors the tokens with frames
-    std::vector<float> chainTerm;
+    std::vector<float> chainTerm, others;
     {
       const std::vector<float> lg = download(logits, (size_t)pairs * NB);
       chainTerm = interfaceTmTerm(lg.data(), n, NB, centres.data(), asymH, seq.data(), asymH, seq.data(), n);
+      // 🔴 CHAI-1's ipTM TAKES d0 FROM THE TOKENS OUTSIDE THE ANCHOR'S CHAIN (chai_lab 0.6.1 ranking/ptm.py:50,111), not
+      // from every token as AlphaFold 3's does - a port keeps its vendor's two global numbers (ptm.h; colabfold-cuda
+      // cf01221). A protein with one ion read 0.69 where chai-lab reads 0.04. The chain-level scores keep AF3's
+      if (flag("trunk.dialect.chaiConfidence") && ptm::layout(asymH, seq.data(), n).nc() > 1)
+        others = interfaceTmTerm(lg.data(), n, NB, centres.data(), asymH, seq.data(), asymH, seq.data(), n, true);
     }
     const std::vector<char> frame = tokenFrameMask(n);
-    auto reduce = [&](bool interOnly) {
+    auto reduceOver = [&](const std::vector<float>& tm, bool interOnly) {
       double best = -1e30; bool any = false;
       for (int i = 0; i < n; ++i) {
         if (!frame[i]) continue;
         double tot = 0; int cnt = 0;
         for (int j = 0; j < n; ++j) {
           if (!(seq[i] > 0 && seq[j] > 0) || (interOnly && asymH[i] == asymH[j])) continue;
-          tot += term[(size_t)i * n + j]; ++cnt;
+          tot += tm[(size_t)i * n + j]; ++cnt;
         }
         if (cnt && std::isnan(tot / cnt)) return (double)NAN;     // (std::max passes a NaN by: the score must not)
         if (cnt) { any = true; best = std::max(best, tot / cnt); }
       }
       return any ? best : NAN;
     };
+    auto reduce = [&](bool interOnly) { return reduceOver(term, interOnly); };
     out.ptm = reduce(false); out.iptm = familyIptm(reduce(true));     // (protenix's: one chain's ipTM is 0)
+    if (!others.empty()) out.iptm = familyIptm(reduceOver(others, true));
     out.tmTerm = std::move(chainTerm);   // (the chain-level scores': the interface term)
   }
   const int PB = 50;
