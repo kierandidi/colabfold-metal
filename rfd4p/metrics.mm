@@ -34,6 +34,13 @@ static std::string oracleBinary(const std::string& oracle) {
   return (slash == std::string::npos ? std::string(".") : dir.substr(0, slash)) + "/cf-" + oracle;
 }
 
+// An ofstream fails without a word, as it does in a directory that does not exist (colabfold-cuda cdb939f)
+static bool writeText(const std::string& path, const std::string& text) {
+  if (std::ofstream(path) << text << std::flush) return true;
+  fprintf(stderr, "cannot write %s\n", path.c_str());
+  return false;
+}
+
 bool writeMetrics(const MetricsRun& run, const Design& d, int n, bool* pass) {
   // 🔴 A WORK DIRECTORY FEATURISED WITHOUT THE METRIC TABLES IS REFUSED BY NAME, not quietly scored on
   // whatever happens to be there: every one of these is an input the metrics read the design against, and a
@@ -85,7 +92,7 @@ bool writeMetrics(const MetricsRun& run, const Design& d, int n, bool* pass) {
     fprintf(stderr, "--metrics: %s\n", e.what());
     return false;
   }
-  std::ofstream(run.path) << rfd4p::metrics::toJson(r) << "\n";
+  if (!writeText(run.path, rfd4p::metrics::toJson(r) + "\n")) return false;
   if (pass) *pass = r.pass;
 
   // 🔴 THE ORACLE RUNS ON WHAT SURVIVES THE PRE-ORACLE FILTERS, as upstream's does - a design the filters
@@ -110,7 +117,7 @@ bool writeMetrics(const MetricsRun& run, const Design& d, int n, bool* pass) {
     if (!rfd4p::metrics::coordsWithInsertion(full, in, d.proposed, cwi)) cwi.clear();
     const rfd4p::oracle::Scores v = rfd4p::oracle::refoldDesign(full, cwi, o, tags, r.metrics);
     if (!v.values.empty()) {
-      std::ofstream(base + ".refold.json") << rfd4p::oracle::toJson(v) << "\n";
+      if (!writeText(base + ".refold.json", rfd4p::oracle::toJson(v) + "\n")) return false;
       printf("  refolded -> %s.refold.json\n", base.c_str());
     } else {
       printf("  refold: this job's tags name no %s oracle\n", run.refold.c_str());

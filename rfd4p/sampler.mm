@@ -783,7 +783,9 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
     // overwrote its own output would report N designs and leave the last.
     std::string path = outPath;
     if (std::max(designs, 1) > 1) {
-      const size_t dot = outPath.find_last_of('.');
+      // (a dot in a directory's name is not an extension: ./out/design numbers as ./out/design_2 - colabfold-cuda cdb939f)
+      size_t dot = outPath.find_last_of('.');
+      if (dot != std::string::npos && outPath.find_last_of('/') != std::string::npos && dot < outPath.find_last_of('/')) dot = std::string::npos;
       const std::string stem = dot == std::string::npos ? outPath : outPath.substr(0, dot);
       const std::string ext = dot == std::string::npos ? std::string(".pdb") : outPath.substr(dot);
       path = stem + "_" + std::to_string(design + 1) + ext;
@@ -882,7 +884,8 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
     if (!metricsPath.empty()) {
       std::string mpath = metricsPath;
       if (design > 0) {
-        const size_t dot = mpath.rfind('.');
+        size_t dot = mpath.rfind('.');
+        if (dot != std::string::npos && mpath.rfind('/') != std::string::npos && dot < mpath.rfind('/')) dot = std::string::npos;
         mpath = (dot == std::string::npos ? mpath : mpath.substr(0, dot)) + "_" + std::to_string(design + 1) +
                 (dot == std::string::npos ? "" : mpath.substr(dot));
       }
