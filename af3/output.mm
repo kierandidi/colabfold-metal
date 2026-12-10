@@ -195,7 +195,8 @@ void writeConfidences(const std::string& pdbPath, const std::vector<size_t>& ord
   for (int i = 0; i < n; ++i)
     for (int k = 0; k < n; ++k) {
       int a = chainOf(asym[i]), b = chainOf(asym[k]);
-      if (a < nc && b < nc) mn[(size_t)a * nc + b] = std::min(mn[(size_t)a * nc + b], (double)pae[(size_t)i * n + k]);
+      // (only a token with a frame has a row: an ion's is null, as in AlphaFold 3 - colabfold-cuda c94b68a)
+      if (frame[i] && a < nc && b < nc) mn[(size_t)a * nc + b] = std::min(mn[(size_t)a * nc + b], (double)pae[(size_t)i * n + k]);
     }
   fprintf(f, "  \"chain_pair_pae_min\": [");
   for (int a = 0; a < nc; ++a) {
