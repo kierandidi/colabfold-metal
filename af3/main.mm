@@ -214,7 +214,7 @@ int foldInput(const std::string& dir, Options o) {
   if (t.drawn || mcPossible) for (uint64_t s : seeds) seedGroups.push_back({s});
   else seedGroups.push_back(seeds);
   const int G = (int)seedGroups.size();
-  if (t.native && t.drawn) printf("trunk: protenix's MSA draw - a count of 1 to %d rows %s%s\n", t.P,
+  if (t.native && t.drawn) printf("trunk: protenix's MSA draw - a count of 1 to %d rows %s%s\n", t.Smax,
                                   t.drawMode == "once" ? "once, for every pass" : "afresh each pass",
                                   G > 1 ? (", a trunk for each of " + std::to_string(G) + " seeds").c_str() : "");
   else if (t.drawn) printf("trunk: %d MSA rows drawn from %d %s%s\n", t.S, t.P, t.drawMode == "once" ? "once, for every pass" : "afresh each pass",
