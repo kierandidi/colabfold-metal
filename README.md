@@ -33,7 +33,7 @@ The commands are built into the top of the checkout. Each folder holds a model's
 ## Install
 
 ```
-git clone https://github.com/sokrypton/colabfold-metal
+git clone --recursive https://github.com/sokrypton/colabfold-metal
 cd colabfold-metal
 bash build.sh featurise af3 af2 ef2     # the featurisers, ./cf-af3, ./cf-af2 and ./cf-ef2
 bash build.sh bioemu2 rfd4p             # any others, by name: ./cf-bioemu2, ./cf-rfd4p
