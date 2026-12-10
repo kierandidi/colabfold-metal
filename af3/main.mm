@@ -235,7 +235,7 @@ int foldInput(const std::string& dir, Options o) {
   for (int gi = 0; gi < G; ++gi) {
   double g0 = gi == 0 ? f0 : now();
   if (gi > 0) t = makeTrunk(tf, o.msaCap);          // (the last seed's was freed with its fold)
-  t.drawSeed = seedGroups[gi][0];
+  t.drawSeed = (uint32_t)seedGroups[gi][0];     // (the high word is the sample's index, sampleSeed: not the trunk's)
   t.mcOn = mcPossible && lf::mcDropoutApplies(t.drawSeed, mcOdds);
   if (t.mcOn) printf("trunk: protenix's MC dropout on the recycled pair (seed %llu)\n", (unsigned long long)t.drawSeed);
   if (gi + 1 == G) releaseScratch({"targetFeat"});
