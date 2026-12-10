@@ -522,6 +522,11 @@
 #include <vector>
 #include <fstream>
 #include <filesystem>
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 extern const char* PORT_SOURCE;
 
@@ -663,7 +668,19 @@ int main(int argc, char** argv) {
         return 2;
       }
     }
-    if (workDir.empty()) workDir = job + ".featurised";
+    if (workDir.empty()) {
+      if (access(job.c_str(), R_OK)) { fprintf(stderr, "no %s\n", job.c_str()); return 1; }
+      // 🔴 THE FOLD READS THIS DIRECTORY UNTIL IT EXITS, so a second run of the same job file rewrote the features the
+      // first was still reading (colabfold-cuda 25084f6). A run locks its default directory - the lock held until exit -
+      // and the next takes <job>.2.featurised, and so on; an explicit --work-dir is used as given.
+      for (int k = 1;; ++k) {
+        workDir = job + (k > 1 ? "." + std::to_string(k) : "") + ".featurised";
+        mkdir(workDir.c_str(), 0777);
+        const int fd = open((workDir + "/lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0666);   // (held until exit)
+        if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) == 0 || errno != EWOULDBLOCK) break;
+        close(fd);
+      }
+    }
     // 🔴 THE FEATURISER READS THE PUBLISHED LAYOUT (`<dir>/shards/<file>`) AND A LOCAL EXPORT IS FLAT.
     // `tools/export_rfd4p_model.py` writes manifest.json beside its shards; the deployed bundle the port fetches
     // keeps them under `shards/`. Rather than teach one side the other's layout, a run stages a directory of
