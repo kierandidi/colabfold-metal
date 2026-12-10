@@ -1,8 +1,8 @@
 {
  "1brs-complex": {
-  "plddt": 94.44,
-  "ptm": "0.9673",
-  "rmsd": 0.913
+  "plddt": 94.47,
+  "ptm": "0.9676",
+  "rmsd": 0.966
  },
  "1qys": {
   "plddt": 83.82,
@@ -15,15 +15,15 @@
   "rmsd": 2.106
  },
  "6mrr": {
-  "plddt": 77.11,
-  "ptm": "0.7362",
-  "rmsd": 1.361
+  "plddt": 77.31,
+  "ptm": "0.7361",
+  "rmsd": 1.632
  },
  "6mrr-gol-sep3": {
-  "ligand": 0.052,
-  "plddt": 80.1,
-  "ptm": "0.7883",
-  "rmsd": 1.678
+  "ligand": 0.046,
+  "plddt": 80.23,
+  "ptm": "0.7911",
+  "rmsd": 1.594
  },
  "dna-duplex": {
   "nucleic": 0.064,
@@ -39,9 +39,9 @@
   "rmsd": null
  },
  "rna-hairpin": {
-  "nucleic": 0.062,
-  "plddt": 60.06,
-  "ptm": "0.0627",
+  "nucleic": 0.057,
+  "plddt": 61.28,
+  "ptm": "0.0613",
   "rmsd": null
  }
 }

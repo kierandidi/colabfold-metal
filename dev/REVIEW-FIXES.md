@@ -100,11 +100,11 @@ Everything else should hold its baseline. Seeds below 2^32 are untouched by `df3
 **Built.** `bash build.sh featurise af3 af2 ef2 bioemu2 rfd4p` is clean; every shader the gates reach compiled at run
 time, `rint` included.
 
-**Gates, every baseline held, none re-recorded:**
+**Gates** (every baseline held but the two re-recorded below):
 
 | gate | result |
 |---|---|
-| `af3/gate.py` | 11 of 11 non-AF3 cases `ok`: protenix2, boltz2, intellifold2, rosettafold3, openbind0, opendde, opendde_v2, mol1 on 6MRR, boltz2-5caj-template, chai1-6mrr, chai1-6mrr-gol-sep3. The 9 `af3-*` cases need AlphaFold 3's weights, which this Mac does not hold (its terms are not accepted here), so the kitchen-sink and glycan moves are unchecked |
+| `af3/gate.py` | 18 of 20 `ok` once the website's published `model-af3-int5` is linked into the checkout (a LocalFold checkout's; no DeepMind terms are involved - a first run without it read "needs AlphaFold 3's weights", which was wrong). `af3-kitchen-sink` and `af3-glycan` MOVED and were re-recorded - see below |
 | `af2/gate.py` | 7 of 7 `ok`, `served` ok (all 0.0000 A) |
 | `ef2/gate.py` | 8 of 8 `ok`, `served` ok |
 | `rfd4p/gate.py` | ok, every case (groups, order and crdgroups did not leave the gate's bands) |
@@ -136,6 +136,28 @@ ligand-class bond rms 0.426 A (CUDA: GTP 0.26, LYR 0.60), no fault.
 **Seen, not this branch's:** a single-chain Boltz-2 fold prints `ipTM nan` on the console (the build before d33930c
 does too); the summary JSON leaves `iptm` out, as AF3 does, so only the line is affected.
 
-**Not checked here:** Chai-1's ipTM change (`2ac4bfa`) - no gate case is a complex; the served constraint test was not
-run against the old keys, so it shows the fix holds, not that the old code failed on this Mac; bioemu2 (Metal has no
-gate for it).
+**Kitchen sink and glycan, re-recorded: the baseline was stale before this branch.** The M2's `af3-kitchen-sink` baseline
+(pLDDT 78.69) dates from 2026-10-24 and no AF3 case had been run here since. Built in worktrees, `main` (2c7a40c, cpp
+d33930c) and dff3617 (cpp cd05bd7) both fold it at **70.30** / pTM 0.6708 and glycan at 48.53; this branch at **67.82** /
+0.6435 and **48.77** - the move colabfold-cpp 8d873e0 (CCD ideal coordinates centred) makes (CUDA's e401c16: 84.86 ->
+83.10). Bonds unchanged (ligand 0.047, nucleic 0.043). Still open, and older than this branch: Metal's kitchen sink is
+~68-70 on three chips (M1 Max 69.08 on main) where CUDA's is 83.10.
+
+**Quick checks:**
+
+- `ae752ab`, AF2 X: 6MRR with X at 32 folds (pLDDT 85.00) and residue 32 is written with no atoms.
+- `24b8583`, the rfd4p lock: two runs of one job at once - the second took `job.json.2.featurised`, both wrote designs.
+- `2ac4bfa`, Chai-1 ipTM: a two-chain job, main against this branch: ipTM 0.20 -> 0.11, `chain_pair_iptm` unchanged.
+- The ipTM `nan` above is printed for a single chain on main too.
+
+### 2026-12-09, Apple M5 (MacBook Air, macOS 26.6.2)
+
+This branch built (`build.sh featurise af3 af2 ef2 bioemu2 rfd4p`, clean) and gated: af2 7 of 7 and served, rfd4p ok,
+af3 17 of 20 and ef2 4 of 8 against `gate-baseline.m5.json`. Every case that moved was folded again with `main`
+(7d2b0a6) on the same M5: **openbind0, opendde and all four ef2 cases (6mrr, 1brs-complex, 6mrr-gol-sep3,
+rna-hairpin) read the same digits on main** - the M5's file was stale (the M5 tester saw the same on PR #1) - and the
+kitchen sink moved 69.41 (main) -> 68.31 (this branch), the same cpp move as on the M2. Those cases, and opendde_v2's
+first M5 baseline, re-recorded from this branch.
+
+**Not checked here:** bioemu2 (Metal has no gate for it, so `--propagate-from`'s new default is unchecked); the served
+constraint test was not run against the old keys (the old code crashed on any constraint first).
