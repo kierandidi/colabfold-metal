@@ -736,7 +736,9 @@ std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, const s
     for (int step = 1; step <= steps; ++step) {
       double previous = levels[step - 1], level = levels[step];
       float tHat = (float)(previous * (1 + (level > gammaMin ? gamma0 : 0)));
-      double injected = noiseScale * std::sqrt(std::max(0.0, (double)tHat * tHat - previous * previous));
+      // Zero nominal churn stays zero after tHat is rounded to float32.
+      double injected = (level > gammaMin && gamma0 != 0)
+          ? noiseScale * std::sqrt(std::max(0.0, (double)tHat * tHat - previous * previous)) : 0.0;
       run("af3_augment", Grid{(uint32_t)ns, 1, 1}, 1024, AugmentArgs{dX, dNoisy, dMask, nullptr, dRot + (size_t)(step - 1) * ns * 12, dSeeds, atoms, atoms * ns,
                                                                      (uint)step, (float)injected});
       const double coef = SAMPLER.exponential ? std::pow(level / tHat, stepScale) - 1 : stepScale * (level - tHat) / tHat;
