@@ -18,12 +18,12 @@ kernel void af3_fold_rows(LF_ARGS(FoldRowsArgs)) {
     uint out4 = a.out_ >> 2;
     if (t >= a.in * out4) return;
     uint k = lf_udiv(t, out4);
-    ((device half4*)a.out)[t] = half4(a.scale[k] * float4(((device const half4*)a.w)[t]));
+    ((device half4*)a.out)[t] = lf_sat_half4(a.scale[k] * float4(((device const half4*)a.w)[t]));
     return;
   }
   if (t >= a.in * a.out_) return;
   uint k = lf_udiv(t, a.out_);
-  a.out[t] = (half)(a.scale[k] * (float)a.w[t]);
+  a.out[t] = lf_sat_half(a.scale[k] * (float)a.w[t]);
 }
 kernel void af3_fold_bias(LF_ARGS(FoldBiasArgs)) {
   uint o = (uint)LF_INDEX;
@@ -341,7 +341,7 @@ kernel void af3_bias_layout(constant BiasLayoutArgs& a [[buffer(0)]], uint3 tg [
       const uint i = i0 + r, j = j0 + tx;
       if (i < a.n && j < a.stride) {
         a.bias[((ulong)h * a.n + i) * a.stride + j] =
-          j < a.n ? (half)(a.scale * a.raw[((ulong)i * a.n + j) * a.ld + a.off + h]) : -INFINITY;
+          j < a.n ? lf_sat_half(a.scale * a.raw[((ulong)i * a.n + j) * a.ld + a.off + h]) : -INFINITY;
       }
     }
     return;
@@ -358,7 +358,7 @@ kernel void af3_bias_layout(constant BiasLayoutArgs& a [[buffer(0)]], uint3 tg [
     const uint i = i0 + r, j = j0 + tx;
     if (i < a.n && j < a.stride) {
       // (the padding past n is -inf: a key tile reaching past the last key masks it through the bias alone)
-      a.bias[((ulong)h * a.n + i) * a.stride + j] = j < a.n ? (half)(a.scale * tile[tx][r]) : -INFINITY;
+      a.bias[((ulong)h * a.n + i) * a.stride + j] = j < a.n ? lf_sat_half(a.scale * tile[tx][r]) : -INFINITY;
     }
   }
 }
@@ -416,7 +416,7 @@ kernel void af3_pair_bias(constant PairBiasArgs& a [[buffer(0)]], uint3 tg [[thr
       const float4 wb = a.wBias ? *(device const float4*)a.wBias : float4(0.f);
       _Pragma("clang loop unroll(full)")
       for (uint h = 0; h < 4; ++h) {
-        tile[(h * 8 + row_i) * 16 + col_j] = vj ? (half)((v[h] + wb[h] + eb) * M_LOG2E_F) : (half)(-INFINITY);
+        tile[(h * 8 + row_i) * 16 + col_j] = vj ? lf_sat_half((v[h] + wb[h] + eb) * M_LOG2E_F) : (half)(-INFINITY);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -473,8 +473,8 @@ kernel void af3_pair_bias(constant PairBiasArgs& a [[buffer(0)]], uint3 tg [[thr
         _Pragma("clang loop unroll(full)")
         for (uint t = 0; t < 4; ++t) {
           uint h = h_base + t;
-          tile[(h * 8 + row_i0) * 16 + col_j0] = vj0 ? (half)((v0[t] + wb[t] + eb0) * M_LOG2E_F) : (half)(-INFINITY);
-          tile[(h * 8 + row_i1) * 16 + col_j1] = vj1 ? (half)((v1[t] + wb[t] + eb1) * M_LOG2E_F) : (half)(-INFINITY);
+          tile[(h * 8 + row_i0) * 16 + col_j0] = vj0 ? lf_sat_half((v0[t] + wb[t] + eb0) * M_LOG2E_F) : (half)(-INFINITY);
+          tile[(h * 8 + row_i1) * 16 + col_j1] = vj1 ? lf_sat_half((v1[t] + wb[t] + eb1) * M_LOG2E_F) : (half)(-INFINITY);
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -544,8 +544,8 @@ kernel void af3_pair_bias(constant PairBiasArgs& a [[buffer(0)]], uint3 tg [[thr
       _Pragma("clang loop unroll(full)")
       for (uint t = 0; t < 4; ++t) {
         uint h = h_base + t;
-        tile[(h * 8 + row_i0) * 16 + col_j0] = vj0 ? (half)((v0[t] + wb[t] + eb0) * M_LOG2E_F) : (half)(-INFINITY);
-        tile[(h * 8 + row_i1) * 16 + col_j1] = vj1 ? (half)((v1[t] + wb[t] + eb1) * M_LOG2E_F) : (half)(-INFINITY);
+        tile[(h * 8 + row_i0) * 16 + col_j0] = vj0 ? lf_sat_half((v0[t] + wb[t] + eb0) * M_LOG2E_F) : (half)(-INFINITY);
+        tile[(h * 8 + row_i1) * 16 + col_j1] = vj1 ? lf_sat_half((v1[t] + wb[t] + eb1) * M_LOG2E_F) : (half)(-INFINITY);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -637,16 +637,16 @@ kernel void af3_pair_bias(constant PairBiasArgs& a [[buffer(0)]], uint3 tg [[thr
       _Pragma("clang loop unroll(full)")
       for (uint t = 0; t < 4; ++t) {
         uint h = tx + t;
-        tile[(h * 8 + row_i0) * 16 + col_j0] = vj0 ? (half)((v0_0[t] + wb0[t] + eb0) * M_LOG2E_F) : (half)(-INFINITY);
-        tile[(h * 8 + row_i1) * 16 + col_j1] = vj1 ? (half)((v1_0[t] + wb0[t] + eb1) * M_LOG2E_F) : (half)(-INFINITY);
+        tile[(h * 8 + row_i0) * 16 + col_j0] = vj0 ? lf_sat_half((v0_0[t] + wb0[t] + eb0) * M_LOG2E_F) : (half)(-INFINITY);
+        tile[(h * 8 + row_i1) * 16 + col_j1] = vj1 ? lf_sat_half((v1_0[t] + wb0[t] + eb1) * M_LOG2E_F) : (half)(-INFINITY);
       }
       if (tx == 0 || remH > 4) {
         const float4 wb1 = a.wBias ? *(device const float4*)(a.wBias + 8 + tx) : float4(0.f);
         _Pragma("clang loop unroll(full)")
         for (uint t = 0; t < 4; ++t) {
           uint h = tx + t;
-          tile[(h * 8 + row_i0) * 16 + 8 + col_j0] = vj0 ? (half)((v0_1[t] + wb1[t] + eb0) * M_LOG2E_F) : (half)(-INFINITY);
-          tile[(h * 8 + row_i1) * 16 + 8 + col_j1] = vj1 ? (half)((v1_1[t] + wb1[t] + eb1) * M_LOG2E_F) : (half)(-INFINITY);
+          tile[(h * 8 + row_i0) * 16 + 8 + col_j0] = vj0 ? lf_sat_half((v0_1[t] + wb1[t] + eb0) * M_LOG2E_F) : (half)(-INFINITY);
+          tile[(h * 8 + row_i1) * 16 + 8 + col_j1] = vj1 ? lf_sat_half((v1_1[t] + wb1[t] + eb1) * M_LOG2E_F) : (half)(-INFINITY);
         }
       }
     }
@@ -697,9 +697,9 @@ kernel void af3_msa_weights(constant MsaWeightsArgs& a [[buffer(0)]], uint3 tg [
   if (lane == 0) red[sg] = s;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   s = 0.f; for (int k = 0; k < 8; ++k) s += red[k];
-  float inv = 1.f / s;
+  float inv = s > 0.f ? 1.f / s : 0.f;
   for (uint j = tid; j < a.ld; j += 256)
-    out[j] = j < a.n ? (half)(exp(a.flat[((ulong)i * a.n + j) * a.heads + h] + 1e9f * (a.keyMask[j] - 1.f) - mx) * inv) : (half)0.f;
+    out[j] = j < a.n ? lf_sat_half(exp(a.flat[((ulong)i * a.n + j) * a.heads + h] + 1e9f * (a.keyMask[j] - 1.f) - mx) * inv) : (half)0.f;
 }
 kernel void af3_msa_v_heads(LF_ARGS(MsaVHeadsArgs)) {
   ulong t = LF_INDEX;
@@ -759,7 +759,7 @@ kernel void af3_msa_v_heads8_tiled(constant MsaVHeadsArgs& a [[buffer(0)]], uint
       uint j_ld = lf_udiv(jhe_ld, hd8);
       float m = a.mask[(ulong)s_ld * a.n + j_ld];
       half4 v0 = as_type<half4>(val.xy), v1 = as_type<half4>(val.zw);
-      val = uint4(as_type<uint2>(half4(float4(v0) * m)), as_type<uint2>(half4(float4(v1) * m)));
+      val = uint4(as_type<uint2>(lf_sat_half4(float4(v0) * m)), as_type<uint2>(lf_sat_half4(float4(v1) * m)));
     }
   }
   tile[ty][tx] = val;
@@ -806,17 +806,17 @@ kernel void af3_msa_from_heads8_tiled(constant MsaFromHeadsArgs& a [[buffer(0)]]
     const uint4 gv = ((device const uint4*)a.gate)[idx8];
     const half4 o0 = as_type<half4>(ov.xy), o1 = as_type<half4>(ov.zw);
     const half4 g0 = as_type<half4>(gv.xy), g1 = as_type<half4>(gv.zw);
-    const half4 r0 = half4(float4(o0) * (1.f / (1.f + exp(-float4(g0)))));
-    const half4 r1 = half4(float4(o1) * (1.f / (1.f + exp(-float4(g1)))));
+    const half4 r0 = lf_sat_half4(float4(o0) * (1.f / (1.f + exp(-float4(g0)))));
+    const half4 r1 = lf_sat_half4(float4(o1) * (1.f / (1.f + exp(-float4(g1)))));
     ((device uint4*)a.out)[idx8] = uint4(as_type<uint2>(r0), as_type<uint2>(r1));
   }
 }
 kernel void af3_mask_norm(LF_ARGS(MaskNormArgs)) {
-  uint t = (uint)LF_INDEX;
-  if (t >= a.L * a.L) return;
-  uint i = lf_udiv(t, a.L), j = t - i * a.L;
+  ulong t = LF_INDEX;
+  if (t >= (ulong)a.L * a.L) return;
+  ulong i = lf_udiv64(t, a.L), j = t - i * a.L;
   float s = 0;
-  for (uint q = 0; q < a.S; ++q) s += a.mask[q * a.L + i] * a.mask[q * a.L + j];
+  for (uint q = 0; q < a.S; ++q) s += a.mask[(ulong)q * a.L + i] * a.mask[(ulong)q * a.L + j];
   a.norm[t] = s;
 }
 kernel void af3_opm_left(LF_ARGS(OpmLeftArgs)) {          // lt [s][i][c] -> [i][c][s] (scaled)
@@ -826,7 +826,7 @@ kernel void af3_opm_left(LF_ARGS(OpmLeftArgs)) {          // lt [s][i][c] -> [i]
   uint s, c, i;      // (32-bit division where the index fits: the 64-bit one is slow)
   if (total <= 0xffffffffull) { uint r = lf_udiv((uint)t, a.S); s = (uint)t - r * a.S; i = lf_udiv(r, a.O); c = r - i * a.O; }
   else { s = (uint)(t % a.S); ulong r = t / a.S; c = (uint)(r % a.O); i = (uint)(r / a.O); }
-  a.out[t] = (half)((float)a.lt[((ulong)s * a.L + i) * a.O + c] * a.scale);
+  a.out[t] = lf_sat_half((float)a.lt[((ulong)s * a.L + i) * a.O + c] * a.scale);
 }
 kernel void af3_opm_permute(LF_ARGS(OpmPermuteArgs)) {    // Pm [(i, c)][(j, e)] -> X [(i, j)][(c, e)], eight halves a thread
   ulong t = LF_INDEX;
@@ -1006,25 +1006,25 @@ kernel void af3_ada_ln_128(constant AdaLnArgs& a [[buffer(0)]], uint3 tg [[threa
   float4 sv = ((device const float4*)(a.scale + pr))[lane];
   float4 y = (rawS ? sv : float4(lf_sigmoid(sv.x), lf_sigmoid(sv.y), lf_sigmoid(sv.z), lf_sigmoid(sv.w))) * nrm +
              (a.shift ? ((device const float4*)(a.shift + pr))[lane] : float4(0.f));
-  if (a.out) ((device half4*)(a.out + row * 128))[lane] = half4(y);
+  if (a.out) ((device half4*)(a.out + row * 128))[lane] = lf_sat_half4(y);
   if (a.kOut) {
     float4 ksc = ((device const float4*)(a.kScale + pr))[lane];
     float4 ksv = rawS ? ksc : float4(lf_sigmoid(ksc.x), lf_sigmoid(ksc.y), lf_sigmoid(ksc.z), lf_sigmoid(ksc.w));
     float4 ksh = ((device const float4*)(a.kShift + pr))[lane];
     if (!a.chained) {
-      ((device half4*)(a.kOut + row * 128))[lane] = half4(ksv * nrm + ksh);
+      ((device half4*)(a.kOut + row * 128))[lane] = lf_sat_half4(ksv * nrm + ksh);
     } else {
       float meank = simd_sum(y.x + y.y + y.z + y.w) / 128.f;
       float4 dk = y - meank;
       float invk = rsqrt(simd_sum(dk.x * dk.x + dk.y * dk.y + dk.z * dk.z + dk.w * dk.w) / 128.f + a.eps);
-      ((device half4*)(a.kOut + row * 128))[lane] = half4(ksv * (dk * invk) + ksh);
+      ((device half4*)(a.kOut + row * 128))[lane] = lf_sat_half4(ksv * (dk * invk) + ksh);
     }
   }
   if (a.fOut) {
     float4 fsc = ((device const float4*)(a.fScale + pr))[lane];
     float4 fsv = rawS ? fsc : float4(lf_sigmoid(fsc.x), lf_sigmoid(fsc.y), lf_sigmoid(fsc.z), lf_sigmoid(fsc.w));
     float4 fsh = ((device const float4*)(a.fShift + pr))[lane];
-    ((device half4*)(a.fOut + row * 128))[lane] = half4(fsv * nrm + fsh);
+    ((device half4*)(a.fOut + row * 128))[lane] = lf_sat_half4(fsv * nrm + fsh);
   }
 }
 kernel void af3_ada_ln_768(constant AdaLnArgs& a [[buffer(0)]], uint3 tg [[threadgroup_position_in_grid]], uint3 ng [[threadgroups_per_grid]],
@@ -1055,14 +1055,14 @@ kernel void af3_ada_ln_768(constant AdaLnArgs& a [[buffer(0)]], uint3 tg [[threa
       for (int i = 0; i < 6; ++i) {
         uint idx = lane + i * 32;
         float4 nrm = (xv[i] - mean) * inv;
-        out4[idx] = half4(sc4[idx] * nrm + sh4[idx]);
-        kout4[idx] = half4(ksc4[idx] * nrm + ksh4[idx]);
+        out4[idx] = lf_sat_half4(sc4[idx] * nrm + sh4[idx]);
+        kout4[idx] = lf_sat_half4(ksc4[idx] * nrm + ksh4[idx]);
       }
     } else {
       _Pragma("clang loop unroll(full)")
       for (int i = 0; i < 6; ++i) {
         uint idx = lane + i * 32;
-        out4[idx] = half4(sc4[idx] * ((xv[i] - mean) * inv) + sh4[idx]);
+        out4[idx] = lf_sat_half4(sc4[idx] * ((xv[i] - mean) * inv) + sh4[idx]);
       }
     }
     return;
@@ -1103,14 +1103,14 @@ kernel void af3_ada_ln_768(constant AdaLnArgs& a [[buffer(0)]], uint3 tg [[threa
     float4 sv = sc4[idx];
     float4 y = (rawS ? sv : float4(lf_sigmoid(sv.x), lf_sigmoid(sv.y), lf_sigmoid(sv.z), lf_sigmoid(sv.w))) * nrm +
                (sh4 ? sh4[idx] : float4(0.f));
-    if (out4) out4[idx] = half4(y);
+    if (out4) out4[idx] = lf_sat_half4(y);
     if (kout4) {
       float4 ksv = ksc4[idx];
-      kout4[idx] = half4((rawS ? ksv : float4(lf_sigmoid(ksv.x), lf_sigmoid(ksv.y), lf_sigmoid(ksv.z), lf_sigmoid(ksv.w))) * nrm + ksh4[idx]);
+      kout4[idx] = lf_sat_half4((rawS ? ksv : float4(lf_sigmoid(ksv.x), lf_sigmoid(ksv.y), lf_sigmoid(ksv.z), lf_sigmoid(ksv.w))) * nrm + ksh4[idx]);
     }
     if (fout4) {
       float4 fsv = fsc4[idx];
-      fout4[idx] = half4((rawS ? fsv : float4(lf_sigmoid(fsv.x), lf_sigmoid(fsv.y), lf_sigmoid(fsv.z), lf_sigmoid(fsv.w))) * nrm + fsh4[idx]);
+      fout4[idx] = lf_sat_half4((rawS ? fsv : float4(lf_sigmoid(fsv.x), lf_sigmoid(fsv.y), lf_sigmoid(fsv.z), lf_sigmoid(fsv.w))) * nrm + fsh4[idx]);
     }
   }
 }
@@ -1148,17 +1148,17 @@ kernel void af3_ada_ln(constant AdaLnArgs& a [[buffer(0)]], uint3 tg [[threadgro
   for (uint c = lane; c < a.C; c += 32) {
     float nrm = (x[c] - mean) * inv;
     float sc = a.scale[pr + c], y = (rawS ? sc : lf_sigmoid(sc)) * nrm + (a.shift ? a.shift[pr + c] : 0.f);
-    if (a.out) a.out[row * a.C + c] = (half)y;
+    if (a.out) a.out[row * a.C + c] = lf_sat_half(y);
     if (a.outF) a.outF[row * a.C + c] = y;
     if (a.kOut) {
       if (!a.chained) {
         float ksc = a.kScale[pr + c], ky = (rawS ? ksc : lf_sigmoid(ksc)) * nrm + a.kShift[pr + c];
-        a.kOut[row * a.C + c] = (half)ky;
+        a.kOut[row * a.C + c] = lf_sat_half(ky);
       } else sk += y;
     }
     if (a.fOut) {
       float fsc = a.fScale[pr + c], fy = (rawS ? fsc : lf_sigmoid(fsc)) * nrm + a.fShift[pr + c];
-      a.fOut[row * a.C + c] = (half)fy;
+      a.fOut[row * a.C + c] = lf_sat_half(fy);
     }
   }
   if (a.kOut && a.chained) {
@@ -1173,7 +1173,7 @@ kernel void af3_ada_ln(constant AdaLnArgs& a [[buffer(0)]], uint3 tg [[threadgro
       float nrm = (x[c] - mean) * inv;
       float sc = a.scale[pr + c], y = (rawS ? sc : lf_sigmoid(sc)) * nrm + (a.shift ? a.shift[pr + c] : 0.f);
       float ksc = a.kScale[pr + c], ky = (rawS ? ksc : lf_sigmoid(ksc)) * ((y - meank) * invk) + a.kShift[pr + c];
-      a.kOut[row * a.C + c] = (half)ky;
+      a.kOut[row * a.C + c] = lf_sat_half(ky);
     }
   }
 }
@@ -1227,12 +1227,12 @@ kernel void af3_atom_attention(constant AtomAttnArgs& a [[buffer(0)]], uint3 tg 
     for (uint key = lane; key < a.keys; key += 32) { float p = exp(Ps[sg][key] - mx); Ps[sg][key] = p; sum += p; }
     sum = simd_sum(sum);
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    float inv = 1.f / sum;
+    float inv = sum > 0.f ? 1.f / sum : 0.f;
     for (uint e = lane; e < D; e += 32) {
       float acc = 0.f;
       for (uint key = 0; key < a.keys; ++key) acc += Ps[sg][key] * (float)Vs[key * LD + e];
       float g = (float)a.qg[qrow * W2 + Wd + h * D + e];
-      half yh = (half)(acc * inv * lf_sigmoid(g));
+      half yh = lf_sat_half(acc * inv * lf_sigmoid(g));
       if (a.act) a.act[qrow * Wd + h * D + e] += (float)yh * 2.f * a.zg[((ulong)ss * a.queries + qi) * Wd + h * D + e];
       else a.out[qrow * Wd + h * D + e] = yh;
     }
@@ -1288,21 +1288,21 @@ kernel void af3_encoder_start(LF_ARGS(EncoderStartArgs)) {
       float4 nrm = d * inv;
       ulong pr = (ulong)gq * 128;
       float4 y = ((device const float4*)(a.qScale + pr))[c4] * nrm + ((device const float4*)(a.qShift + pr))[c4];
-      ((device half4*)a.xq)[t] = half4(y);
+      ((device half4*)a.xq)[t] = lf_sat_half4(y);
       float4 ksv = ((device const float4*)(a.kScale + pr))[c4];
       float4 ksh = ((device const float4*)(a.kShift + pr))[c4];
       if (!a.chained) {
-        ((device half4*)a.xk)[t] = half4(ksv * nrm + ksh);
+        ((device half4*)a.xk)[t] = lf_sat_half4(ksv * nrm + ksh);
       } else {
         float meank = simd_sum(y.x + y.y + y.z + y.w) / 128.f;
         float4 dk = y - meank;
         float invk = rsqrt(simd_sum(dk.x * dk.x + dk.y * dk.y + dk.z * dk.z + dk.w * dk.w) / 128.f + a.eps);
-        ((device half4*)a.xk)[t] = half4(ksv * (dk * invk) + ksh);
+        ((device half4*)a.xk)[t] = lf_sat_half4(ksv * (dk * invk) + ksh);
       }
       if (a.fOut) {
         float4 fsv = ((device const float4*)(a.fScale + pr))[c4];
         float4 fsh = ((device const float4*)(a.fShift + pr))[c4];
-        ((device half4*)a.fOut)[t] = half4(fsv * nrm + fsh);
+        ((device half4*)a.fOut)[t] = lf_sat_half4(fsv * nrm + fsh);
       }
     }
     return;
@@ -1404,10 +1404,10 @@ kernel void af3_aggregate(constant AggregateArgs& a [[buffer(0)]], uint3 tg [[th
       for (int i = 0; i < 6; ++i) {
         float4 nrm = (xv[i] - mean) * inv;
         float4 sv = sc4[i * 32];
-        xout4[i * 32] = half4((rawS ? sv : float4(lf_sigmoid(sv.x), lf_sigmoid(sv.y), lf_sigmoid(sv.z), lf_sigmoid(sv.w))) * nrm + sh4[i * 32]);
+        xout4[i * 32] = lf_sat_half4((rawS ? sv : float4(lf_sigmoid(sv.x), lf_sigmoid(sv.y), lf_sigmoid(sv.z), lf_sigmoid(sv.w))) * nrm + sh4[i * 32]);
         if (fout4) {
           float4 fsv = fsc4[i * 32];
-          fout4[i * 32] = half4((rawS ? fsv : float4(lf_sigmoid(fsv.x), lf_sigmoid(fsv.y), lf_sigmoid(fsv.z), lf_sigmoid(fsv.w))) * nrm + fsh4[i * 32]);
+          fout4[i * 32] = lf_sat_half4((rawS ? fsv : float4(lf_sigmoid(fsv.x), lf_sigmoid(fsv.y), lf_sigmoid(fsv.z), lf_sigmoid(fsv.w))) * nrm + fsh4[i * 32]);
         }
       }
     }
@@ -1473,7 +1473,7 @@ kernel void af3_target_feat_sum(LF_ARGS(TargetFeatSumArgs)) {
   if (a.dnRes && a.isDna && a.isDna[token] != 0) v += (aa == 30 ? a.dnRes[c] : 0.f) + a.profile[token * 31 + 30] * a.dnProf[c];
   int mol = a.isLigand && a.isLigand[token] ? 3 : a.isRna && a.isRna[token] ? 2 : a.isDna && a.isDna[token] ? 1 : 0;
   v += a.wMol[mol * a.C + c];
-  v += a.wMethod[1 * a.C + c];                  // x-ray diffraction, the default method
+  v += a.wMethod[a.method * a.C + c];           // x-ray diffraction (1) unless the batch says (Boltz's affinity pass: "other", 4)
   v += a.wMod[(a.isModified && a.isModified[token] ? 1 : 0) * a.C + c];
   a.tf[t] += v;
 }
@@ -1583,7 +1583,7 @@ kernel void af3_fold_cond(LF_ARGS(FoldCondArgs)) {
   uint t = (uint)LF_INDEX;
   if (t >= a.Cc * a.C) return;
   uint k = lf_udiv(t, a.C), c = t - k * a.C;
-  a.out[k * a.ld + a.off + c] = (half)((a.scale ? a.scale[k] : 1.f) * (float)a.w[t]);
+  a.out[k * a.ld + a.off + c] = lf_sat_half((a.scale ? a.scale[k] : 1.f) * (float)a.w[t]);
 }
 kernel void af3_gated_res_strided(LF_ARGS(GatedResStridedArgs)) {
   ulong t = LF_INDEX;
@@ -1609,21 +1609,21 @@ kernel void af3_broadcast_skip(LF_ARGS(BroadcastSkipArgs)) {
       float4 nrm = d * inv;
       ulong pr = (ulong)gq * 128;
       float4 y = ((device const float4*)(a.qScale + pr))[c4] * nrm + ((device const float4*)(a.qShift + pr))[c4];
-      ((device half4*)a.xq)[t] = half4(y);
+      ((device half4*)a.xq)[t] = lf_sat_half4(y);
       float4 ksv = ((device const float4*)(a.kScale + pr))[c4];
       float4 ksh = ((device const float4*)(a.kShift + pr))[c4];
       if (!a.chained) {
-        ((device half4*)a.xk)[t] = half4(ksv * nrm + ksh);
+        ((device half4*)a.xk)[t] = lf_sat_half4(ksv * nrm + ksh);
       } else {
         float meank = simd_sum(y.x + y.y + y.z + y.w) / 128.f;
         float4 dk = y - meank;
         float invk = rsqrt(simd_sum(dk.x * dk.x + dk.y * dk.y + dk.z * dk.z + dk.w * dk.w) / 128.f + a.eps);
-        ((device half4*)a.xk)[t] = half4(ksv * (dk * invk) + ksh);
+        ((device half4*)a.xk)[t] = lf_sat_half4(ksv * (dk * invk) + ksh);
       }
       if (a.fOut) {
         float4 fsv = ((device const float4*)(a.fScale + pr))[c4];
         float4 fsh = ((device const float4*)(a.fShift + pr))[c4];
-        ((device half4*)a.fOut)[t] = half4(fsv * nrm + fsh);
+        ((device half4*)a.fOut)[t] = lf_sat_half4(fsv * nrm + fsh);
       }
     }
     return;
@@ -1987,8 +1987,8 @@ kernel void af3_atom_attention_mma(constant AtomAttnArgs& a [[buffer(0)]], uint3
     device const half* src = a.qg + ((ulong)s * Q + qi) * W2 + h * D + d;
     float4 f0 = float4(*(device const half4*)src) + *(device const float4*)(a.qBias + h * D + d);
     float4 f1 = float4(*(device const half4*)(src + 4)) + *(device const float4*)(a.qBias + h * D + d + 4);
-    *(threadgroup half4*)(KV + qi * LD + d) = half4(f0 * qs);
-    *(threadgroup half4*)(KV + qi * LD + d + 4) = half4(f1 * qs);
+    *(threadgroup half4*)(KV + qi * LD + d) = lf_sat_half4(f0 * qs);
+    *(threadgroup half4*)(KV + qi * LD + d + 4) = lf_sat_half4(f1 * qs);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   simdgroup_half8x8 qf[DF];
@@ -2087,7 +2087,7 @@ kernel void af3_atom_attention_mma(constant AtomAttnArgs& a [[buffer(0)]], uint3
     }
   const ulong qrow = (ulong)s * Q + q;
   device const half* g = a.qg + qrow * W2 + Wd + h * D;
-  const float inv = 1.f / sum;
+  const float inv = sum > 0.f ? 1.f / sum : 0.f;
   if (a.act) {
     device float* actOut = a.act + qrow * Wd + h * D;
     device const float* zg = a.zg + ((ulong)ss * Q + q) * Wd + h * D;
@@ -2095,7 +2095,7 @@ kernel void af3_atom_attention_mma(constant AtomAttnArgs& a [[buffer(0)]], uint3
       thread auto& oe = o[c].thread_elements();
       const int d = c * 8 + sn;
       half2 gv = *(device const half2*)(g + d);
-      half2 yh(half(oe[0] * inv * lf_sigmoid((float)gv.x)), half(oe[1] * inv * lf_sigmoid((float)gv.y)));
+      half2 yh = lf_sat_half2(float2(oe[0] * inv * lf_sigmoid((float)gv.x), oe[1] * inv * lf_sigmoid((float)gv.y)));
       float2 zv = *(device const float2*)(zg + d);
       *(device float2*)(actOut + d) += float2(yh) * 2.f * zv;
     }
@@ -2106,7 +2106,7 @@ kernel void af3_atom_attention_mma(constant AtomAttnArgs& a [[buffer(0)]], uint3
     thread auto& oe = o[c].thread_elements();
     const int d = c * 8 + sn;
     half2 gv = *(device const half2*)(g + d);
-    *(device half2*)(out + d) = half2(half(oe[0] * inv * lf_sigmoid((float)gv.x)), half(oe[1] * inv * lf_sigmoid((float)gv.y)));
+    *(device half2*)(out + d) = lf_sat_half2(float2(oe[0] * inv * lf_sigmoid((float)gv.x), oe[1] * inv * lf_sigmoid((float)gv.y)));
   }
 }
 template [[host_name("af3_atom_attention_mma16")]] kernel void af3_atom_attention_mma<16>(constant AtomAttnArgs&, uint3, uint, uint, uint);
@@ -2205,7 +2205,7 @@ kernel void af3_kq_norm(constant KqNormArgs& a [[buffer(0)]], uint3 tg [[threadg
     _Pragma("clang loop unroll(full)")
     for (int i = 0; i < 6; ++i) {
       uint idx = lane + i * 32;
-      x4[idx] = half4((xv[i] - mean) * inv * sc4[idx] + of4[idx]);
+      x4[idx] = lf_sat_half4((xv[i] - mean) * inv * sc4[idx] + of4[idx]);
     }
     return;
   }
@@ -2218,7 +2218,7 @@ kernel void af3_kq_norm(constant KqNormArgs& a [[buffer(0)]], uint3 tg [[threadg
     float mean = simd_sum(xv.x + xv.y + xv.z + xv.w) / 128.f;
     float4 d = xv - mean;
     float inv = rsqrt(simd_sum(dot(d, d)) / 128.f + 1e-5f);
-    x4[lane] = half4(d * inv * sc4[lane] + of4[lane]);
+    x4[lane] = lf_sat_half4(d * inv * sc4[lane] + of4[lane]);
     return;
   }
   float s = 0.f;
@@ -2227,7 +2227,7 @@ kernel void af3_kq_norm(constant KqNormArgs& a [[buffer(0)]], uint3 tg [[threadg
   for (uint c = lane; c < a.Wd; c += 32) { float d = (float)x[c] + (qb ? qb[c] : 0.f) - mean; v += d * d; }
   float inv = rsqrt(simd_sum(v) / a.Wd + 1e-5f);
   for (uint c = lane; c < a.Wd; c += 32)
-    x[c] = (half)(((float)x[c] + (qb ? qb[c] : 0.f) - mean) * inv * sc[c] + of[c]);
+    x[c] = lf_sat_half(((float)x[c] + (qb ? qb[c] : 0.f) - mean) * inv * sc[c] + of[c]);
 }
 // (float, where the reference's is double - Metal has none; the step is 1e-3 rather than 1e-4 for it)
 inline float lf_improper(float3 a, float3 b, float3 c, float3 d) {

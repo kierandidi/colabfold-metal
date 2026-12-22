@@ -21,7 +21,7 @@ kernel void rfd4p_rms_norm(constant RfdRmsArgs& a [[buffer(0)]], uint3 tg [[thre
   for (int c = lane; c < a.C; c += 32) {
     const float v = (x ? x[c] : (float)xh[c]) * inv * (a.w ? a.w[c] : 1.f);
     if (a.y) a.y[row * ldy + c] = v;
-    if (a.yh) a.yh[row * ldy + c] = (half)v;
+    if (a.yh) a.yh[row * ldy + c] = lf_sat_half(v);
   }
 }
 
@@ -43,7 +43,7 @@ kernel void rfd4p_rms_inv(constant RfdRmsInvArgs& a [[buffer(0)]], uint3 tg [[th
 kernel void rfd4p_bias_scale(LF_ARGS(RfdBiasScaleArgs)) {
   const ulong t = LF_INDEX;
   if (t >= a.rows * (ulong)a.heads) return;
-  a.bias[t] = (half)((float)a.bias[t] * a.inv[t % a.rows]);
+  a.bias[t] = lf_sat_half((float)a.bias[t] * a.inv[t % a.rows]);
 }
 
 kernel void rfd4p_rms_norm2(constant RfdRms2Args& a [[buffer(0)]], uint3 tg [[threadgroup_position_in_grid]],
@@ -59,7 +59,7 @@ kernel void rfd4p_rms_norm2(constant RfdRms2Args& a [[buffer(0)]], uint3 tg [[th
   float s = 0;
   for (uint c = lane; c < a.C; c += 32) { const float v = (float)x[c]; s += v * v; }
   const float inv = rsqrt(simd_sum(s) / (float)a.C + a.eps);
-  for (uint c = lane; c < a.C; c += 32) y[c] = (half)((float)x[c] * inv * w[c]);
+  for (uint c = lane; c < a.C; c += 32) y[c] = lf_sat_half((float)x[c] * inv * w[c]);
 }
 
 kernel void rfd4p_swiglu(LF_ARGS(RfdSwigluArgs)) {
@@ -85,7 +85,7 @@ kernel void rfd4p_adaln_bcast(constant RfdAdalnArgs& a [[buffer(0)]], uint3 tg [
   for (int c = lane; c < a.C; c += 32) {
     const float v = x[c] * inv * lf_sigmoid(a.gamma[c]) + a.beta[c];
     if (a.y) a.y[row * a.C + c] = v;
-    if (a.yh) a.yh[row * a.C + c] = (half)v;
+    if (a.yh) a.yh[row * a.C + c] = lf_sat_half(v);
   }
 }
 
@@ -104,7 +104,7 @@ kernel void rfd4p_adaln_rows(constant RfdAdalnRowsArgs& a [[buffer(0)]], uint3 t
   for (int c = lane; c < a.C; c += 32) {
     const float v = x[c] * inv * lf_sigmoid(gm[c]) + bt[c];
     if (a.y) a.y[row * a.C + c] = v;
-    if (a.yh) a.yh[row * a.C + c] = (half)v;
+    if (a.yh) a.yh[row * a.C + c] = lf_sat_half(v);
   }
 }
 
@@ -178,7 +178,7 @@ kernel void rfd4p_attention(constant RfdAttnArgs& a [[buffer(0)]], uint3 tg [[th
     const ulong at = (ulong)i * W + h * D + d;
     const float v = lf_sigmoid(a.g[at]) * acc;
     if (a.out) a.out[at] = v;
-    if (a.outH) a.outH[at] = (half)v;
+    if (a.outH) a.outH[at] = lf_sat_half(v);
   }
 }
 
@@ -336,8 +336,8 @@ kernel void rfd4p_center(constant RfdCenterArgs& a [[buffer(0)]], uint3 tg [[thr
 kernel void rfd4p_tri_ab_hm(LF_ARGS(RfdTriAbHArgs)) {
   const ulong t = LF_INDEX;
   if (t >= a.rows * (ulong)a.T) return;
-  a.aT[t] = (half)((float)a.aP[t] * lf_sigmoid((float)a.aG[t]));
-  a.bT[t] = (half)((float)a.bP[t] * lf_sigmoid((float)a.bG[t]));
+  a.aT[t] = lf_sat_half((float)a.aP[t] * lf_sigmoid((float)a.aG[t]));
+  a.bT[t] = lf_sat_half((float)a.bP[t] * lf_sigmoid((float)a.bG[t]));
 }
 
 // the same gate with the projections' biases, as a SEPARATE kernel so the common path pays nothing: a channel
@@ -351,8 +351,8 @@ kernel void rfd4p_tri_ab_hmb(LF_ARGS(RfdTriAbHArgs)) {
   const float ag = (float)a.aG[t] + (a.baG ? a.baG[c] : 0.f);
   const float bp = (float)a.bP[t] + (a.bbP ? a.bbP[c] : 0.f);
   const float bg = (float)a.bG[t] + (a.bbG ? a.bbG[c] : 0.f);
-  a.aT[t] = (half)(ap * lf_sigmoid(ag));
-  a.bT[t] = (half)(bp * lf_sigmoid(bg));
+  a.aT[t] = lf_sat_half(ap * lf_sigmoid(ag));
+  a.bT[t] = lf_sat_half(bp * lf_sigmoid(bg));
 }
 
 kernel void rfd4p_swiglu_h(LF_ARGS(RfdSwigluHArgs)) {
@@ -381,7 +381,7 @@ kernel void rfd4p_pair_write_h(constant RfdPairWriteHArgs& a [[buffer(0)]], uint
 kernel void rfd4p_add_h(LF_ARGS(RfdAddHArgs)) {
   const ulong t = LF_INDEX;
   if (t >= a.n) return;
-  a.y[t] = (half)((float)a.a[t] + (float)a.b[t]);
+  a.y[t] = lf_sat_half((float)a.a[t] + (float)a.b[t]);
 }
 
 kernel void rfd4p_transpose_h(LF_ARGS(RfdTransposeHArgs)) {

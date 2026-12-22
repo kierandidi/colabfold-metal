@@ -299,7 +299,7 @@ kernel void lf_gemm(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threadgroup_
           for (int t = 0; t < 2; ++t) { \
             float v = g.alpha * (float)e[t] + bv2[t]; \
             if (g.epilogue & 2) v = max(v, 0.f); \
-            if constexpr (metal::is_same_v<TC, half>) { const half hv = (half)clamp(v, -65504.f, 65504.f); o[t] = hv; if constexpr ((EP & 128) != 0) e[t] = (float)hv; } \
+            if constexpr (metal::is_same_v<TC, half>) { const half hv = lf_sat_half(v); o[t] = hv; if constexpr ((EP & 128) != 0) e[t] = (float)hv; } \
             else { o[t] = (TC)v; if constexpr ((EP & 128) != 0) e[t] = v; } \
           } \
           simdgroup_store(om, D + (ulong)(j) * g.ldd + (i), (ulong)g.ldd); \
@@ -354,7 +354,7 @@ kernel void lf_gemm(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threadgroup_
         if (g.epilogue & 32) v = 0.5f * v * (1.f + lf_erf(v * 0.70710678118654752f)); \
       } \
       if constexpr (metal::is_same_v<TC, half> == ((EP & 8) != 0)) e[t] = v; \
-      else if constexpr (metal::is_same_v<TC, half>) { const half hv = (half)clamp(v, -65504.f, 65504.f); o[t] = hv; if constexpr ((EP & 128) != 0) e[t] = (float)hv; } \
+      else if constexpr (metal::is_same_v<TC, half>) { const half hv = lf_sat_half(v); o[t] = hv; if constexpr ((EP & 128) != 0) e[t] = (float)hv; } \
       else { o[t] = (TC)v; if constexpr ((EP & 128) != 0) e[t] = v; } \
     } \
     if constexpr (metal::is_same_v<TC, half> == ((EP & 8) != 0)) simdgroup_store(acc[a][b], D + (ulong)(j) * g.ldd + (i), (ulong)g.ldd); \
@@ -466,7 +466,7 @@ kernel void lf_gemm(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threadgroup_
               if (g.aux3) {
                 simdgroup_matrix<half, 8, 8> hm;
                 thread auto& h = hm.thread_elements();
-                h[0] = (half)clamp(r0, -65504.f, 65504.f); h[1] = (half)clamp(r1, -65504.f, 65504.f);
+                h[0] = lf_sat_half(r0); h[1] = lf_sat_half(r1);
                 simdgroup_store(hm, (device half*)g.aux3 + (ulong)j * g.ldd + i, (ulong)g.ldd);
               }
             }
@@ -484,7 +484,7 @@ kernel void lf_gemm(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threadgroup_
               float2 res = cv + g.alpha * float2((float)e[0], (float)e[1]) * gm;
               if (g.aux2) res *= rm;
               *(device float2*)(dp0 + i) = res;
-              if (hp0) *(device half2*)(hp0 + i) = half2(clamp(res, -65504.f, 65504.f));
+              if (hp0) *(device half2*)(hp0 + i) = lf_sat_half2(res);
             }
           }
         }
@@ -640,7 +640,7 @@ kernel void lf_gemm(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threadgroup_
             simdgroup_matrix<half, 8, 8> om;
             thread auto& o = om.thread_elements();
             _Pragma("clang loop unroll(full)")
-            for (int t = 0; t < 2; ++t) o[t] = (half)clamp(g.alpha * (float)e[t], -65504.f, 65504.f);
+            for (int t = 0; t < 2; ++t) o[t] = lf_sat_half(g.alpha * (float)e[t]);
             simdgroup_store(om, D + (((ulong)ii * L + jj) * O + cc) * O + ee, (ulong)O);
             continue;
           }
@@ -665,7 +665,7 @@ kernel void lf_gemm(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threadgroup_
             if (g.aux3) {
               simdgroup_matrix<half, 8, 8> hm;
               thread auto& h = hm.thread_elements();
-              h[0] = (half)clamp((float)o[0], -65504.f, 65504.f); h[1] = (half)clamp((float)o[1], -65504.f, 65504.f);
+              h[0] = lf_sat_half((float)o[0]); h[1] = lf_sat_half((float)o[1]);
               simdgroup_store(hm, (device half*)g.aux3 + (ulong)j * g.ldd + i, (ulong)g.ldd);
             }
             continue;
@@ -733,7 +733,7 @@ kernel void lf_gemm(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threadgroup_
               float res = lf_ldf(C + (ulong)ic + (ulong)jr * g.ldc) + v * gm;
               if (g.aux2) res *= ((device const float*)g.aux2)[r];
               lf_st(D, (ulong)ic + (ulong)jr * g.ldd, res);
-              if (g.aux3) ((device half*)g.aux3)[(ulong)ic + (ulong)jr * g.ldd] = (half)clamp(res, -65504.f, 65504.f);
+              if (g.aux3) ((device half*)g.aux3)[(ulong)ic + (ulong)jr * g.ldd] = lf_sat_half(res);
               continue;
             }
             if (g.epilogue & 524288) {
@@ -770,7 +770,7 @@ kernel void lf_gemm(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threadgroup_
             const float nv = ((device const float*)g.aux)[(uint)jr * (uint)g.tgNp + jTok];
             v = cv + (g.tgC ? v / max(nv, 1.f) + bCol : (bCol + v) / (1e-3f + nv));
             lf_st(D, (ulong)ic + (ulong)jr * g.ldd, v);
-            if constexpr ((EP & 128) != 0) e[t] = metal::is_same_v<TC, half> ? (float)(half)clamp(v, -65504.f, 65504.f) : v;
+            if constexpr ((EP & 128) != 0) e[t] = metal::is_same_v<TC, half> ? (float)lf_sat_half(v) : v;
             continue;
           }
         }
@@ -782,7 +782,7 @@ kernel void lf_gemm(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threadgroup_
           }
           v = cv + (float)((device const half*)g.aux)[(ulong)ic + (ulong)jr * g.ldaux] * (1.f / (1.f + exp(-v)));
           lf_st(D, (ulong)ic + (ulong)jr * g.ldd, v);
-          if constexpr ((EP & 128) != 0) e[t] = metal::is_same_v<TC, half> ? (float)(half)clamp(v, -65504.f, 65504.f) : v;
+          if constexpr ((EP & 128) != 0) e[t] = metal::is_same_v<TC, half> ? (float)lf_sat_half(v) : v;
           continue;
         }
         if (g.beta != 0.f) {
@@ -799,7 +799,7 @@ kernel void lf_gemm(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threadgroup_
         if (g.epilogue & 2) v = max(v, 0.f);
         if (g.epilogue & 32) v = 0.5f * v * (1.f + lf_erf(v * 0.70710678118654752f));   // (GELU, erf's)
         lf_st(D, (ulong)ic + (ulong)jr * g.ldd, v);
-        if constexpr ((EP & 128) != 0) e[t] = metal::is_same_v<TC, half> ? (float)(half)clamp(v, -65504.f, 65504.f) : v;
+        if constexpr ((EP & 128) != 0) e[t] = metal::is_same_v<TC, half> ? (float)lf_sat_half(v) : v;
       }
     }
   }
@@ -938,8 +938,8 @@ kernel void lf_gemm_dual(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threadg
       simdgroup_half8x8 vm;
       thread auto& ev = acc[a][b].thread_elements();
       thread auto& v = vm.thread_elements();
-      v[0] = (half)clamp(ev[0] + bv[0], -65504.f, 65504.f);
-      v[1] = (half)clamp(ev[1] + bv[1], -65504.f, 65504.f);
+      v[0] = lf_sat_half(ev[0] + bv[0]);
+      v[1] = lf_sat_half(ev[1] + bv[1]);
       simdgroup_store(vm, Vs + (sr + a * 8) * WROW + sc + b * 8, WROW);
       acc[a][b] = simdgroup_float8x8(0.f);
     }
@@ -993,7 +993,7 @@ kernel void lf_gemm_dual(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threadg
           const float gval = eg[t] + bg2[b][t];
           const float res = (float)o[t] + (float)ev[t] * (1.f / (1.f + exp(-gval)));
           if constexpr (metal::is_same_v<TC, half>) {
-            const half hv = (half)clamp(res, -65504.f, 65504.f);
+            const half hv = lf_sat_half(res);
             o[t] = hv;
             if constexpr (LN) eg[t] = (float)hv;
           } else {
@@ -1020,7 +1020,7 @@ kernel void lf_gemm_dual(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threadg
         const float gval = eg[t] + bg2[b][t];
         const float res = lf_ldf(C + (ulong)jr * g.ldc + ic) + (float)ev[t] * (1.f / (1.f + exp(-gval)));
         if constexpr (metal::is_same_v<TC, half>) {
-          const half hv = (half)clamp(res, -65504.f, 65504.f);
+          const half hv = lf_sat_half(res);
           D[(ulong)jr * g.ldd + ic] = hv;
           if constexpr (LN) eg[t] = (float)hv;
         } else {

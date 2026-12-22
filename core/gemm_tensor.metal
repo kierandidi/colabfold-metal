@@ -25,6 +25,9 @@ inline uint lf_udiv(uint a, uint d) {
 inline half lf_sat_half(float v) {
   return (half)(isfinite(v) ? clamp(v, -65504.f, 65504.f) : v);
 }
+inline half2 lf_sat_half2(float2 v) {
+  return half2(select(v, clamp(v, -65504.f, 65504.f), isfinite(v)));
+}
 inline half4 lf_sat_half4(float4 v) {
   return half4(select(v, clamp(v, -65504.f, 65504.f), isfinite(v)));
 }
@@ -495,15 +498,15 @@ kernel void lf_gemm_tensor(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threa
               const int i = col0 + k * 32;
               const float4 nrm = (xv[r_idx][k] - mean[r_idx]) * inv;
               const float4 y = *(device const float4*)(sc0 + i) * nrm + (of0 ? *(device const float4*)(of0 + i) : float4(0.f));
-              *(device half4*)(out0 + i) = half4(y);
+              *(device half4*)(out0 + i) = lf_sat_half4(y);
               if (fout0) {
                 const float4 fy = *(device const float4*)(fsc0 + i) * nrm + *(device const float4*)(fof0 + i);
-                *(device half4*)(fout0 + i) = half4(fy);
+                *(device half4*)(fout0 + i) = lf_sat_half4(fy);
               }
               if (g.lnOut2) {
                 if (!g.lnPad) {
                   const float4 ky = *(device const float4*)(ksc0 + i) * nrm + (kof0 ? *(device const float4*)(kof0 + i) : float4(0.f));
-                  *(device half4*)(kout0 + i) = half4(ky);
+                  *(device half4*)(kout0 + i) = lf_sat_half4(ky);
                 } else {
                   yv[r_idx][k] = y;
                   sk_row[r_idx] += y.x + y.y + y.z + y.w;
@@ -552,7 +555,7 @@ kernel void lf_gemm_tensor(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threa
                 const int i = col0 + k * 32;
                 const float4 ky = *(device const float4*)(ksc0 + i) * ((yv[r_idx][k] - meank[r_idx]) * invk) +
                                   (kof0 ? *(device const float4*)(kof0 + i) : float4(0.f));
-                *(device half4*)(kout0 + i) = half4(ky);
+                *(device half4*)(kout0 + i) = lf_sat_half4(ky);
               }
             }
           }
@@ -679,7 +682,7 @@ kernel void lf_gemm_tensor(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threa
                 const uint16_t e = bs[r_idx] + k * 8;
                 const float4 cv = float4((float)c[e], (float)c[e + 1], (float)c[e + 2], (float)c[e + 3]);
                 const float4 uv = inv_row[r_idx] * (pv + sq_row[r_idx] * cv + dq_row[r_idx] * qv) + bv;
-                *(device half2*)(D + (ulong)(i >> 1) + (ulong)j * g.ldd) = half2(fast::divide(uv.xy, 1.f + fast::exp(-uv.xy)) * uv.zw);
+                *(device half2*)(D + (ulong)(i >> 1) + (ulong)j * g.ldd) = lf_sat_half2(fast::divide(uv.xy, 1.f + fast::exp(-uv.xy)) * uv.zw);
               }
             }
           }
@@ -702,7 +705,7 @@ kernel void lf_gemm_tensor(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threa
           const float4 bv = *(device const float4*)(qb + g.m + i);
           const float4 cv = float4((float)c[e], (float)c[e + 1], (float)c[e + 2], (float)c[e + 3]);
           const float4 uv = inv * (pv + sq * cv + dq * qv) + bv;
-          *(device half2*)(D + (ulong)(i >> 1) + (ulong)j * g.ldd) = half2(fast::divide(uv.xy, 1.f + fast::exp(-uv.xy)) * uv.zw);
+          *(device half2*)(D + (ulong)(i >> 1) + (ulong)j * g.ldd) = lf_sat_half2(fast::divide(uv.xy, 1.f + fast::exp(-uv.xy)) * uv.zw);
         }
         return;
       }
@@ -964,7 +967,7 @@ kernel void lf_gemm_tensor(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threa
               if (!fullM && col0 + k * CSTEP >= g.m) continue;
               const uint16_t e = (uint16_t)(e0 + k * 8);
               const float4 v = g.alpha * float4((float)c[e], (float)c[e + 1], (float)c[e + 2], (float)c[e + 3]);
-              *(device half4*)(D + (((rowBase + jj4[k]) * O + cc) * O + ee4[k])) = half4(v);
+              *(device half4*)(D + (((rowBase + jj4[k]) * O + cc) * O + ee4[k])) = lf_sat_half4(v);
             }
           }
           return;
@@ -977,7 +980,7 @@ kernel void lf_gemm_tensor(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threa
           if (j >= g.n || i >= g.m) continue;
           const float4 v = g.alpha * float4((float)c[e], (float)c[e + 1], (float)c[e + 2], (float)c[e + 3]);
           const uint ii = lf_udiv((uint)j, O), cc = (uint)j - ii * O, jj = lf_udiv((uint)i, O), ee = (uint)i - jj * O;
-          *(device half4*)(D + ((((ulong)ii * L + jj) * O + cc) * O + ee)) = half4(v);
+          *(device half4*)(D + ((((ulong)ii * L + jj) * O + cc) * O + ee)) = lf_sat_half4(v);
         }
         return;
       }
@@ -1257,7 +1260,7 @@ kernel void lf_gemm_tensor(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threa
         auto ch = op.template get_destination_cooperative_tensor<decltype(mX), decltype(mW), half>();
         if (!g.epilogue && g.alpha == 1.f) {
           _Pragma("clang loop unroll(full)")
-          for (uint16_t e = 0; e < c.get_capacity(); ++e) if (c.is_valid_element(e)) ch[e] = (half)clamp((float)c[e], -65504.f, 65504.f);
+          for (uint16_t e = 0; e < c.get_capacity(); ++e) if (c.is_valid_element(e)) ch[e] = lf_sat_half((float)c[e]);
         } else if constexpr (TN % 32 == 0) {
           const ulong boff = g.ptrs ? (ulong)z * g.m : 0;
           if ((g.m & 3) == 0) {
@@ -1272,8 +1275,8 @@ kernel void lf_gemm_tensor(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threa
                 v += halfBias ? float4(*(device const half4*)((device const half*)g.bias + boff + col))
                               : *(device const float4*)((device const float*)g.bias + boff + col);
               if (relu) v = max(v, 0.f);
-              v = clamp(v, -65504.f, 65504.f);
-              ch[e] = (half)v.x; ch[e + 1] = (half)v.y; ch[e + 2] = (half)v.z; ch[e + 3] = (half)v.w;
+              const half4 hv = lf_sat_half4(v);
+              ch[e] = hv.x; ch[e + 1] = hv.y; ch[e + 2] = hv.z; ch[e + 3] = hv.w;
             }
           } else {
             _Pragma("clang loop unroll(full)")
@@ -1283,7 +1286,7 @@ kernel void lf_gemm_tensor(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threa
                 float v = (float)c[e] * g.alpha;
                 if ((g.epilogue & 4) && col < g.m) v += (g.biasType & 255) == 2 ? (float)((device const half*)g.bias)[boff + col] : ((device const float*)g.bias)[boff + col];
                 if (g.epilogue & 2) v = max(v, 0.f);
-                ch[e] = (half)clamp(v, -65504.f, 65504.f);
+                ch[e] = lf_sat_half(v);
               }
           }
         } else {
@@ -1295,7 +1298,7 @@ kernel void lf_gemm_tensor(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threa
               float v = (float)c[e] * g.alpha;
               if ((g.epilogue & 4) && col < g.m) v += (g.biasType & 255) == 2 ? (float)((device const half*)g.bias)[boff + col] : ((device const float*)g.bias)[boff + col];
               if (g.epilogue & 2) v = max(v, 0.f);
-              ch[e] = (half)clamp(v, -65504.f, 65504.f);
+              ch[e] = lf_sat_half(v);
             }
         }
         tensor<device TC, E2, tensor_inline> tD(D, E2(g.m, g.n), array<int32_t, 2>{1, g.ldd});
@@ -1519,7 +1522,7 @@ kernel void lf_gemm_tensor_dual(constant GemmArgs& g [[buffer(0)]], uint3 grp [[
         float4 v1 = float4((float)cg[e], (float)cg[e + 1], (float)cg[e + 2], (float)cg[e + 3]);
         if (bg) v1 += bg4[k];
         float4 v2 = float4((float)cv[e], (float)cv[e + 1], (float)cv[e + 2], (float)cv[e + 3]);
-        if (bv) v2 = float4(half4(v2 + bv4[k]));
+        if (bv) v2 = float4(lf_sat_half4(v2 + bv4[k]));
         device vec<TP, 4>* dp = (device vec<TP, 4>*)(dp0 + i);
         const float4 r = float4(*dp) + v2 * fast::divide(1.f, 1.f + fast::exp(-v1));
         *dp = lf_out4<TP>(r);
@@ -1561,7 +1564,7 @@ kernel void lf_gemm_tensor_dual(constant GemmArgs& g [[buffer(0)]], uint3 grp [[
             float4 v1 = float4((float)cg[e], (float)cg[e + 1], (float)cg[e + 2], (float)cg[e + 3]);
             if (bg) v1 += bg4[k];
             float4 v2 = float4((float)cv[e], (float)cv[e + 1], (float)cv[e + 2], (float)cv[e + 3]);
-            if (bv) v2 = float4(half4(v2 + bv4[k]));
+            if (bv) v2 = float4(lf_sat_half4(v2 + bv4[k]));
             device vec<TP, 4>* dp = (device vec<TP, 4>*)(dp0 + k * CSTEP);
             const float4 r = float4(*dp) + v2 * (1.f / (1.f + fast::exp(-v1)));
             const vec<TP, 4> st = lf_out4<TP>(r);
@@ -1603,7 +1606,7 @@ kernel void lf_gemm_tensor_dual(constant GemmArgs& g [[buffer(0)]], uint3 grp [[
     float4 v1 = float4((float)cg[e], (float)cg[e + 1], (float)cg[e + 2], (float)cg[e + 3]);
     if (bg) v1 += bg4[k];
     float4 v2 = float4((float)cv[e], (float)cv[e + 1], (float)cv[e + 2], (float)cv[e + 3]);
-    if (bv) v2 = float4(half4(v2 + bv4[k]));
+    if (bv) v2 = float4(lf_sat_half4(v2 + bv4[k]));
     device vec<TP, 4>* dp = (device vec<TP, 4>*)(D + (ulong)i + (ulong)j * g.ldd);
     const float4 r = float4(*dp) + v2 * (1.f / (1.f + fast::exp(-v1)));
     const vec<TP, 4> st = lf_out4<TP>(r);
@@ -1685,7 +1688,7 @@ METAL_FUNC void lf_attn3_body(constant AttnArgs& a, MQ mQ, int b, int h, int qa,
     device const float* qb = a.qBias + h * D;
     _Pragma("clang loop unroll(full)")
     for (uint16_t e = 0; e < Q.get_capacity(); ++e)
-      if (Q.is_valid_element(e)) Q[e] = (half)((float)Q[e] + qb[Q.get_multidimensional_index(e)[0]]);
+      if (Q.is_valid_element(e)) Q[e] = lf_sat_half((float)Q[e] + qb[Q.get_multidimensional_index(e)[0]]);
   }
   for (int k0 = 0; k0 < n; k0 += KT) {
     auto mK = tK.slice(0, k0); auto mV = tV.slice(0, k0);
@@ -1737,9 +1740,10 @@ METAL_FUNC void lf_attn3_body(constant AttnArgs& a, MQ mQ, int b, int h, int qa,
         const int d = ix[0], q = qa + ix[1];
         if (q >= n) continue;
         const float4 g = float4(*(device const half4*)(base + (long)q * a.posStride + 3 * W + d));
-        const float il = 1.f / *L.map_iterator(O.get_iterator(e));
+        const float lv = *L.map_iterator(O.get_iterator(e));
+        const float il = lv > 0.f ? 1.f / lv : 0.f;
         const float4 o = float4(O[e], O[e + 1], O[e + 2], O[e + 3]) * il * fast::divide(1.f, 1.f + fast::exp(-g));
-        *(device half4*)(a.out + (long)b * a.outRowStride + (long)q * a.outPosStride + h * D + d) = half4(o);
+        *(device half4*)(a.out + (long)b * a.outRowStride + (long)q * a.outPosStride + h * D + d) = lf_sat_half4(o);
       }
     return;
   }
@@ -1750,8 +1754,10 @@ METAL_FUNC void lf_attn3_body(constant AttnArgs& a, MQ mQ, int b, int h, int qa,
       const int d = ix[0], q = qa + ix[1];
       if (q >= n) continue;
       const float g = (float)base[(long)q * a.posStride + 3 * W + d];
+      const float lv = *L.map_iterator(O.get_iterator(e));
+      const float il = lv > 0.f ? 1.f / lv : 0.f;
       a.out[(long)b * a.outRowStride + (long)q * a.outPosStride + h * D + d] =
-          (half)(O[e] / *L.map_iterator(O.get_iterator(e)) * (1.f / (1.f + exp(-g))));
+          lf_sat_half(O[e] * il * (1.f / (1.f + exp(-g))));
     }
 }
 template <int D, int QS = 16, int KT = 64, bool QBIAS = false, bool NT = false>

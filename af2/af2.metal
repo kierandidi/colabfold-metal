@@ -41,12 +41,12 @@ kernel void af2_outer_sum(LF_ARGS(OuterSumArgs)) {      // pair = left[i] + righ
 }
 // pseudo-beta (CB; CA for glycine) from atom37 positions, then the 15-bin distogram AF2 recycles
 kernel void af2_prev_dgram(LF_ARGS(PrevDgramArgs)) {
-  uint t = (uint)LF_INDEX;
-  if (t >= a.L * a.L) return;
-  uint i = lf_udiv(t, a.L), j = t - i * a.L;
+  ulong t = LF_INDEX;
+  if (t >= (ulong)a.L * a.L) return;
+  ulong i = lf_udiv64(t, a.L); uint j = (uint)(t - i * a.L);
   int ai = a.aatype[i] == 7 ? 1 : 3, aj = a.aatype[j] == 7 ? 1 : 3;
   float d2 = 0;
-  for (int k = 0; k < 3; ++k) { float d = a.pos37[(i * 37 + ai) * 3 + k] - a.pos37[(j * 37 + aj) * 3 + k]; d2 += d * d; }
+  for (int k = 0; k < 3; ++k) { float d = a.pos37[(i * 37 + ai) * 3 + k] - a.pos37[((ulong)j * 37 + aj) * 3 + k]; d2 += d * d; }
   for (int b = 0; b < 15; ++b) {
     float lo = 3.25f + (20.75f - 3.25f) * b / 14.f, hi = 3.25f + (20.75f - 3.25f) * (b + 1) / 14.f;
     float upper = b + 1 < 15 ? hi * hi : 1e8f;
@@ -57,10 +57,10 @@ kernel void af2_prev_dgram(LF_ARGS(PrevDgramArgs)) {
 // projection has only the 65 residue-offset rows (the rest zero), so there a cross-chain pair takes the end of the window
 // by chain order, as ColabFold's monomer complexes and the +200 break do (cuda/af2 995ef402: 12 x 6MRR 50 -> 69 pLDDT)
 kernel void af2_relpos(LF_ARGS(RelposArgs)) {
-  uint t = (uint)LF_INDEX;
-  if (t >= a.L * a.L) return;
-  uint i = lf_udiv(t, a.L), j = t - i * a.L;
-  device half* o = a.out + (ulong)t * 73;
+  ulong t = LF_INDEX;
+  if (t >= (ulong)a.L * a.L) return;
+  ulong i = lf_udiv64(t, a.L); uint j = (uint)(t - i * a.L);
+  device half* o = a.out + t * 73;
   for (int c = 0; c < 73; ++c) o[c] = (half)0.f;
   int clipped = clamp(a.ri[i] - a.ri[j] + 32, 0, 64);
   o[a.asym[i] == a.asym[j] ? clipped : a.chainRows ? 65 : a.asym[i] > a.asym[j] ? 64 : 0] = (half)1.f;
@@ -73,12 +73,12 @@ kernel void af2_extra_feat(LF_ARGS(ExtraFeatArgs)) {
   ulong t = LF_INDEX;
   if (t >= a.rows * 25) return;
   uint r = (uint)(t / 25), c = (uint)(t - (ulong)r * 25);
-  a.out[t] = (half)(c < 23 ? (a.codes[r] == (int)c ? 1.f : 0.f) : c == 23 ? a.hasDel[r] : a.delVal[r]);
+  a.out[t] = lf_sat_half(c < 23 ? (a.codes[r] == (int)c ? 1.f : 0.f) : c == 23 ? a.hasDel[r] : a.delVal[r]);
 }
 kernel void af2_pair_mask(LF_ARGS(PairMaskArgs)) {
-  uint t = (uint)LF_INDEX;
-  if (t >= a.L * a.L) return;
-  uint i = lf_udiv(t, a.L);
+  ulong t = LF_INDEX;
+  if (t >= (ulong)a.L * a.L) return;
+  ulong i = lf_udiv64(t, a.L);
   a.out[t] = a.seqMask[i] * a.seqMask[t - i * a.L];
 }
 
@@ -93,9 +93,9 @@ kernel void af2_bias_layout(constant BiasLayoutArgs& a [[buffer(0)]], uint3 tg [
       if (i < a.L && j < a.stride) {
         if (j >= a.L) a.out[((ulong)h * a.L + i) * a.stride + j] = -INFINITY;
         else {
-          const uint ij = i * a.L + j;
+          const ulong ij = (ulong)i * a.L + j;
           float v = a.proj[ij * a.H + h] + (a.pairMask ? 1e9f * (a.pairMask[ij] - 1.f) : 0.f);
-          a.out[((ulong)h * a.L + i) * a.stride + j] = (half)max(v * M_LOG2E_F, -6e4f);
+          a.out[((ulong)h * a.L + i) * a.stride + j] = lf_sat_half(max(v * M_LOG2E_F, -6e4f));
         }
       }
     }
@@ -105,7 +105,7 @@ kernel void af2_bias_layout(constant BiasLayoutArgs& a [[buffer(0)]], uint3 tg [
   for (uint r = ty; r < 32; r += 8) {
     const uint sr = j0 + r, sc = i0 + tx;
     if (sr < a.L && sc < a.L) {
-      const uint ij = sr * a.L + sc;
+      const ulong ij = (ulong)sr * a.L + sc;
       tile[r][tx] = a.proj[ij * a.H + h] + (a.pairMask ? 1e9f * (a.pairMask[ij] - 1.f) : 0.f);
     } else tile[r][tx] = 0.f;
   }
@@ -113,7 +113,7 @@ kernel void af2_bias_layout(constant BiasLayoutArgs& a [[buffer(0)]], uint3 tg [
   for (uint r = ty; r < 32; r += 8) {
     const uint i = i0 + r, j = j0 + tx;
     if (i < a.L && j < a.stride)
-      a.out[((ulong)h * a.L + i) * a.stride + j] = j < a.L ? (half)max(tile[tx][r] * M_LOG2E_F, -6e4f) : -INFINITY;
+      a.out[((ulong)h * a.L + i) * a.stride + j] = j < a.L ? lf_sat_half(max(tile[tx][r] * M_LOG2E_F, -6e4f)) : -INFINITY;
   }
 }
 // Fused pair-bias projection + layout: 8 lanes cooperate per pair row to read pn [L*L, C] 100% coalesced (32B/lane),
@@ -162,10 +162,10 @@ kernel void af2_pair_bias(constant PairBiasArgs& a [[buffer(0)]], uint3 tg [[thr
       const bool val_pair = tx == 0 ? valid0 : valid1;
       const uint row_i = a.transposed ? m : r, col_j = a.transposed ? r : m;
       const bool vj = (j0 + col_j) < a.L;
-      const float mb = (a.pairMask && val_pair) ? 1e9f * (a.pairMask[sr * a.L + sc] - 1.f) : 0.f;
+      const float mb = (a.pairMask && val_pair) ? 1e9f * (a.pairMask[(ulong)sr * a.L + sc] - 1.f) : 0.f;
       _Pragma("clang loop unroll(full)")
       for (uint h = 0; h < 4; ++h) {
-        tile[(h * 8 + row_i) * 16 + col_j] = vj ? (half)max((v[h] + mb) * M_LOG2E_F, -6e4f) : (half)(-INFINITY);
+        tile[(h * 8 + row_i) * 16 + col_j] = vj ? lf_sat_half(max((v[h] + mb) * M_LOG2E_F, -6e4f)) : (half)(-INFINITY);
       }
     }
   } else {
@@ -193,13 +193,13 @@ kernel void af2_pair_bias(constant PairBiasArgs& a [[buffer(0)]], uint3 tg [[thr
       const uint row_i1 = a.transposed ? m : r1, col_j1 = a.transposed ? r1 : m;
       const bool vj0 = (j0 + col_j0) < a.L;
       const bool vj1 = (j0 + col_j1) < a.L;
-      const float mb0 = (a.pairMask && valid0) ? 1e9f * (a.pairMask[sr0 * a.L + sc] - 1.f) : 0.f;
-      const float mb1 = (a.pairMask && valid1) ? 1e9f * (a.pairMask[sr1 * a.L + sc] - 1.f) : 0.f;
+      const float mb0 = (a.pairMask && valid0) ? 1e9f * (a.pairMask[(ulong)sr0 * a.L + sc] - 1.f) : 0.f;
+      const float mb1 = (a.pairMask && valid1) ? 1e9f * (a.pairMask[(ulong)sr1 * a.L + sc] - 1.f) : 0.f;
       _Pragma("clang loop unroll(full)")
       for (uint t = 0; t < 4; ++t) {
         uint h = h_base + t;
-        tile[(h * 8 + row_i0) * 16 + col_j0] = vj0 ? (half)max((v0[t] + mb0) * M_LOG2E_F, -6e4f) : (half)(-INFINITY);
-        tile[(h * 8 + row_i1) * 16 + col_j1] = vj1 ? (half)max((v1[t] + mb1) * M_LOG2E_F, -6e4f) : (half)(-INFINITY);
+        tile[(h * 8 + row_i0) * 16 + col_j0] = vj0 ? lf_sat_half(max((v0[t] + mb0) * M_LOG2E_F, -6e4f)) : (half)(-INFINITY);
+        tile[(h * 8 + row_i1) * 16 + col_j1] = vj1 ? lf_sat_half(max((v1[t] + mb1) * M_LOG2E_F, -6e4f)) : (half)(-INFINITY);
       }
     }
   }
@@ -279,11 +279,11 @@ kernel void af2_scale_rows_h(LF_ARGS(ScaleRowsHArgs)) {
 }
 // norm[i][j] = sum_s mask[s][i] mask[s][j]
 kernel void af2_mask_norm(LF_ARGS(MaskNormArgs)) {
-  uint t = (uint)LF_INDEX;
-  if (t >= a.L * a.L) return;
-  uint i = lf_udiv(t, a.L), j = t - i * a.L;
+  ulong t = LF_INDEX;
+  if (t >= (ulong)a.L * a.L) return;
+  ulong i = lf_udiv64(t, a.L), j = t - i * a.L;
   float s = 0;
-  for (uint q = 0; q < a.S; ++q) s += a.mask[q * a.L + i] * a.mask[q * a.L + j];
+  for (uint q = 0; q < a.S; ++q) s += a.mask[(ulong)q * a.L + i] * a.mask[(ulong)q * a.L + j];
   a.norm[t] = s;
 }
 // Pm [(i, c)][(j, e)] -> X [(i, j)][(c, e)], eight halves a thread
@@ -313,7 +313,7 @@ kernel void af2_opm_add(LF_ARGS(OpmAddArgs)) {
     float4 diff = r - mean;
     float inv = rsqrt(simd_sum(dot(diff, diff)) * (1.f / 128.f) + 1e-5f);
     float4 n = diff * inv * ((device const float4*)a.lnScale)[f4] + ((device const float4*)a.lnOffset)[f4];
-    ((device half4*)a.lnOut)[pairIdx * 32 + f4] = half4(n);
+    ((device half4*)a.lnOut)[pairIdx * 32 + f4] = lf_sat_half4(n);
   }
 }
 // (the same into a half pair - the evoformer's half activations: summed in float, rounded once, saturating)
@@ -326,7 +326,7 @@ kernel void af2_opm_add_h(LF_ARGS(OpmAddHArgs)) {
   float4 b = ((device const float4*)a.bias)[f4];
   float4 y = ((device const float4*)a.Y)[t];
   device half4* p = (device half4*)a.pair + pairIdx * 32 + f4;
-  half4 h = half4(clamp(float4(*p) + (b + y) / d, -65504.f, 65504.f));
+  half4 h = lf_sat_half4(float4(*p) + (b + y) / d);
   *p = h;
   if (a.lnOut) {
     float4 r = float4(h);
@@ -334,7 +334,7 @@ kernel void af2_opm_add_h(LF_ARGS(OpmAddHArgs)) {
     float4 diff = r - mean;
     float inv = rsqrt(simd_sum(dot(diff, diff)) * (1.f / 128.f) + 1e-5f);
     float4 n = diff * inv * ((device const float4*)a.lnScale)[f4] + ((device const float4*)a.lnOffset)[f4];
-    ((device half4*)a.lnOut)[pairIdx * 32 + f4] = half4(n);
+    ((device half4*)a.lnOut)[pairIdx * 32 + f4] = lf_sat_half4(n);
   }
 }
 // lt [s][i][c] -> [i][c][s] (scaled): the shallow outer product's left operand
@@ -349,7 +349,7 @@ kernel void af2_opm_left(LF_ARGS(OpmLeftArgs)) {
   if (total <= 0xffffffffull) { uint r = lf_udiv((uint)t, a.S); s = (uint)t - r * a.S; i = lf_udiv(r, a.O); c = r - i * a.O; }
   else { s = (uint)(t % a.S); ulong r = t / a.S; c = (uint)(r % a.O); i = (uint)(r / a.O); }
   uint ld = a.ld ? a.ld : a.O;
-  a.out[t] = (half)((float)a.lt[((ulong)s * a.L + i) * ld + c] * a.scale);
+  a.out[t] = lf_sat_half((float)a.lt[((ulong)s * a.L + i) * ld + c] * a.scale);
 }
 // MSAColumnGlobalAttention for one column i (a threadgroup): the query the masked mean over the S sequences of the
 // normalised rows, per head; one key and value a sequence shared by every head (kv [S][L][2D]); an online softmax
@@ -362,11 +362,11 @@ kernel void af2_global_attention(constant GlobalAttnArgs& a [[buffer(0)]], uint3
   threadgroup float part[256 / 32][MAXH][MAXD + 2];
   threadgroup float msum;
   const uint i = tg.x, S = a.S, L = a.L, C = a.C, H = a.H, D = a.D;
-  if (tid == 0) { float m = 0; for (uint s = 0; s < S; ++s) m += a.mask[s * L + i]; msum = m; }
+  if (tid == 0) { float m = 0; for (uint s = 0; s < S; ++s) m += a.mask[(ulong)s * L + i]; msum = m; }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint c = tid; c < C; c += 256) {
     float acc = 0;
-    for (uint s = 0; s < S; ++s) acc += a.mask[s * L + i] * (float)a.xn[((ulong)s * L + i) * C + c];
+    for (uint s = 0; s < S; ++s) acc += a.mask[(ulong)s * L + i] * (float)a.xn[((ulong)s * L + i) * C + c];
     qavg[c] = acc / (msum + 1e-10f);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -380,7 +380,7 @@ kernel void af2_global_attention(constant GlobalAttnArgs& a [[buffer(0)]], uint3
   for (uint h = 0; h < H; ++h) { m[h] = -1e30f; l[h] = 0.f; for (uint d = 0; d < D; ++d) acc[h][d] = 0.f; }
   for (uint s = tid; s < S; s += 256) {
     device const float* kv = a.kv + ((ulong)s * L + i) * 2 * D;
-    float bias = 1e9f * (a.mask[s * L + i] - 1.f);
+    float bias = 1e9f * (a.mask[(ulong)s * L + i] - 1.f);
     for (uint h = 0; h < H; ++h) {
       float lg = bias;
       for (uint d = 0; d < D; ++d) lg += qh[h * D + d] * kv[d];
@@ -410,7 +410,7 @@ kernel void af2_global_attention(constant GlobalAttnArgs& a [[buffer(0)]], uint3
     for (int w = 0; w < 8; ++w) M = max(M, part[w][h][0]);
     float Ls = 0.f, A = 0.f;
     for (int w = 0; w < 8; ++w) { float c = exp(part[w][h][0] - M); Ls += part[w][h][1] * c; A += part[w][h][2 + d] * c; }
-    a.avg[((ulong)i * H + h) * D + d] = A / Ls;
+    a.avg[((ulong)i * H + h) * D + d] = Ls > 0.f ? A / Ls : 0.f;
   }
 }
 // out[s, i, w] = avg[i, w] sigmoid(gate[s, i, w]) (half: the output projection's input)
@@ -482,7 +482,7 @@ kernel void af2_dropout_add_h(LF_ARGS(DropAddHArgs)) {     // (the scaled update
   const ulong t = LF_INDEX;
   if (t >= a.n) return;
   const ulong k = a.ending ? t / a.LC * a.C + t % a.C : t % a.LC;
-  if (a.keep[k]) a.x[t] = (half)((float)a.x[t] + (float)(half)((float)a.u[t] * a.scale));
+  if (a.keep[k]) a.x[t] = lf_sat_half((float)a.x[t] + (float)lf_sat_half((float)a.u[t] * a.scale));
 }
 
 // ---------------------------------------------------------------- templates
@@ -504,9 +504,9 @@ inline void af2_frame(device const float* tPos, device const float* tMask, uint 
 }
 kernel void af2_template_pair(constant TmplPairArgs& a [[buffer(0)]], uint3 tg [[threadgroup_position_in_grid]],
                               uint3 ng [[threadgroups_per_grid]], uint tid [[thread_index_in_threadgroup]]) {
-  uint ij = tg.y * ng.x + tg.x;
-  if (ij >= a.L * a.L) return;
-  uint i = lf_udiv(ij, a.L), j = ij - i * a.L;
+  ulong ij = (ulong)tg.y * ng.x + tg.x;
+  if (ij >= (ulong)a.L * a.L) return;
+  uint i = (uint)lf_udiv64(ij, a.L), j = (uint)(ij - (ulong)i * a.L);
   threadgroup float feat[44];
   threadgroup int aij[2];
   if (tid == 0) {
@@ -541,9 +541,9 @@ kernel void af2_template_pair(constant TmplPairArgs& a [[buffer(0)]], uint3 tg [
 // the monomer's 88 template pair inputs, all times the backbone mask, through embedding2d (88 -> 64)
 kernel void af2_template_pair_monomer(constant TmplPairMonoArgs& a [[buffer(0)]], uint3 tg [[threadgroup_position_in_grid]],
                                       uint3 ng [[threadgroups_per_grid]], uint tid [[thread_index_in_threadgroup]]) {
-  uint ij = tg.y * ng.x + tg.x;
-  if (ij >= a.L * a.L) return;
-  uint i = lf_udiv(ij, a.L), j = ij - i * a.L;
+  ulong ij = (ulong)tg.y * ng.x + tg.x;
+  if (ij >= (ulong)a.L * a.L) return;
+  uint i = (uint)lf_udiv64(ij, a.L), j = (uint)(ij - (ulong)i * a.L);
   threadgroup float feat[40];
   threadgroup int aij[2];
   threadgroup float bbs;
@@ -572,7 +572,7 @@ kernel void af2_template_pair_monomer(constant TmplPairMonoArgs& a [[buffer(0)]]
 }
 kernel void af2_relu_scale(LF_ARGS(ReluScaleArgs)) {
   ulong t = LF_INDEX;
-  if (t < a.n) a.y[t] = (half)max(a.x[t] * a.s, 0.f);
+  if (t < a.n) a.y[t] = lf_sat_half(max(a.x[t] * a.s, 0.f));
 }
 // the monomer's pointwise attention from the query pair over the templates (no gating, every template present)
 kernel void af2_point_attention(LF_ARGS(PointAttnArgs)) {
@@ -660,9 +660,9 @@ kernel void af2_template_torsion(LF_ARGS(TorsionFeatArgs)) {
     if (!tm[t]) sn = cs = 0.f;     // (a torsion missing an atom - the first pre-omega, after a gap, an unresolved chi - is excluded)
     if (t == 2) { sn = -sn; cs = -cs; }
     float alt = t >= 3 ? 1.f - 2.f * CHI_PI_PERIODIC[aa * 4 + t - 3] : 1.f;
-    f[22 + t * 2] = (half)sn; f[22 + t * 2 + 1] = (half)cs;
-    f[36 + t * 2] = (half)(sn * alt); f[36 + t * 2 + 1] = (half)(cs * alt);
-    f[50 + t] = (half)tm[t];
+    f[22 + t * 2] = lf_sat_half(sn); f[22 + t * 2 + 1] = lf_sat_half(cs);
+    f[36 + t * 2] = lf_sat_half(sn * alt); f[36 + t * 2 + 1] = lf_sat_half(cs * alt);
+    f[50 + t] = lf_sat_half(tm[t]);
   }
   a.rowMask[i] = tm[2];
 }
@@ -683,7 +683,7 @@ kernel void af2_template_chi(LF_ARGS(TorsionFeatArgs)) {
     float3 c1 = cross(v1, v2), c2 = cross(v3, v2), c3 = cross(c2, c1);
     float v2m = sqrt(max(dot(v2, v2), 1e-12f));
     float ang = precise::atan2(dot(c3, v2), v2m * dot(c1, c2));
-    f[22 + c] = (half)(precise::sin(ang) * mm); f[26 + c] = (half)(precise::cos(ang) * mm); f[30 + c] = (half)mm;
+    f[22 + c] = lf_sat_half(precise::sin(ang) * mm); f[26 + c] = lf_sat_half(precise::cos(ang) * mm); f[30 + c] = lf_sat_half(mm);
     if (c == 0) a.rowMask[i] = mm;
   }
 }
@@ -805,9 +805,9 @@ kernel void af2_ipa_outputs(constant IpaOutputsArgs& a [[buffer(0)]], uint3 tg [
         s2 += at[2 * a.L + k] * v;
       }
       device half* fp = f + 12 * 16 + 4 * 12 * 8 + h0 * 128;
-      ((device half4*)(fp + 0 * 128))[lane] = half4(s0);
-      ((device half4*)(fp + 1 * 128))[lane] = half4(s1);
-      ((device half4*)(fp + 2 * 128))[lane] = half4(s2);
+      ((device half4*)(fp + 0 * 128))[lane] = lf_sat_half4(s0);
+      ((device half4*)(fp + 1 * 128))[lane] = lf_sat_half4(s1);
+      ((device half4*)(fp + 2 * 128))[lane] = lf_sat_half4(s2);
     } else if (tid < 128 + 96) {
       uint hp = tid - 128, h = hp >> 3, p = hp & 7;
       device const float* at = a.attn + ((ulong)q * 12 + h) * a.L;
@@ -821,17 +821,17 @@ kernel void af2_ipa_outputs(constant IpaOutputsArgs& a [[buffer(0)]], uint3 tg [
       float loc[3];
       rapplyInv(rig, g, loc);
       uint base = 12 * 16, idx = h * 8 + p;
-      f[base + idx] = (half)loc[0];
-      f[base + 96 + idx] = (half)loc[1];
-      f[base + 192 + idx] = (half)loc[2];
-      f[base + 288 + idx] = (half)sqrt(max(loc[0] * loc[0] + loc[1] * loc[1] + loc[2] * loc[2], 1e-16f));
+      f[base + idx] = lf_sat_half(loc[0]);
+      f[base + 96 + idx] = lf_sat_half(loc[1]);
+      f[base + 192 + idx] = lf_sat_half(loc[2]);
+      f[base + 288 + idx] = lf_sat_half(sqrt(max(loc[0] * loc[0] + loc[1] * loc[1] + loc[2] * loc[2], 1e-16f)));
     }
     if (tid >= 208) {
       uint st = tid - 208, h = st >> 2, c = (st & 3) << 2;
       device const float* at = a.attn + ((ulong)q * 12 + h) * a.L;
       float4 s(0.f);
       for (uint k = 0; k < a.L; ++k) s += at[k] * *(device const float4*)(a.vs + (ulong)k * a.ldv + h * 16 + c);
-      *(device half4*)(f + h * 16 + c) = half4(s);
+      *(device half4*)(f + h * 16 + c) = lf_sat_half4(s);
     }
     return;
   }
@@ -840,7 +840,7 @@ kernel void af2_ipa_outputs(constant IpaOutputsArgs& a [[buffer(0)]], uint3 tg [
     for (uint c = tid; c < Cs; c += 256) {
       float s = 0;
       for (uint k = 0; k < a.L; ++k) s += at[k] * a.vs[(ulong)k * a.ldv + h * Cs + c];
-      f[h * Cs + c] = (half)s;
+      f[h * Cs + c] = lf_sat_half(s);
     }
     float rig[12]; for (int k = 0; k < 12; ++k) rig[k] = a.rig[q * 12 + k];
     for (uint p = tid; p < Pv; p += 256) {
@@ -850,15 +850,15 @@ kernel void af2_ipa_outputs(constant IpaOutputsArgs& a [[buffer(0)]], uint3 tg [
       float loc[3];
       rapplyInv(rig, g, loc);
       uint base = H * Cs, idx = h * Pv + p;
-      f[base + idx] = (half)loc[0];
-      f[base + H * Pv + idx] = (half)loc[1];
-      f[base + 2 * H * Pv + idx] = (half)loc[2];
-      f[base + 3 * H * Pv + idx] = (half)sqrt(max(loc[0] * loc[0] + loc[1] * loc[1] + loc[2] * loc[2], 1e-16f));
+      f[base + idx] = lf_sat_half(loc[0]);
+      f[base + H * Pv + idx] = lf_sat_half(loc[1]);
+      f[base + 2 * H * Pv + idx] = lf_sat_half(loc[2]);
+      f[base + 3 * H * Pv + idx] = lf_sat_half(sqrt(max(loc[0] * loc[0] + loc[1] * loc[1] + loc[2] * loc[2], 1e-16f)));
     }
     for (uint c = tid; c < C2; c += 256) {
       float s = 0;
       for (uint k = 0; k < a.L; ++k) s += at[k] * a.act2d[((ulong)q * a.L + k) * C2 + c];
-      f[H * Cs + 4 * H * Pv + h * C2 + c] = (half)s;
+      f[H * Cs + 4 * H * Pv + h * C2 + c] = lf_sat_half(s);
     }
   }
 }
@@ -882,7 +882,7 @@ kernel void af2_relu_copy(LF_ARGS(ReluCopyArgs)) {
   ulong t = LF_INDEX;
   if (t >= a.n) return;
   float v = max(a.x[t], 0.f);
-  if (a.yh) a.yh[t] = (half)v;
+  if (a.yh) a.yh[t] = lf_sat_half(v);
   else a.y[t] = v;
 }
 kernel void af2_softplus_scale(LF_ARGS(SoftplusArgs)) {

@@ -94,6 +94,7 @@ void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vector<int
   if (M.has("batch.msaPacked")) pool.packed = M.hostI("batch.msaPacked");
   else { pool.codes = M.hostI("batch.msa"); pool.deletion = M.hostF("batch.deletionMatrix"); pool.mask = M.hostF("batch.msaMask"); }
   t.S = (int)chosen.size();          // (protenix's count changes pass to pass; every other draw is S rows)
+  if (chosen.empty()) { t.queryDrawn = false; return; }
   const size_t n = (size_t)t.n, rows = (size_t)t.S * n;
   std::vector<int> codes(rows), paired(t.msaPairedRows ? rows : 0); std::vector<float> del(rows), mask(rows);
   int* pd = t.msaPairedRows ? paired.data() : nullptr;
@@ -107,7 +108,7 @@ void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vector<int
   }
   upload(t.msaRows, codes.data(), rows * 4); upload(t.deletion, del.data(), rows * 4); upload(t.msaMask, mask.data(), rows * 4);
   if (pd) upload(t.msaPairedRows, pd, rows * 4);
-  t.queryDrawn = chosen[0] == 0;
+  t.queryDrawn = !chosen.empty() && chosen[0] == 0;
 }
 void drawMsa(Trunk& t) {
   if (!t.drawn) return;

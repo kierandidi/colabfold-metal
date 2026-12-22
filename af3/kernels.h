@@ -112,7 +112,7 @@ struct TargetFeatArgs { CP(int) aatype; CP(float) profile; CP(float) delMean; CP
 // boltz2's: the atom columns plus six bias-free projections
 struct TargetFeatSumArgs { DP(float) tf; CP(int) aatype; CP(float) profile; CP(float) delMean; CP(int) isDna; CP(int) isRna; CP(int) isLigand;
                            CP(int) isModified; CP(float) wRes; CP(float) wProf; CP(float) wMol; CP(float) wMethod; CP(float) wMod;
-                           CP(float) dnRes; CP(float) dnProf; uint tokens, C; };   // (dn*: Boltz's DNA unknown, null before its rows)
+                           CP(float) dnRes; CP(float) dnProf; uint tokens, C; int method; uint pad; };   // (dn*: Boltz's DNA unknown, null before its rows)
 
 // ---------------------------------------------------------------- the diffusion module
 // rows [p0, p0 + rows) of [trunk pair (Czt) | the relative one-hot (139)]

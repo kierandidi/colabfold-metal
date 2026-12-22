@@ -160,8 +160,8 @@ kernel void be2_window_attention_h(constant Be2WindowAttnHArgs& a [[buffer(0)]],
     device const half* src = a.qkvg + (base + w * Q + qi) * 4 * D + h * HD + d;
     float4 f0 = float4(*(device const half4*)src) + *(device const float4*)(a.qBias + h * HD + d);
     float4 f1 = float4(*(device const half4*)(src + 4)) + *(device const float4*)(a.qBias + h * HD + d + 4);
-    *(threadgroup half4*)(Ks + qi * HD + d) = half4(f0 * qs);
-    *(threadgroup half4*)(Ks + qi * HD + d + 4) = half4(f1 * qs);
+    *(threadgroup half4*)(Ks + qi * HD + d) = lf_sat_half4(f0 * qs);
+    *(threadgroup half4*)(Ks + qi * HD + d + 4) = lf_sat_half4(f1 * qs);
   }
   if (tid < (uint)K) {
     int ka = (int)(w * Q) - BE2_CTX + (int)tid;
@@ -174,7 +174,7 @@ kernel void be2_window_attention_h(constant Be2WindowAttnHArgs& a [[buffer(0)]],
   _Pragma("clang loop unroll(full)")
   for (uint e = tid; e < K * DF; e += 128) {
     int j = e >> 2, d = (e & 3) << 3, ka = (int)(w * Q) - BE2_CTX + j;
-    if (ka >= 0 && ka < (int)a.N) {
+    if (ka >= 0 && ka < (int)a.N && a.pad[ka]) {
       device const half* src = a.qkvg + (base + ka) * 4 * D + h * HD + d;
       *(threadgroup uint4*)(Ks + j * HD + d) = *(device const uint4*)(src + D);
       *(threadgroup uint4*)(Vs + j * HD + d) = *(device const uint4*)(src + 2 * D);
@@ -230,12 +230,12 @@ kernel void be2_window_attention_h(constant Be2WindowAttnHArgs& a [[buffer(0)]],
   const ulong qa = base + w * Q + qi;
   device const half* g = a.qkvg + qa * 4 * D + 3 * D + h * HD;
   device half* out = a.out + qa * D + h * HD;
-  const float inv = 1.f / sum;
+  const float inv = sum > 0.f ? 1.f / sum : 0.f;
   _Pragma("clang loop unroll(full)") for (int c = 0; c < DF; ++c) {
     thread auto& oe = o[c].thread_elements();
     const int d = c * 8 + sn;
     half2 gv = *(device const half2*)(g + d);
-    *(device half2*)(out + d) = half2(half(oe[0] * inv * lf_sigmoid((float)gv.x)), half(oe[1] * inv * lf_sigmoid((float)gv.y)));
+    *(device half2*)(out + d) = lf_sat_half2(float2(oe[0] * inv * lf_sigmoid((float)gv.x), oe[1] * inv * lf_sigmoid((float)gv.y)));
   }
 }
 // AttentionPairBias over all T tokens of each stacked sample: a thread per (sample, head, query), online softmax over
@@ -259,11 +259,13 @@ kernel void be2_token_attention(LF_ARGS(Be2TokenAttnArgs)) {
     float nm = max(mx, l), f = exp(mx - nm), e = exp(l - nm);
     sum = sum * f + e;
     device const float* vr = kr + D;
-    for (uint d = 0; d < HD; ++d) acc[d] = acc[d] * f + e * vr[d];
+    const float vm = a.keyMask[j] ? 1.f : 0.f;
+    for (uint d = 0; d < HD; ++d) acc[d] = acc[d] * f + e * vm * vr[d];
     mx = nm;
   }
   device float* o = a.out + ((ulong)s * a.T + i) * D + h * HD;
-  for (uint d = 0; d < HD; ++d) o[d] = acc[d] / sum;
+  const float inv = sum > 0.f ? 1.f / sum : 0.f;
+  for (uint d = 0; d < HD; ++d) o[d] = acc[d] * inv;
 }
 
 // ---------------------------------------------------------------- elementwise
@@ -316,7 +318,7 @@ kernel void be2_ada_ln(LF_ARGS(Be2AdaLnArgs)) {
       const float mean = simd_sum(x.x + x.y + x.z + x.w) * (1.f / 128.f);
       const float4 d = x - mean;
       const float inv = rsqrt(simd_sum(dot(d, d)) * (1.f / 128.f) + 1e-5f);
-      yh4[lane] = half4(a.scale * (d * inv * (1.f + al4[lane]) + be4[lane]));
+      yh4[lane] = lf_sat_half4(a.scale * (d * inv * (1.f + al4[lane]) + be4[lane]));
     } else {
       float4 xv[6]; float s = 0;
       if (a.resH) {
@@ -343,7 +345,7 @@ kernel void be2_ada_ln(LF_ARGS(Be2AdaLnArgs)) {
       _Pragma("clang loop unroll(full)")
       for (int k = 0; k < 6; ++k) {
         const uint idx = lane + 32 * k;
-        yh4[idx] = half4(a.scale * ((xv[k] - mean) * inv * (1.f + al4[idx]) + be4[idx]));
+        yh4[idx] = lf_sat_half4(a.scale * ((xv[k] - mean) * inv * (1.f + al4[idx]) + be4[idx]));
       }
     }
     return;
@@ -362,7 +364,7 @@ kernel void be2_ada_ln(LF_ARGS(Be2AdaLnArgs)) {
   const float inv = rsqrt(simd_sum(v) / a.C + 1e-5f);
   for (uint c = lane; c < a.C; c += 32) {
     const float val = a.scale * ((xr[c] - mean) * inv * (1.f + al[c]) + be[c]);
-    if (a.yh) a.yh[row * a.C + c] = (half)val; else a.y[row * a.C + c] = val;
+    if (a.yh) a.yh[row * a.C + c] = lf_sat_half(val); else a.y[row * a.C + c] = val;
   }
 }
 kernel void be2_ada_ln_q2s(LF_ARGS(Be2AdaLnQ2SArgs)) {
@@ -412,7 +414,7 @@ kernel void be2_ada_ln_q2s(LF_ARGS(Be2AdaLnQ2SArgs)) {
     _Pragma("clang loop unroll(full)")
     for (int k = 0; k < 7; ++k) {
       const uint idx = lane + 32 * k;
-      yr4[idx] = half4((xv[k] - mean) * inv * (1.f + al4[idx]) + be4[idx]);
+      yr4[idx] = lf_sat_half4((xv[k] - mean) * inv * (1.f + al4[idx]) + be4[idx]);
     }
     if (a.tstats) {
       const float m_a = simd_sum(sum_a) * (1.f / 768.f);
@@ -427,7 +429,7 @@ kernel void be2_ada_ln_q2s(LF_ARGS(Be2AdaLnQ2SArgs)) {
       _Pragma("clang loop unroll(full)")
       for (int k = 0; k < 6; ++k) {
         const uint idx = lane + 32 * k;
-        xa4[idx] = half4((1.f + alq4[idx]) * (xv[k + 1] - m_a) * invSa);
+        xa4[idx] = lf_sat_half4((1.f + alq4[idx]) * (xv[k + 1] - m_a) * invSa);
       }
     }
     return;
@@ -448,7 +450,7 @@ kernel void be2_ada_ln_q2s(LF_ARGS(Be2AdaLnQ2SArgs)) {
   const float inv = rsqrt(simd_sum(v) / C + 1e-5f);
   for (uint c = lane; c < C; c += 32) {
     const float x = c < a.Ca ? qr[c] : ar[c - a.Ca];
-    yr[c] = (half)((x - mean) * inv * (1.f + al[c]) + be[c]);
+    yr[c] = lf_sat_half((x - mean) * inv * (1.f + al[c]) + be[c]);
   }
   if (a.tstats) {
     float sa_sum = 0;
@@ -460,7 +462,7 @@ kernel void be2_ada_ln_q2s(LF_ARGS(Be2AdaLnQ2SArgs)) {
     const float sa = sqrt(v_a / a.Dt + 1e-5f);
     if (lane == 0) { a.tstats[row * 3] = m_a; a.tstats[row * 3 + 1] = v_a; a.tstats[row * 3 + 2] = sa; }
     device const float* alq = a.cqc + (ulong)il * a.ldcq;
-    for (uint c = lane; c < a.Dt; c += 32) a.xa[row * a.Dt + c] = (half)((1.f + alq[c]) * (ar[c] - m_a) / sa);
+    for (uint c = lane; c < a.Dt; c += 32) a.xa[row * a.Dt + c] = lf_sat_half((1.f + alq[c]) * (ar[c] - m_a) / sa);
   }
 }
 kernel void be2_ada_ln_s2q(LF_ARGS(Be2AdaLnS2QArgs)) {
@@ -500,7 +502,7 @@ kernel void be2_ada_ln_s2q(LF_ARGS(Be2AdaLnS2QArgs)) {
     _Pragma("clang loop unroll(full)")
     for (int k = 0; k < 7; ++k) {
       const uint idx = lane + 32 * k;
-      yr4[idx] = half4((xv[k] - mean) * inv * (1.f + al4[idx]) + be4[idx]);
+      yr4[idx] = lf_sat_half4((xv[k] - mean) * inv * (1.f + al4[idx]) + be4[idx]);
     }
     return;
   }
@@ -515,7 +517,7 @@ kernel void be2_ada_ln_s2q(LF_ARGS(Be2AdaLnS2QArgs)) {
   const float inv = rsqrt(simd_sum(v) / C + 1e-5f);
   for (uint c = lane; c < C; c += 32) {
     const float x = c < a.Dt ? (ar ? ar[c] : 0.f) : qr[c - a.Dt];
-    yr[c] = (half)((x - mean) * inv * (1.f + al[c]) + be[c]);
+    yr[c] = lf_sat_half((x - mean) * inv * (1.f + al[c]) + be[c]);
   }
 }
 // the coupling split's statistics and normalised halves (Be2CsTokArgs, Be2CsAtomArgs): webgpu/bioemu2's cs-tstats /
@@ -546,7 +548,7 @@ kernel void be2_cs_tok(LF_ARGS(Be2CsTokArgs)) {
     _Pragma("clang loop unroll(full)")
     for (int k = 0; k < 6; ++k) {
       const uint idx = lane + 32 * k;
-      xa4[idx] = half4((1.f + al4[idx]) * (xv[k] - m) * invSa);
+      xa4[idx] = lf_sat_half4((1.f + al4[idx]) * (xv[k] - m) * invSa);
     }
     return;
   }
@@ -557,7 +559,7 @@ kernel void be2_cs_tok(LF_ARGS(Be2CsTokArgs)) {
   v = simd_sum(v);
   const float sa = sqrt(v / a.C + 1e-5f);
   if (lane == 0) { a.tstats[row * 3] = m; a.tstats[row * 3 + 1] = v; a.tstats[row * 3 + 2] = sa; }
-  for (uint c = lane; c < a.C; c += 32) a.xa[row * a.C + c] = (half)((1.f + al[c]) * (xr[c] - m) / sa);
+  for (uint c = lane; c < a.C; c += 32) a.xa[row * a.C + c] = lf_sat_half((1.f + al[c]) * (xr[c] - m) / sa);
 }
 kernel void be2_cs_atom(LF_ARGS(Be2CsAtomArgs)) {
   const ulong row = BE2_ROW; const uint lane = BE2_LANE;
@@ -572,10 +574,10 @@ kernel void be2_cs_atom(LF_ARGS(Be2CsAtomArgs)) {
     const float ssq = simd_sum(dot(d, d));
     const float sq = sqrt(ssq * (1.f / 128.f) + 1e-5f);
     const float4 val = (1.f + ((device const float4*)aq)[lane]) * d / sq;
-    const half4 h = half4(val);
+    const half4 h = lf_sat_half4(val);
     device half4* xq4 = (device half4*)(a.xq + row * 256);
     xq4[lane] = h;
-    xq4[32 + lane] = half4(val - float4(h));
+    xq4[32 + lane] = lf_sat_half4(val - float4(h));
     if (lane == 0) {
       const ulong smp = lf_udiv64(row, a.N); const uint al = (uint)(row - smp * a.N);
       const int st = a.pad[al] ? (int)(smp * a.T) + a.tokIdx[al] : -1;
@@ -609,9 +611,9 @@ kernel void be2_cs_atom(LF_ARGS(Be2CsAtomArgs)) {
   }
   for (uint c = lane; c < a.Ca; c += 32) {
     const float val = (1.f + aq[c]) * (xr[c] - mq) / sq;
-    const half h = (half)val;
+    const half h = lf_sat_half(val);
     a.xq[row * 2 * a.Ca + c] = h;
-    a.xq[row * 2 * a.Ca + a.Ca + c] = (half)(val - (float)h);
+    a.xq[row * 2 * a.Ca + a.Ca + c] = lf_sat_half(val - (float)h);
   }
 }
 kernel void be2_cs_gamma(LF_ARGS(Be2CsGammaArgs)) {
@@ -625,12 +627,12 @@ kernel void be2_cs_gamma(LF_ARGS(Be2CsGammaArgs)) {
   float g = 1.f + row[c];
   if (c < a.Dt) g *= -(float)a.Ca / (float)a.Dt;
   const float b = row[Dc + c];
-  const half gh = (half)g, bh = (half)b;
+  const half gh = lf_sat_half(g), bh = lf_sat_half(b);
   const ulong span = (ulong)2 * a.R * Dc;
   device half* dst = a.gR + (ulong)j * 2 * span;
   const ulong ir = (ulong)(2 * t) * Dc + c, ib = (ulong)(2 * t + 1) * Dc + c;
-  dst[ir] = gh; dst[span + ir] = (half)(g - (float)gh);
-  dst[ib] = bh; dst[span + ib] = (half)(b - (float)bh);
+  dst[ir] = gh; dst[span + ir] = lf_sat_half(g - (float)gh);
+  dst[ib] = bh; dst[span + ib] = lf_sat_half(b - (float)bh);
 }
 kernel void be2_cs_wq2(constant Be2CsWqArgs& a [[buffer(0)]], uint3 tg [[threadgroup_position_in_grid]],
                        uint tid [[thread_index_in_threadgroup]]) {
@@ -642,7 +644,7 @@ kernel void be2_cs_wq2(constant Be2CsWqArgs& a [[buffer(0)]], uint3 tg [[threadg
     if (j < a.I && k < a.K) {
       const ulong off = (ulong)j * a.C + a.off + k;
       tile1[jr][kc] = a.w1[off];
-      tile2[jr][kc] = (half)((float)a.w2[off] * a.invS);
+      tile2[jr][kc] = lf_sat_half((float)a.w2[off] * a.invS);
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -673,7 +675,7 @@ kernel void be2_cond_in(LF_ARGS(Be2CondInArgs)) {
       float4 n = nv * w4[lane];
       if (a.b) n += ((device const float4*)(a.b + (ulong)(a.l0 + j) * 128))[lane];
       if (a.silu) n = n / (1.f + exp(-n));
-      ((device half4*)(a.out + ((ulong)j * a.Rc + row) * 128))[lane] = half4(n);
+      ((device half4*)(a.out + ((ulong)j * a.Rc + row) * 128))[lane] = lf_sat_half4(n);
     }
     return;
   }
@@ -693,8 +695,8 @@ kernel void be2_cond_in(LF_ARGS(Be2CondInArgs)) {
         m0 += b4[lane]; m1 += b4[lane + 32];
       }
       if (a.silu) { m0 = m0 / (1.f + exp(-m0)); m1 = m1 / (1.f + exp(-m1)); }
-      o4[lane] = half4(m0);
-      o4[lane + 32] = half4(m1);
+      o4[lane] = lf_sat_half4(m0);
+      o4[lane + 32] = lf_sat_half4(m1);
     }
     return;
   }
@@ -722,7 +724,7 @@ kernel void be2_cond_in(LF_ARGS(Be2CondInArgs)) {
         const uint idx = lane + 32 * k;
         float4 n = xv[k] * w4[idx];
         if (b4) n += b4[idx];
-        out4[idx] = half4(a.silu ? n / (1.f + exp(-n)) : n);
+        out4[idx] = lf_sat_half4(a.silu ? n / (1.f + exp(-n)) : n);
       }
     }
     return;
@@ -752,7 +754,7 @@ kernel void be2_cond_in(LF_ARGS(Be2CondInArgs)) {
       const uint idx = lane + 32 * k;
       float4 n = (xv[k] - mean) * inv * w4[idx];
       if (b4) n += b4[idx];
-      out4[idx] = half4(a.silu ? n / (1.f + exp(-n)) : n);
+      out4[idx] = lf_sat_half4(a.silu ? n / (1.f + exp(-n)) : n);
     }
     return;
   }
@@ -765,7 +767,7 @@ kernel void be2_cond_in(LF_ARGS(Be2CondInArgs)) {
     float n = (x[c] - mean) * inv;
     n *= w[c];
     if (b) n += b[c];
-    a.out[row * a.C + c] = (half)(a.silu ? lf_silu(n) : n);
+    a.out[row * a.C + c] = lf_sat_half(a.silu ? lf_silu(n) : n);
   }
 }
 kernel void be2_batch_bias(LF_ARGS(Be2BatchBiasArgs)) {
@@ -786,7 +788,7 @@ kernel void be2_swiglu_weight(constant Be2SwigluWArgs& a [[buffer(0)]], uint3 tg
     if (j < a.I && k < a.C) {
       const ulong off = (ulong)j * a.C + k;
       tile1[jr][kc] = a.w1[off];
-      tile2[jr][kc] = (half)((float)a.w2[off] * a.invS);
+      tile2[jr][kc] = lf_sat_half((float)a.w2[off] * a.invS);
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -853,7 +855,7 @@ kernel void be2_z_init_terms(LF_ARGS(Be2ZInitTermsArgs)) {
   int k = a.cls[ij];
   if (k == 0) v += a.unspec[c];
   else if (k == 1) v += a.unsel[c];
-  else {
+  else if (k >= 2 && k < 5) {
     const uint W = 3 + 1 + a.C;
     float th = (a.thr[ij] - 4.f) / 16.f;
     device const float* row = a.enc + (ulong)c * W;
@@ -932,7 +934,7 @@ kernel void be2_pwa_apply(LF_ARGS(Be2PwaApplyArgs)) {
     for (uint j = 0; j < a.T; ++j) acc += w[j] * *(device const float4*)(v + (ulong)j * a.ldv);
     const float4 gv = *(device const float4*)(a.g + ((ulong)s * a.T + i) * a.ldv + hd);
     const float4 res = acc * float4(lf_sigmoid(gv.x), lf_sigmoid(gv.y), lf_sigmoid(gv.z), lf_sigmoid(gv.w));
-    if (a.oh) ((device half4*)a.oh)[t] = half4(res);
+    if (a.oh) ((device half4*)a.oh)[t] = lf_sat_half4(res);
     else ((device float4*)a.o)[t] = res;
     return;
   }
@@ -947,7 +949,7 @@ kernel void be2_pwa_apply(LF_ARGS(Be2PwaApplyArgs)) {
   float acc = 0;
   for (uint j = 0; j < a.T; ++j) acc += w[j] * v[(ulong)j * a.ldv];
   const float res = acc * lf_sigmoid(a.g[((ulong)s * a.T + i) * a.ldv + hd]);
-  if (a.oh) a.oh[t] = (half)res;
+  if (a.oh) a.oh[t] = lf_sat_half(res);
   else a.o[t] = res;
 }
 // OuterProductMeanVanilla's pack: proj [R = S T][2 Co] -> a, b [R][Co] (the first half and the second)
@@ -967,7 +969,7 @@ kernel void be2_opm_permute(LF_ARGS(Be2OpmPermuteArgs)) {
   BE2_SPLIT(ij, a.T, i, j);
   BE2_SPLIT(cd4, C4, c, d4);
   const float4 v = *(device const float4*)(a.x + ((ulong)i * a.Co + c) * ((ulong)a.T * a.Co) + (ulong)j * a.Co + (d4 << 2)) * a.inv;
-  if (a.yh) ((device half4*)a.yh)[t] = half4(v);
+  if (a.yh) ((device half4*)a.yh)[t] = lf_sat_half4(v);
   else ((device float4*)a.y)[t] = v;
 }
 // a simdgroup per pair (i, j) at Co = 32 and shallow S (<= 8): yh[(i, j)][(c, d)] = (sum_s a[s, i, c] b[s, j, d]) * inv
@@ -980,7 +982,7 @@ kernel void be2_opm_direct_h(LF_ARGS(Be2OpmDirectHArgs)) {
     const float av0 = a.proj[(ulong)i * 64 + lane];
     const float bv0 = a.proj[(ulong)j * 64 + 32 + lane];
     _Pragma("clang loop unroll(full)")
-    for (uint c = 0; c < 32; ++c) out[c * 32] = (half)((simd_broadcast(av0, c) * bv0) * a.inv);
+    for (uint c = 0; c < 32; ++c) out[c * 32] = lf_sat_half((simd_broadcast(av0, c) * bv0) * a.inv);
     return;
   }
   float av[8], bv[8];
@@ -991,7 +993,7 @@ kernel void be2_opm_direct_h(LF_ARGS(Be2OpmDirectHArgs)) {
   for (uint c = 0; c < 32; ++c) {
     float acc = 0.f;
     for (uint s = 0; s < a.S; ++s) acc = fma(simd_broadcast(av[s], c), bv[s], acc);
-    out[c * 32] = (half)(acc * a.inv);
+    out[c * 32] = lf_sat_half(acc * a.inv);
   }
 }
 kernel void be2_symmetrise(LF_ARGS(Be2SymmetriseArgs)) {
@@ -1046,7 +1048,7 @@ kernel void be2_interleave8(LF_ARGS(Be2Interleave8Args)) {
     ((device half4*)a.out)[t] = *(device const half4*)(a.a + (ulong)r * a.lda + off);
   } else {
     const float4 v = float4(*(device const half4*)(a.b + (ulong)r * a.lda + off)) * a.invS;
-    ((device half4*)a.out)[t] = half4(v);
+    ((device half4*)a.out)[t] = lf_sat_half4(v);
   }
 }
 kernel void be2_stack(LF_ARGS(Be2StackArgs)) {
@@ -1095,7 +1097,7 @@ kernel void be2_q_init(LF_ARGS(Be2QInitArgs)) {
     const ulong cr = a.map ? (ulong)a.map[row] : (ulong)row;
     device const float4* al4 = (device const float4*)(a.alpha + cr * a.ldc);
     device const float4* be4 = (device const float4*)(a.beta + cr * a.ldc);
-    ((device half4*)(a.yh + (ulong)row * 128))[c4] = half4(d * inv * (1.f + al4[c4]) + be4[c4]);
+    ((device half4*)(a.yh + (ulong)row * 128))[c4] = lf_sat_half4(d * inv * (1.f + al4[c4]) + be4[c4]);
   }
 }
 kernel void be2_a_init(LF_ARGS(Be2AInitArgs)) {
@@ -1140,7 +1142,7 @@ kernel void be2_a_init(LF_ARGS(Be2AInitArgs)) {
       _Pragma("clang loop unroll(full)")
       for (int k = 0; k < 6; ++k) {
         const uint idx = lane + 32 * k;
-        yh4[idx] = half4((xv[k] - mean) * inv * (1.f + al4[idx]) + be4[idx]);
+        yh4[idx] = lf_sat_half4((xv[k] - mean) * inv * (1.f + al4[idx]) + be4[idx]);
       }
     }
     return;

@@ -224,11 +224,11 @@ kernel void ef2_shim_norm_acc(constant ShimNormAccArgs& a [[buffer(0)]], uint3 t
     uint c = lane + 32 * k;
     if (exact1152 || c < C4) {
       float4 n0 = (r[k] - mean) * inv;
-      float4 sn = float4(half4(n0 * ss4[c] + so4[c]));
+      float4 sn = float4(lf_sat_half4(n0 * ss4[c] + so4[c]));
       float4 acc = (a.first ? float4(0.f) : m4[c]) + a.weight * sn;
-      if (a.finalScale && ax4) ax4[c] = half4(acc);
+      if (a.finalScale && ax4) ax4[c] = lf_sat_half4(acc);
       else m4[c] = acc;
-      if (!a.finalScale && ax4) ax4[c] = half4(n0 * as4[c] + ao4[c]);
+      if (!a.finalScale && ax4) ax4[c] = lf_sat_half4(n0 * as4[c] + ao4[c]);
     }
   }
 }
@@ -327,7 +327,7 @@ kernel void ef2_esmc_attend(constant EsmcAttendArgs& a [[buffer(0)]], uint3 tg [
     device half* out = a.ctx + (ulong)qi * C + h * 64;
     _Pragma("clang loop unroll(full)") for (int dk = 0; dk < 8; ++dk) {
       thread auto& oe = o[dk].thread_elements();
-      *(device half2*)(out + dk * 8 + sn) = half2(half(oe[0] * inv), half(oe[1] * inv));
+      *(device half2*)(out + dk * 8 + sn) = lf_sat_half2(float2(oe[0] * inv, oe[1] * inv));
     }
   }
 }
@@ -534,7 +534,7 @@ kernel void ef2_atom_features(LF_ARGS(AtomFeaturesArgs)) {
   else if (f == 4) v = a.mask[atom];
   else if (f < 5 + 128) v = live && a.element[atom] == (int)f - 5 ? 1.f : 0.f;
   else { uint i = (f - 133) / 64, ch = (f - 133) % 64; v = live && a.nameChars[atom * 4 + i] == (int)ch ? 1.f : 0.f; }
-  if (a.outH) a.outH[t] = (half)v;
+  if (a.outH) a.outH[t] = lf_sat_half(v);
   else a.out[t] = v;
 }
 kernel void ef2_atom_c0(constant AtomC0Args& a [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
@@ -543,11 +543,11 @@ kernel void ef2_atom_c0(constant AtomC0Args& a [[buffer(0)]], uint tid [[thread_
   bool live = a.mask[atom] != 0.f;
   float4 v;
   if (a.wh) {
-    float px = (float)(half)a.pos[atom * 3 + 0];
-    float py = (float)(half)a.pos[atom * 3 + 1];
-    float pz = (float)(half)a.pos[atom * 3 + 2];
-    float chg = (float)(half)a.charge[atom];
-    float msk = (float)(half)a.mask[atom];
+    float px = (float)lf_sat_half(a.pos[atom * 3 + 0]);
+    float py = (float)lf_sat_half(a.pos[atom * 3 + 1]);
+    float pz = (float)lf_sat_half(a.pos[atom * 3 + 2]);
+    float chg = (float)lf_sat_half(a.charge[atom]);
+    float msk = (float)lf_sat_half(a.mask[atom]);
     device const half4* w4 = (device const half4*)a.wh;
     v = float4(w4[0 * 32 + l]) * px + float4(w4[1 * 32 + l]) * py + float4(w4[2 * 32 + l]) * pz +
         float4(w4[3 * 32 + l]) * chg + float4(w4[4 * 32 + l]) * msk;
@@ -583,7 +583,7 @@ kernel void ef2_atom_c0(constant AtomC0Args& a [[buffer(0)]], uint tid [[thread_
   if (a.copyOut) ((device float4*)a.copyOut)[off] = y;
   if (a.siluH || a.siluF) {
     float4 sv = float4(lf_silu(y.x), lf_silu(y.y), lf_silu(y.z), lf_silu(y.w));
-    if (a.siluH) ((device half4*)a.siluH)[off] = half4(sv);
+    if (a.siluH) ((device half4*)a.siluH)[off] = lf_sat_half4(sv);
     else ((device float4*)a.siluF)[off] = sv;
   }
 }
@@ -602,7 +602,7 @@ kernel void ef2_silu(LF_ARGS(SiluArgs)) {
   ulong t = LF_INDEX;
   if (t >= a.n) return;
   float v = lf_silu(a.x[t]);
-  if (a.yh) a.yh[t] = (half)v;
+  if (a.yh) a.yh[t] = lf_sat_half(v);
   else a.y[t] = v;
 }
 kernel void ef2_swiglu(LF_ARGS(SwigluArgs)) {      // g = silu(h[:, :F]) h[:, F:]
@@ -630,7 +630,7 @@ kernel void ef2_rms_modulate(constant RmsModArgs& a [[buffer(0)]], uint3 tg [[th
     float inv = rsqrt(simd_sum(dot(x, x)) * (1.f / 128.f) + RMS_EPS);
     float4 sc = ((device const float4*)(m + a.scale * 128))[lane];
     float4 sh = ((device const float4*)(m + a.shift * 128))[lane];
-    ((device half4*)(a.yh + (ulong)row * 128))[lane] = half4(x * inv * (1.f + sc) + sh);
+    ((device half4*)(a.yh + (ulong)row * 128))[lane] = lf_sat_half4(x * inv * (1.f + sc) + sh);
     return;
   }
   float s = 0;
@@ -642,7 +642,7 @@ kernel void ef2_rms_modulate(constant RmsModArgs& a [[buffer(0)]], uint3 tg [[th
   float inv = rsqrt(simd_sum(s) / a.C + RMS_EPS);
   for (uint c = lane; c < a.C; c += 32) {
     float v = xr[c] * inv * (1.f + m[a.scale * a.C + c]) + m[a.shift * a.C + c];
-    if (a.yh) a.yh[(ulong)row * a.C + c] = (half)v;
+    if (a.yh) a.yh[(ulong)row * a.C + c] = lf_sat_half(v);
     else a.y[(ulong)row * a.C + c] = v;
   }
 }
@@ -812,7 +812,7 @@ kernel void ef2_swa(constant SwaArgs& a [[buffer(0)]], uint3 tg [[threadgroup_po
       _Pragma("clang loop unroll(full)") for (int dk = 0; dk < 4; ++dk) {
         thread auto& oe = o[dk].thread_elements();
         float2 gv = *(device const float2*)(g + dk * 8 + sn);
-        *(device half2*)(out + dk * 8 + sn) = half2(half(oe[0] * inv * lf_sigmoid(gv.x)), half(oe[1] * inv * lf_sigmoid(gv.y)));
+        *(device half2*)(out + dk * 8 + sn) = lf_sat_half2(float2(oe[0] * inv * lf_sigmoid(gv.x), oe[1] * inv * lf_sigmoid(gv.y)));
       }
     } else {
       device float* out = a.ctx + atom * C + head * 32;
@@ -833,7 +833,7 @@ kernel void ef2_gate_live(LF_ARGS(GateLiveArgs)) {
     float4 gt = *(device const float4*)(a.gate + (ulong)atom * a.ld + (c4 << 2));
     v = cx * float4(lf_sigmoid(gt.x), lf_sigmoid(gt.y), lf_sigmoid(gt.z), lf_sigmoid(gt.w));
   }
-  if (a.outH) ((device half4*)a.outH)[t] = half4(v);
+  if (a.outH) ((device half4*)a.outH)[t] = lf_sat_half4(v);
   else ((device float4*)a.ctx)[t] = v;
 }
 kernel void ef2_gated_add(LF_ARGS(GatedAddArgs)) {
@@ -885,7 +885,7 @@ kernel void ef2_scatter_mean(LF_ARGS(ScatterMeanArgs)) {
       const uint idx = lane + 32 * u;
       const float4 u4 = gr4[idx] + gb4[idx];
       const float4 sig = float4(lf_sigmoid(u4.x), lf_sigmoid(u4.y), lf_sigmoid(u4.z), lf_sigmoid(u4.w));
-      yr4[idx] = half4(((xv[u] - mean) * inv) * sig + shr4[idx]);
+      yr4[idx] = lf_sat_half4(((xv[u] - mean) * inv) * sig + shr4[idx]);
     }
     return;
   }
@@ -980,9 +980,9 @@ kernel void ef2_coords_input(LF_ARGS(CoordsInputArgs)) {     // [A, 6] = [x / de
     if (t >= a.A * C4) return;
     uint at = a.C == 128 ? (t >> 5) : lf_udiv(t, C4), c4 = a.C == 128 ? (t & 31) : (t - at * C4);
     float s = a.level[1];
-    float r0 = (float)(half)(a.x[at * 3 + 0] * s);
-    float r1 = (float)(half)(a.x[at * 3 + 1] * s);
-    float r2 = (float)(half)(a.x[at * 3 + 2] * s);
+    float r0 = (float)lf_sat_half(a.x[at * 3 + 0] * s);
+    float r1 = (float)lf_sat_half(a.x[at * 3 + 1] * s);
+    float r2 = (float)lf_sat_half(a.x[at * 3 + 2] * s);
     float4 w0 = float4(((device const half4*)(a.wH + 0 * a.C))[c4]);
     float4 w1 = float4(((device const half4*)(a.wH + 1 * a.C))[c4]);
     float4 w2 = float4(((device const half4*)(a.wH + 2 * a.C))[c4]);
@@ -993,14 +993,14 @@ kernel void ef2_coords_input(LF_ARGS(CoordsInputArgs)) {     // [A, 6] = [x / de
       device const float* m = a.mod + (ulong)at * 6 * 128;
       float4 sc = ((device const float4*)(m + 128))[c4];
       float4 sh = ((device const float4*)m)[c4];
-      ((device half4*)(a.xmh + (ulong)at * 128))[c4] = half4(qv * inv * (1.f + sc) + sh);
+      ((device half4*)(a.xmh + (ulong)at * 128))[c4] = lf_sat_half4(qv * inv * (1.f + sc) + sh);
     }
     return;
   }
   if (t >= a.A * 6) return;
   uint at = t / 6, k = t - at * 6;
   float v = k < 3 ? a.x[at * 3 + k] * a.level[1] : 0.f;
-  if (a.outH) a.outH[t] = (half)v;
+  if (a.outH) a.outH[t] = lf_sat_half(v);
   else a.out[t] = v;
 }
 // adaLN: sigmoid(g + gb) * LN(a) + sh, the projections rows ld apart; a simdgroup a row
@@ -1048,7 +1048,7 @@ kernel void ef2_ada_ln(constant AdaCombineArgs& a [[buffer(0)]], uint3 tg [[thre
       const uint idx = lane + 32 * k;
       const float4 u = gr4[idx] + gb4[idx];
       const float4 sig = float4(lf_sigmoid(u.x), lf_sigmoid(u.y), lf_sigmoid(u.z), lf_sigmoid(u.w));
-      yr4[idx] = half4(((xv[k] - mean) * inv) * sig + shr4[idx]);
+      yr4[idx] = lf_sat_half4(((xv[k] - mean) * inv) * sig + shr4[idx]);
     }
     return;
   }
@@ -1065,7 +1065,7 @@ kernel void ef2_ada_ln(constant AdaCombineArgs& a [[buffer(0)]], uint3 tg [[thre
   device const float* shr = a.sh + (ulong)r * a.ld;
   device half* yr = a.out + (ulong)r * a.C;
   for (uint c = lane; c < a.C; c += 32)
-    yr[c] = (half)(((xr[c] - mean) * inv) * lf_sigmoid(gr[c] + a.gb[c]) + shr[c]);
+    yr[c] = lf_sat_half(((xr[c] - mean) * inv) * lf_sigmoid(gr[c] + a.gb[c]) + shr[c]);
 }
 kernel void ef2_sigmoid_mul(LF_ARGS(SigmoidMulArgs)) {     // dst += x * sigmoid(g (+ gb)), or x *= sigmoid(g (+ gb))
   uint t = (uint)LF_INDEX;
@@ -1090,8 +1090,8 @@ kernel void ef2_scale_copies(LF_ARGS(ScaleCopiesArgs)) {    // out[j] = x * scal
         device const float4* sc4 = (device const float4*)(a.scales + (ulong)j * 256);
         device const float4* of4 = a.offsets ? (device const float4*)(a.offsets + (ulong)j * 256) : nullptr;
         device half4* yh4 = (device half4*)(a.outH + ((ulong)j * a.rows + row) * 256);
-        yh4[lane] = half4(n0 * sc4[lane] + (of4 ? of4[lane] : float4(0.f)));
-        yh4[lane + 32] = half4(n1 * sc4[lane + 32] + (of4 ? of4[lane + 32] : float4(0.f)));
+        yh4[lane] = lf_sat_half4(n0 * sc4[lane] + (of4 ? of4[lane] : float4(0.f)));
+        yh4[lane + 32] = lf_sat_half4(n1 * sc4[lane + 32] + (of4 ? of4[lane + 32] : float4(0.f)));
       }
       return;
     }
@@ -1103,7 +1103,7 @@ kernel void ef2_scale_copies(LF_ARGS(ScaleCopiesArgs)) {    // out[j] = x * scal
       if (a.offsets) {
         device half4* raw4 = (device half4*)(a.outH + ((ulong)(a.n + 1) * a.rows + row) * 768);
         _Pragma("clang loop unroll(full)")
-        for (int k = 0; k < 6; ++k) { const uint idx = lane + 32 * k; raw4[idx] = half4(xv[k]); }
+        for (int k = 0; k < 6; ++k) { const uint idx = lane + 32 * k; raw4[idx] = lf_sat_half4(xv[k]); }
       }
       const float mean = simd_sum(s) * (1.f / 768.f);
       float v = 0;
@@ -1116,14 +1116,14 @@ kernel void ef2_scale_copies(LF_ARGS(ScaleCopiesArgs)) {    // out[j] = x * scal
         device const float4* sc4 = (device const float4*)(a.scales + (ulong)j * 768);
         device half4* yh4 = (device half4*)(a.outH + ((ulong)j * a.rows + row) * 768);
         _Pragma("clang loop unroll(full)")
-        for (int k = 0; k < 6; ++k) { const uint idx = lane + 32 * k; yh4[idx] = half4(xv[k] * sc4[idx]); }
+        for (int k = 0; k < 6; ++k) { const uint idx = lane + 32 * k; yh4[idx] = lf_sat_half4(xv[k] * sc4[idx]); }
       }
       if (a.offsets) {
         device const float4* sc4 = (device const float4*)(a.scales + (ulong)a.n * 768);
         device const float4* of4 = (device const float4*)a.offsets;
         device half4* yh4 = (device half4*)(a.outH + ((ulong)a.n * a.rows + row) * 768);
         _Pragma("clang loop unroll(full)")
-        for (int k = 0; k < 6; ++k) { const uint idx = lane + 32 * k; yh4[idx] = half4(xv[k] * sc4[idx] + of4[idx]); }
+        for (int k = 0; k < 6; ++k) { const uint idx = lane + 32 * k; yh4[idx] = lf_sat_half4(xv[k] * sc4[idx] + of4[idx]); }
       }
       return;
     }
@@ -1132,7 +1132,7 @@ kernel void ef2_scale_copies(LF_ARGS(ScaleCopiesArgs)) {    // out[j] = x * scal
   if (t >= a.n * per4) return;
   uint j = lf_udiv(t, per4), r4 = t - j * per4, c4 = r4 - lf_udiv(r4, C4) * C4;
   float4 v = ((device const float4*)a.x)[r4] * ((device const float4*)a.scales)[j * C4 + c4];
-  if (a.outH) ((device half4*)a.outH)[t] = half4(v);
+  if (a.outH) ((device half4*)a.outH)[t] = lf_sat_half4(v);
   else ((device float4*)a.out)[t] = v;
 }
 // [blocks, T * T, H] -> the attention's bias [blocks, H, T, stride] in log2 units (the stride padded to 64 with -inf)
@@ -1173,7 +1173,7 @@ kernel void ef2_gather_tokens(LF_ARGS(GatherTokensArgs)) {
     device const float* m = a.mod + (ulong)at * 6 * 128;
     float4 sc = ((device const float4*)(m + 128))[c4];
     float4 sh = ((device const float4*)m)[c4];
-    ((device half4*)(a.xmh + (ulong)at * 128))[c4] = half4(qv * inv * (1.f + sc) + sh);
+    ((device half4*)(a.xmh + (ulong)at * 128))[c4] = lf_sat_half4(qv * inv * (1.f + sc) + sh);
   }
 }
 kernel void ef2_edm_combine(LF_ARGS(EdmArgs)) {
@@ -1190,7 +1190,7 @@ kernel void ef2_decoder_out(constant DecoderOutArgs& a [[buffer(0)]], uint3 tg [
   const float4 d = qv - mean;
   const float inv = rsqrt(simd_sum(dot(d, d)) * (1.f / 128.f) + 1e-5f);
   const float4 yn = d * inv * ((device const float4*)a.scale)[lane] + ((device const float4*)a.offset)[lane];
-  const float4 qn = a.halfGemm ? float4(half4(yn)) : yn;
+  const float4 qn = a.halfGemm ? float4(lf_sat_half4(yn)) : yn;
   const uint c0 = lane << 2;
   float p0 = 0, p1 = 0, p2 = 0;
   _Pragma("clang loop unroll(full)")
@@ -1269,7 +1269,7 @@ kernel void ef2_distance_embed(constant DistEmbedArgs& a [[buffer(0)]], uint3 tg
     row[lane] = v0; row[lane + 32] = v1;
     float4 f0 = v0, f1 = v1;
     if (a.zh) {
-      half4 h0 = half4(v0), h1 = half4(v1);
+      half4 h0 = lf_sat_half4(v0), h1 = lf_sat_half4(v1);
       device half4* rh = (device half4*)(a.zh + (ulong)ij * 256);
       rh[lane] = h0; rh[lane + 32] = h1;
       f0 = float4(h0); f1 = float4(h1);
@@ -1281,8 +1281,8 @@ kernel void ef2_distance_embed(constant DistEmbedArgs& a [[buffer(0)]], uint3 tg
       device const float4* sc = (device const float4*)a.lnScale;
       device const float4* of = (device const float4*)a.lnOffset;
       device half4* lo = (device half4*)(a.lnOut + (ulong)ij * 256);
-      lo[lane] = half4(d0 * inv * sc[lane] + of[lane]);
-      lo[lane + 32] = half4(d1 * inv * sc[lane + 32] + of[lane + 32]);
+      lo[lane] = lf_sat_half4(d0 * inv * sc[lane] + of[lane]);
+      lo[lane + 32] = lf_sat_half4(d1 * inv * sc[lane + 32] + of[lane + 32]);
     }
     return;
   }
