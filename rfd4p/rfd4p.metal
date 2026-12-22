@@ -10,7 +10,7 @@
 kernel void rfd4p_rms_norm(constant RfdRmsArgs& a [[buffer(0)]], uint3 tg [[threadgroup_position_in_grid]],
                            uint3 ng [[threadgroups_per_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                            uint lane [[thread_index_in_simdgroup]]) {
-  const ulong row = (ulong)(tg.y * ng.x + tg.x) * 8 + sg;
+  const ulong row = ((ulong)tg.y * ng.x + tg.x) * 8 + sg;
   if (row >= a.rows) return;
   const int ldx = a.ldx ? a.ldx : a.C, ldy = a.ldy ? a.ldy : a.C;
   device const float* x = a.x ? a.x + row * ldx : nullptr;
@@ -29,7 +29,7 @@ kernel void rfd4p_rms_norm(constant RfdRmsArgs& a [[buffer(0)]], uint3 tg [[thre
 kernel void rfd4p_rms_inv(constant RfdRmsInvArgs& a [[buffer(0)]], uint3 tg [[threadgroup_position_in_grid]],
                           uint3 ng [[threadgroups_per_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                           uint lane [[thread_index_in_simdgroup]]) {
-  const ulong row = (ulong)(tg.y * ng.x + tg.x) * 8 + sg;
+  const ulong row = ((ulong)tg.y * ng.x + tg.x) * 8 + sg;
   if (row >= a.rows) return;
   device const float* x = a.x ? a.x + row * a.C : nullptr;
   device const half* xh = a.xh ? a.xh + row * a.C : nullptr;
@@ -49,7 +49,7 @@ kernel void rfd4p_bias_scale(LF_ARGS(RfdBiasScaleArgs)) {
 kernel void rfd4p_rms_norm2(constant RfdRms2Args& a [[buffer(0)]], uint3 tg [[threadgroup_position_in_grid]],
                             uint3 ng [[threadgroups_per_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]]) {
-  const ulong slot = (ulong)(tg.y * ng.x + tg.x) * 8 + sg;
+  const ulong slot = ((ulong)tg.y * ng.x + tg.x) * 8 + sg;
   if (slot >= a.rows * 2) return;
   const bool second = slot >= a.rows;
   const ulong row = second ? slot - a.rows : slot;
@@ -65,18 +65,18 @@ kernel void rfd4p_rms_norm2(constant RfdRms2Args& a [[buffer(0)]], uint3 tg [[th
 kernel void rfd4p_swiglu(LF_ARGS(RfdSwigluArgs)) {
   const ulong t = LF_INDEX;
   if (t >= a.rows * a.I) return;
-  const uint r = lf_udiv((uint)(t / 1), a.I), i = (uint)(t - (ulong)r * a.I);
-  device const float* h = a.h + (ulong)r * 2 * a.I;
+  const ulong r = lf_udiv64(t, a.I); const uint i = (uint)(t - r * a.I);
+  device const float* h = a.h + r * 2 * a.I;
   const float v = lf_silu(h[a.I + i]) * h[i];
   if (a.g) a.g[t] = v;
-  if (a.gh) a.gh[t] = (half)v;
+  if (a.gh) a.gh[t] = lf_sat_half(v);
 }
 
 // a simdgroup a row: RMS(x) * sigmoid(gamma) + beta, one conditioning row over every row
 kernel void rfd4p_adaln_bcast(constant RfdAdalnArgs& a [[buffer(0)]], uint3 tg [[threadgroup_position_in_grid]],
                               uint3 ng [[threadgroups_per_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                               uint lane [[thread_index_in_simdgroup]]) {
-  const ulong row = (ulong)(tg.y * ng.x + tg.x) * 8 + sg;
+  const ulong row = ((ulong)tg.y * ng.x + tg.x) * 8 + sg;
   if (row >= a.rows) return;
   device const float* x = a.x + row * a.C;
   float s = 0;
@@ -93,7 +93,7 @@ kernel void rfd4p_adaln_bcast(constant RfdAdalnArgs& a [[buffer(0)]], uint3 tg [
 kernel void rfd4p_adaln_rows(constant RfdAdalnRowsArgs& a [[buffer(0)]], uint3 tg [[threadgroup_position_in_grid]],
                              uint3 ng [[threadgroups_per_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                              uint lane [[thread_index_in_simdgroup]]) {
-  const ulong row = (ulong)(tg.y * ng.x + tg.x) * 8 + sg;
+  const ulong row = ((ulong)tg.y * ng.x + tg.x) * 8 + sg;
   if (row >= a.rows) return;
   device const float* x = a.x + row * a.C;
   device const float* gm = a.gamma + row * (ulong)(a.ldg ? a.ldg : a.C);
@@ -192,9 +192,9 @@ kernel void rfd4p_pair_write(constant RfdPairWriteArgs& a [[buffer(0)]], uint3 t
   const ulong row = (ulong)tg.y * ng.x + tg.x;
   if (row >= a.rows) return;
   const uint P = a.P;
-  const uint i = (uint)lf_udiv((uint)row, a.n), j = (uint)row - i * a.n;
+  const ulong i = lf_udiv64(row, a.n); const uint j = (uint)(row - i * a.n);
   device const float* pi = a.pij + (ulong)j * 2 * P;
-  device const float* pj = a.pij + (ulong)i * 2 * P + P;
+  device const float* pj = a.pij + i * 2 * P + P;
   device const float* pair = a.pair + row * P;
   device float* z = a.z + row * P;
   for (uint c = tid; c < P; c += tpg.x) z[c] = pair[c] + pi[c] * pj[c];
@@ -228,7 +228,7 @@ kernel void rfd4p_mul_sigmoid(LF_ARGS(RfdMulSigmoidArgs)) {
 kernel void rfd4p_adaln_rows_ln(constant RfdAdalnRowsLnArgs& a [[buffer(0)]], uint3 tg [[threadgroup_position_in_grid]],
                                 uint3 ng [[threadgroups_per_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                                 uint lane [[thread_index_in_simdgroup]]) {
-  const ulong row = (ulong)(tg.y * ng.x + tg.x) * 8 + sg;
+  const ulong row = ((ulong)tg.y * ng.x + tg.x) * 8 + sg;
   if (row >= a.rows) return;
   device const float* x = a.x + row * a.C;
   device const float* gm = a.gamma + row * (ulong)(a.ldg ? a.ldg : a.C);
@@ -260,10 +260,10 @@ kernel void rfd4p_scatter_rows(LF_ARGS(RfdRowsArgs)) {
 kernel void rfd4p_pair_dists(LF_ARGS(RfdPairDistArgs)) {
   const ulong r = LF_INDEX;
   if (r >= a.rows) return;
-  const uint i = lf_udiv((uint)r, a.n), j = (uint)r - i * a.n;
-  const float dx = a.caNm[i * 3] - a.caNm[j * 3];
-  const float dy = a.caNm[i * 3 + 1] - a.caNm[j * 3 + 1];
-  const float dz = a.caNm[i * 3 + 2] - a.caNm[j * 3 + 2];
+  const ulong i = lf_udiv64(r, a.n); const uint j = (uint)(r - i * a.n);
+  const float dx = a.caNm[i * 3] - a.caNm[(ulong)j * 3];
+  const float dy = a.caNm[i * 3 + 1] - a.caNm[(ulong)j * 3 + 1];
+  const float dz = a.caNm[i * 3 + 2] - a.caNm[(ulong)j * 3 + 2];
   const float d = sqrt(dx * dx + dy * dy + dz * dz);
   // bucketize(right=false): the first limit NOT below d
   const uint limits = a.dim - 1;
@@ -277,8 +277,7 @@ kernel void rfd4p_pair_dists(LF_ARGS(RfdPairDistArgs)) {
 kernel void rfd4p_sim_step(LF_ARGS(RfdStepArgs)) {
   const ulong t = LF_INDEX;
   if (t >= a.n) return;
-  const uint tok = lf_udiv((uint)(t / a.dim), 1);
-  const ulong token = t / a.dim;
+  const ulong token = lf_udiv64(t, a.dim);
   const float live = a.emit[token] != 0.f ? 1.f : 0.f;
   const float x = a.x[t], v = a.v[t];
   a.x1[t] = live != 0.f ? x + (1.f - a.t) * v : 0.f;
@@ -305,7 +304,6 @@ kernel void rfd4p_sim_step(LF_ARGS(RfdStepArgs)) {
     }
   }
   a.x[t] = live != 0.f ? x + delta : 0.f;
-  (void)tok;
 }
 
 // a threadgroup a channel: the channel's mean over the emitted tokens, subtracted. One group touches one channel
@@ -360,9 +358,9 @@ kernel void rfd4p_tri_ab_hmb(LF_ARGS(RfdTriAbHArgs)) {
 kernel void rfd4p_swiglu_h(LF_ARGS(RfdSwigluHArgs)) {
   const ulong t = LF_INDEX;
   if (t >= a.rows * (ulong)a.I) return;
-  const uint r = lf_udiv((uint)(t / a.I), 1), i = (uint)(t - (ulong)r * a.I);
-  device const half* h = a.h + (ulong)r * 2 * a.I;
-  a.g[t] = (half)(lf_silu((float)h[a.I + i]) * (float)h[i]);
+  const ulong r = lf_udiv64(t, a.I); const uint i = (uint)(t - r * a.I);
+  device const half* h = a.h + r * 2 * a.I;
+  a.g[t] = lf_sat_half(lf_silu((float)h[a.I + i]) * (float)h[i]);
 }
 
 // the hadamard pair write over a half track (see rfd4p_pair_write for why the row is the threadgroup's)
@@ -372,12 +370,12 @@ kernel void rfd4p_pair_write_h(constant RfdPairWriteHArgs& a [[buffer(0)]], uint
   const ulong row = (ulong)tg.y * ng.x + tg.x;
   if (row >= a.rows) return;
   const uint P = a.P;
-  const uint i = (uint)lf_udiv((uint)row, a.n), j = (uint)row - i * a.n;
+  const ulong i = lf_udiv64(row, a.n); const uint j = (uint)(row - i * a.n);
   device const float* pi = a.pij + (ulong)j * 2 * P;
-  device const float* pj = a.pij + (ulong)i * 2 * P + P;
+  device const float* pj = a.pij + i * 2 * P + P;
   device const half* pair = a.pair + row * P;
   device half* z = a.z + row * P;
-  for (uint c = tid; c < P; c += tpg.x) z[c] = (half)((float)pair[c] + pi[c] * pj[c]);
+  for (uint c = tid; c < P; c += tpg.x) z[c] = lf_sat_half((float)pair[c] + pi[c] * pj[c]);
 }
 
 kernel void rfd4p_add_h(LF_ARGS(RfdAddHArgs)) {

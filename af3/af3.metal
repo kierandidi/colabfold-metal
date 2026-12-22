@@ -76,7 +76,7 @@ kernel void af3_scale(LF_ARGS(ScaleArgs)) {
   if (t >= a.n) return;
   float v = a.x[t] * a.s;
   v = a.relu ? max(v, 0.f) : v;
-  if (a.outH) a.outH[t] = (half)v;
+  if (a.outH) a.outH[t] = lf_sat_half(v);
   else a.x[t] = v;
 }
 kernel void af3_scale_rows(LF_ARGS(ScaleRowsArgs)) {
@@ -84,7 +84,8 @@ kernel void af3_scale_rows(LF_ARGS(ScaleRowsArgs)) {
   if ((a.C & 3) == 0) {
     uint C4 = a.C >> 2;
     if (t >= a.rows * C4) return;
-    uint r = lf_udiv((uint)t, C4), c4 = (uint)t - r * C4, pr = r - lf_udiv(r, a.period) * a.period;
+    ulong r = lf_udiv64(t, C4); uint c4 = (uint)(t - r * C4);
+    uint pr = (uint)(r - lf_udiv64(r, a.period) * a.period);
     float4 v = ((device const float4*)a.x)[t];
     if (a.resY) {
       float4 ry = ((device const float4*)a.resY)[t];
@@ -93,36 +94,37 @@ kernel void af3_scale_rows(LF_ARGS(ScaleRowsArgs)) {
     }
     v *= a.mask[pr];
     ((device float4*)a.x)[t] = v;
-    if (a.outH) ((device half4*)a.outH)[t] = half4(v);
+    if (a.outH) ((device half4*)a.outH)[t] = lf_sat_half4(v);
     return;
   }
   if (t >= a.rows * a.C) return;
-  uint r = lf_udiv((uint)t, a.C), c = (uint)t - r * a.C, pr = r - lf_udiv(r, a.period) * a.period;
+  ulong r = lf_udiv64(t, a.C); uint c = (uint)(t - r * a.C);
+  uint pr = (uint)(r - lf_udiv64(r, a.period) * a.period);
   float v = a.x[t] + (a.resY ? a.resY[t] * a.resGate[(ulong)pr * a.C + c] : 0.f);
   v *= a.mask[pr];
   a.x[t] = v;
-  if (a.outH) a.outH[t] = (half)v;
+  if (a.outH) a.outH[t] = lf_sat_half(v);
 }
 kernel void af3_scale_rows_h(LF_ARGS(ScaleRowsHArgs)) {
   ulong t = LF_INDEX;
   if ((a.C & 3) == 0) {
     uint C4 = a.C >> 2;
     if (t >= a.rows * C4) return;
-    float m = a.mask[lf_udiv((uint)t, C4)];
+    float m = a.mask[lf_udiv64(t, C4)];
     // (a row whose mask is 1 and no shift is left as it is - x * 1 - without reading or writing it: most of the MSA's
     // rows, the outer product's masked projections; cuda's scaleRowsK the same)
     if (m == 1.f && a.downShift == 0) return;
     const float sx = a.downShift ? ldexp(1.f, -(int)a.downShift) : 1.f;
-    ((device half4*)a.x)[t] = half4(float4(((device const half4*)a.x)[t]) * (m * sx));
-    if (a.y) ((device half4*)a.y)[t] = half4(float4(((device const half4*)a.y)[t]) * m);
+    ((device half4*)a.x)[t] = lf_sat_half4(float4(((device const half4*)a.x)[t]) * (m * sx));
+    if (a.y) ((device half4*)a.y)[t] = lf_sat_half4(float4(((device const half4*)a.y)[t]) * m);
     return;
   }
   if (t >= a.rows * a.C) return;
-  float m = a.mask[lf_udiv((uint)t, a.C)];
+  float m = a.mask[lf_udiv64(t, a.C)];
   if (m == 1.f && a.downShift == 0) return;
   const float sx = a.downShift ? ldexp(1.f, -(int)a.downShift) : 1.f;
-  a.x[t] = (half)((float)a.x[t] * (m * sx));
-  if (a.y) a.y[t] = (half)((float)a.y[t] * m);
+  a.x[t] = lf_sat_half((float)a.x[t] * (m * sx));
+  if (a.y) a.y[t] = lf_sat_half((float)a.y[t] * m);
 }
 
 // ---------------------------------------------------------------- the embedder
@@ -138,18 +140,20 @@ kernel void af3_outer_sum(LF_ARGS(OuterSumArgs)) {
   if ((a.C & 3) == 0) {
     uint C4 = a.C >> 2;
     if (t >= (ulong)a.n * a.n * C4) return;
-    uint ij = lf_udiv((uint)t, C4), c4 = (uint)t - ij * C4, i = lf_udiv(ij, a.n), j = ij - i * a.n;
+    ulong ij = lf_udiv64(t, C4); uint c4 = (uint)(t - ij * C4);
+    ulong i = lf_udiv64(ij, a.n); uint j = (uint)(ij - i * a.n);
     float4 add = a.add ? ((device const float4*)a.add)[a.addRow ? c4 : t] : float4(0.f);
-    if (a.dropOn) add *= float4(af3_drop(a, ij, 4 * c4), af3_drop(a, ij, 4 * c4 + 1), af3_drop(a, ij, 4 * c4 + 2), af3_drop(a, ij, 4 * c4 + 3));
+    if (a.dropOn) add *= float4(af3_drop(a, (uint)ij, 4 * c4), af3_drop(a, (uint)ij, 4 * c4 + 1), af3_drop(a, (uint)ij, 4 * c4 + 2), af3_drop(a, (uint)ij, 4 * c4 + 3));
     ((device float4*)a.pair)[t] = ((device const float4*)a.left)[i * C4 + c4] +
-                                  ((device const float4*)a.right)[j * C4 + c4] + add;
+                                  ((device const float4*)a.right)[(ulong)j * C4 + c4] + add;
     return;
   }
   if (t >= (ulong)a.n * a.n * a.C) return;
-  uint ij = lf_udiv((uint)t, a.C), c = (uint)t - ij * a.C, i = lf_udiv(ij, a.n), j = ij - i * a.n;
+  ulong ij = lf_udiv64(t, a.C); uint c = (uint)(t - ij * a.C);
+  ulong i = lf_udiv64(ij, a.n); uint j = (uint)(ij - i * a.n);
   float add = a.add ? a.add[a.addRow ? c : t] : 0.f;
-  if (a.dropOn) add *= af3_drop(a, ij, c);
-  a.pair[t] = a.left[i * a.C + c] + a.right[j * a.C + c] + add;
+  if (a.dropOn) add *= af3_drop(a, (uint)ij, c);
+  a.pair[t] = a.left[i * a.C + c] + a.right[(ulong)j * a.C + c] + add;
 }
 // AF3's relative encoding (139 one-hot columns: residue offset 66, token offset 66, same entity 1, chain offset 6)
 kernel void af3_relenc(LF_ARGS(RelEncArgs)) {
@@ -157,7 +161,8 @@ kernel void af3_relenc(LF_ARGS(RelEncArgs)) {
   if ((a.C & 3) == 0) {
     uint C4 = a.C >> 2;
     if (t >= (ulong)a.n * a.n * C4) return;
-    uint ij = lf_udiv((uint)t, C4), c4 = (uint)t - ij * C4, i = lf_udiv(ij, a.n), j = ij - i * a.n;
+    ulong ij = lf_udiv64(t, C4); uint c4 = (uint)(t - ij * C4);
+    ulong i = lf_udiv64(ij, a.n); uint j = (uint)(ij - i * a.n);
     const int maxIdx = 32, maxChain = 2, positionBins = 2 * maxIdx + 2;
     bool sameChain = a.r.asym[i] == a.r.asym[j], sameEntity = a.r.ent[i] == a.r.ent[j];
     int c0 = sameChain ? clamp(a.r.ri[i] - a.r.ri[j] + maxIdx, 0, 2 * maxIdx) : 2 * maxIdx + 1;
@@ -171,7 +176,8 @@ kernel void af3_relenc(LF_ARGS(RelEncArgs)) {
     return;
   }
   if (t >= (ulong)a.n * a.n * a.C) return;
-  uint ij = lf_udiv((uint)t, a.C), c = (uint)t - ij * a.C, i = lf_udiv(ij, a.n), j = ij - i * a.n;
+  ulong ij = lf_udiv64(t, a.C); uint c = (uint)(t - ij * a.C);
+  ulong i = lf_udiv64(ij, a.n); uint j = (uint)(ij - i * a.n);
   const int maxIdx = 32, maxChain = 2, positionBins = 2 * maxIdx + 2;
   bool sameChain = a.r.asym[i] == a.r.asym[j], sameEntity = a.r.ent[i] == a.r.ent[j];
   int c0 = sameChain ? clamp(a.r.ri[i] - a.r.ri[j] + maxIdx, 0, 2 * maxIdx) : 2 * maxIdx + 1;
@@ -194,7 +200,7 @@ kernel void af3_bond_embed(LF_ARGS(BondEmbedArgs)) {
   if ((a.C & 3) == 0) {
     uint C4 = a.C >> 2;
     if (t >= a.pairs * C4) return;
-    uint p = lf_udiv((uint)t, C4), c4 = (uint)t - p * C4;
+    ulong p = lf_udiv64(t, C4); uint c4 = (uint)(t - p * C4);
     float4 v = float4(0.f);
     if (a.bonds && a.w) v += a.bonds[p] * ((device const float4*)a.w)[c4];
     if (a.table) {
@@ -206,7 +212,7 @@ kernel void af3_bond_embed(LF_ARGS(BondEmbedArgs)) {
     return;
   }
   if (t >= a.pairs * a.C) return;
-  uint p = lf_udiv((uint)t, a.C), c = (uint)t - p * a.C;
+  ulong p = lf_udiv64(t, a.C); uint c = (uint)(t - p * a.C);
   float v = 0.f;
   if (a.bonds && a.w) v += a.bonds[p] * a.w[c];
   if (a.table) {
@@ -222,7 +228,8 @@ kernel void af3_msa_embed(LF_ARGS(MsaEmbedArgs)) {
   if ((a.C & 3) == 0) {
     uint C4 = a.C >> 2;
     if (t >= a.count * C4) return;
-    uint row = lf_udiv((uint)t, C4), c4 = (uint)t - row * C4, token = row - lf_udiv(row, a.n) * a.n;
+    ulong row = lf_udiv64(t, C4); uint c4 = (uint)(t - row * C4);
+    uint token = (uint)(row - lf_udiv64(row, a.n) * a.n);
     int code = a.rows[row]; float d = a.del[row];
     device const float4* W4 = (device const float4*)a.W;
     float4 v = code >= 0 && code < 32 ? W4[code * C4 + c4] : float4(0.f);
@@ -230,18 +237,19 @@ kernel void af3_msa_embed(LF_ARGS(MsaEmbedArgs)) {
     v += atan(d / 3.f) * (2.f / M_PI_F) * W4[33 * C4 + c4];
     if (a.width > 34 && (a.pairedCell ? a.pairedCell[row] != 0 : a.pairedQuery && row < a.n)) v += W4[34 * C4 + c4];
     if (a.dnMsa && a.isDna && code == 30 && a.isDna[token] != 0) v += ((device const float4*)a.dnMsa)[c4];      // boltz2's DN row
-    ((device float4*)a.msa)[t] = v + ((device const float4*)a.fromTarget)[token * C4 + c4];
+    ((device float4*)a.msa)[t] = v + ((device const float4*)a.fromTarget)[(ulong)token * C4 + c4];
     return;
   }
   if (t >= a.count * a.C) return;
-  uint row = lf_udiv((uint)t, a.C), c = (uint)t - row * a.C, token = row - lf_udiv(row, a.n) * a.n;
+  ulong row = lf_udiv64(t, a.C); uint c = (uint)(t - row * a.C);
+  uint token = (uint)(row - lf_udiv64(row, a.n) * a.n);
   int code = a.rows[row]; float d = a.del[row];
   float v = code >= 0 && code < 32 ? a.W[code * a.C + c] : 0.f;
   v += clamp(d, 0.f, 1.f) * a.W[32 * a.C + c];
   v += atan(d / 3.f) * (2.f / M_PI_F) * a.W[33 * a.C + c];
   if (a.width > 34 && (a.pairedCell ? a.pairedCell[row] != 0 : a.pairedQuery && row < a.n)) v += a.W[34 * a.C + c];
   if (a.dnMsa && a.isDna && code == 30 && a.isDna[token] != 0) v += a.dnMsa[c];      // boltz2's DN row
-  a.msa[t] = v + a.fromTarget[token * a.C + c];
+  a.msa[t] = v + a.fromTarget[(ulong)token * a.C + c];
 }
 kernel void af3_onehot(LF_ARGS(OnehotArgs)) {
   uint t = (uint)LF_INDEX;
@@ -254,16 +262,18 @@ kernel void af3_add_row_col(LF_ARGS(AddRowColArgs)) {      // act[i][j] = (query
   if ((a.C & 3) == 0) {
     uint C4 = a.C >> 2;
     if (t >= (ulong)a.n * a.n * C4) return;
-    uint ij = lf_udiv((uint)t, C4), c4 = (uint)t - ij * C4, i = lf_udiv(ij, a.n), j = ij - i * a.n;
+    ulong ij = lf_udiv64(t, C4); uint c4 = (uint)(t - ij * C4);
+    ulong i = lf_udiv64(ij, a.n); uint j = (uint)(ij - i * a.n);
     float4 v = (a.query ? ((device const float4*)a.query)[t] : ((device const float4*)a.act)[t]) +
-               ((device const float4*)a.row)[j * C4 + c4] + ((device const float4*)a.col)[i * C4 + c4];
+               ((device const float4*)a.row)[(ulong)j * C4 + c4] + ((device const float4*)a.col)[i * C4 + c4];
     if (a.bias) v += ((device const float4*)a.bias)[c4];
     ((device float4*)a.act)[t] = v;
     return;
   }
   if (t >= (ulong)a.n * a.n * a.C) return;
-  uint ij = lf_udiv((uint)t, a.C), c = (uint)t - ij * a.C, i = lf_udiv(ij, a.n), j = ij - i * a.n;
-  float v = (a.query ? a.query[t] : a.act[t]) + a.row[j * a.C + c] + a.col[i * a.C + c] + (a.bias ? a.bias[c] : 0.f);
+  ulong ij = lf_udiv64(t, a.C); uint c = (uint)(t - ij * a.C);
+  ulong i = lf_udiv64(ij, a.n); uint j = (uint)(ij - i * a.n);
+  float v = (a.query ? a.query[t] : a.act[t]) + a.row[(ulong)j * a.C + c] + a.col[i * a.C + c] + (a.bias ? a.bias[c] : 0.f);
   a.act[t] = v;
 }
 kernel void af3_template_sparse_proj(LF_ARGS(SparseProjArgs)) {
@@ -271,25 +281,25 @@ kernel void af3_template_sparse_proj(LF_ARGS(SparseProjArgs)) {
   if ((a.C & 3) == 0) {
     uint C4 = a.C >> 2;
     if (t >= a.pairs * C4) return;
-    uint p = lf_udiv((uint)t, C4), c4 = (uint)t - p * C4;
+    ulong p = lf_udiv64(t, C4); uint c4 = (uint)(t - p * C4);
     float4 v = a.query ? ((device const float4*)a.query)[t] : ((device const float4*)a.act)[t];
-    device const int* idx = a.idx + (ulong)p * a.K;
-    device const float* val = a.val + (ulong)p * a.K;
+    device const int* idx = a.idx + p * a.K;
+    device const float* val = a.val + p * a.K;
     device const half4* W4 = (device const half4*)a.W;
     for (uint k = 0; k < a.K; ++k) {
       int col = idx[k];
-      if (col >= 0 && (uint)col < a.width) v += (float)(half)val[k] * float4(W4[(uint)col * C4 + c4]);
+      if (col >= 0 && (uint)col < a.width) v += (float)lf_sat_half(val[k]) * float4(W4[(uint)col * C4 + c4]);
     }
     if (a.bias) v += ((device const float4*)a.bias)[c4];
     ((device float4*)a.act)[t] = v;
     return;
   }
   if (t >= a.pairs * a.C) return;
-  uint p = lf_udiv((uint)t, a.C), c = (uint)t - p * a.C;
+  ulong p = lf_udiv64(t, a.C); uint c = (uint)(t - p * a.C);
   float v = a.query ? a.query[t] : a.act[t];
   for (uint k = 0; k < a.K; ++k) {
-    int col = a.idx[(ulong)p * a.K + k];
-    if (col >= 0 && (uint)col < a.width) v += (float)(half)a.val[(ulong)p * a.K + k] * (float)a.W[(uint)col * a.C + c];
+    int col = a.idx[p * a.K + k];
+    if (col >= 0 && (uint)col < a.width) v += (float)lf_sat_half(a.val[p * a.K + k]) * (float)a.W[(uint)col * a.C + c];
   }
   if (a.bias) v += a.bias[c];
   a.act[t] = v;
@@ -299,7 +309,7 @@ kernel void af3_template_geometry(LF_ARGS(TmplGeomArgs)) {
   if ((a.C & 3) == 0) {
     uint C4 = a.C >> 2;
     if (t >= a.pairs * C4) return;
-    uint p = lf_udiv((uint)t, C4), c4 = (uint)t - p * C4;
+    ulong p = lf_udiv64(t, C4); uint c4 = (uint)(t - p * C4);
     float4 v = float4(0.f);
     int b = a.bin[p];
     if (b >= 0) v += ((device const float4*)a.W0)[b * C4 + c4];
@@ -310,7 +320,7 @@ kernel void af3_template_geometry(LF_ARGS(TmplGeomArgs)) {
     return;
   }
   if (t >= a.pairs * a.C) return;
-  uint p = lf_udiv((uint)t, a.C), c = (uint)t - p * a.C;
+  ulong p = lf_udiv64(t, a.C); uint c = (uint)(t - p * a.C);
   float v = 0.f;
   int b = a.bin[p];
   if (b >= 0) v += a.W0[b * a.C + c];
@@ -704,7 +714,7 @@ kernel void af3_msa_v_heads(LF_ARGS(MsaVHeadsArgs)) {
   if (j < a.n) {
     ulong row = (ulong)s * a.n + j;
     half val = a.v[row * a.heads * a.d + h * a.d + e];
-    a.out[t] = a.mask ? (half)((float)val * a.mask[row]) : val;
+    a.out[t] = a.mask ? lf_sat_half((float)val * a.mask[row]) : val;
   } else {
     a.out[t] = (half)0.f;
   }
@@ -713,22 +723,25 @@ kernel void af3_msa_from_heads(LF_ARGS(MsaFromHeadsArgs)) {
   ulong t = LF_INDEX;
   uint W = a.heads * a.d;
   if (t >= (ulong)a.S * a.n * W) return;
-  uint si = lf_udiv((uint)t, W), c = (uint)t - si * W, s = lf_udiv(si, a.n), i = si - s * a.n, h = c / a.d, e = c - h * a.d;
-  a.out[t] = (half)((float)a.o[(((ulong)h * a.n + i) * a.S + s) * a.d + e] * lf_sigmoid((float)a.gate[t]));
+  ulong si = lf_udiv64(t, W); uint c = (uint)(t - si * W);
+  ulong s = lf_udiv64(si, a.n); uint i = (uint)(si - s * a.n), h = c / a.d, e = c - h * a.d;
+  a.out[t] = lf_sat_half((float)a.o[(((ulong)h * a.n + i) * a.S + s) * a.d + e] * lf_sigmoid((float)a.gate[t]));
 }
 // the two above, 8 channels (16 bytes) a thread where d is a multiple of 8 (a half a thread moved ~12 GB/s)
 kernel void af3_msa_v_heads8(LF_ARGS(MsaVHeadsArgs)) {
   const uint d8 = a.d / 8;
-  const uint t = (uint)LF_INDEX;
-  if ((ulong)t >= (ulong)a.S * a.np * a.heads * d8) return;
-  uint r = lf_udiv(t, d8), e8 = t - r * d8, r2 = lf_udiv(r, a.S), s = r - r2 * a.S, h = lf_udiv(r2, a.np), j = r2 - h * a.np;
+  const ulong t = LF_INDEX;
+  if (t >= (ulong)a.S * a.np * a.heads * d8) return;
+  ulong r = lf_udiv64(t, d8); uint e8 = (uint)(t - r * d8);
+  ulong r2 = lf_udiv64(r, a.S); uint s = (uint)(r - r2 * a.S);
+  ulong h = lf_udiv64(r2, a.np); uint j = (uint)(r2 - h * a.np);
   if (j >= a.n) { ((device uint4*)a.out)[t] = uint4(0); return; }
   ulong row = (ulong)s * a.n + j;
   uint4 val = *(device const uint4*)(a.v + row * a.heads * a.d + h * a.d + e8 * 8);
   if (a.mask) {
     float m = a.mask[row];
     half4 v0 = as_type<half4>(val.xy), v1 = as_type<half4>(val.zw);
-    val = uint4(as_type<uint2>(half4(float4(v0) * m)), as_type<uint2>(half4(float4(v1) * m)));
+    val = uint4(as_type<uint2>(lf_sat_half4(float4(v0) * m)), as_type<uint2>(lf_sat_half4(float4(v1) * m)));
   }
   ((device uint4*)a.out)[t] = val;
 }
@@ -762,13 +775,14 @@ kernel void af3_msa_v_heads8_tiled(constant MsaVHeadsArgs& a [[buffer(0)]], uint
 }
 kernel void af3_msa_from_heads8(LF_ARGS(MsaFromHeadsArgs)) {
   const uint W8 = a.heads * a.d / 8, d8 = a.d / 8;
-  const uint t = (uint)LF_INDEX;
-  if ((ulong)t >= (ulong)a.S * a.n * W8) return;
-  uint si = lf_udiv(t, W8), c8 = t - si * W8, s = lf_udiv(si, a.n), i = si - s * a.n, h = lf_udiv(c8, d8), e8 = c8 - h * d8;
+  const ulong t = LF_INDEX;
+  if (t >= (ulong)a.S * a.n * W8) return;
+  ulong si = lf_udiv64(t, W8); uint c8 = (uint)(t - si * W8);
+  ulong s = lf_udiv64(si, a.n); uint i = (uint)(si - s * a.n), h = lf_udiv(c8, d8), e8 = c8 - h * d8;
   device const half4* o = (device const half4*)(a.o + (((ulong)h * a.n + i) * a.S + s) * a.d + e8 * 8);
-  device const half4* g = (device const half4*)(a.gate + (ulong)t * 8);
-  device half4* out = (device half4*)(a.out + (ulong)t * 8);
-  for (int k = 0; k < 2; ++k) out[k] = half4(float4(o[k]) * (1.f / (1.f + exp(-float4(g[k])))));
+  device const half4* g = (device const half4*)(a.gate + t * 8);
+  device half4* out = (device half4*)(a.out + t * 8);
+  for (int k = 0; k < 2; ++k) out[k] = lf_sat_half4(float4(o[k]) * (1.f / (1.f + exp(-float4(g[k])))));
 }
 kernel void af3_msa_from_heads8_tiled(constant MsaFromHeadsArgs& a [[buffer(0)]], uint3 tg [[threadgroup_position_in_grid]],
                                       uint tid [[thread_index_in_threadgroup]]) {
@@ -818,16 +832,16 @@ kernel void af3_opm_permute(LF_ARGS(OpmPermuteArgs)) {    // Pm [(i, c)][(j, e)]
   ulong t = LF_INDEX;
   uint O8 = a.O / 8;
   if (t >= (ulong)a.bi * a.L * a.O * O8) return;
-  // (32-bit division - the host's block keeps t under 2^32 - the 64-bit one held AF2's twin to ~16 GB/s)
-  uint r = lf_udiv((uint)t, O8), e8 = (uint)t - r * O8;
-  uint r2 = lf_udiv(r, a.O), c = r - r2 * a.O;
-  uint i = lf_udiv(r2, a.L), j = r2 - i * a.L;
-  ((device uint4*)a.X)[t] = ((device const uint4*)a.Pm)[(((ulong)i * a.O + c) * ((ulong)a.L * a.O) + (ulong)j * a.O) / 8 + e8];
+  ulong r = lf_udiv64(t, O8); uint e8 = (uint)(t - r * O8);
+  ulong r2 = lf_udiv64(r, a.O); uint c = (uint)(r - r2 * a.O);
+  ulong i = lf_udiv64(r2, a.L); uint j = (uint)(r2 - i * a.L);
+  ((device uint4*)a.X)[t] = ((device const uint4*)a.Pm)[((i * a.O + c) * ((ulong)a.L * a.O) + (ulong)j * a.O) / 8 + e8];
 }
 kernel void af3_opm_add(LF_ARGS(OpmAddArgs)) {
   ulong t = LF_INDEX;
   if (t >= (ulong)a.bi * a.L * a.C) return;
-  uint ij = lf_udiv((uint)t, a.C), f = (uint)t - ij * a.C, ii = lf_udiv(ij, a.L), j = ij - ii * a.L;
+  ulong ij = lf_udiv64(t, a.C); uint f = (uint)(t - ij * a.C);
+  ulong ii = lf_udiv64(ij, a.L); uint j = (uint)(ij - ii * a.L);
   ulong i = a.i0 + ii;
   float nv = a.norm[i * a.L + j];
   a.pair[(i * a.L + j) * a.C + f] += a.after ? a.Y[t] / max(nv, 1.f) + a.bias[f] : (a.bias[f] + a.Y[t]) / (1e-3f + nv);
@@ -839,7 +853,8 @@ kernel void af3_symmetrise(LF_ARGS(SymmetriseArgs)) {
   if ((a.C & 3) == 0) {
     uint C4 = a.C >> 2;
     if (t >= (ulong)a.L * a.L * C4) return;
-    uint ij = lf_udiv((uint)t, C4), c4 = (uint)t - ij * C4, i = lf_udiv(ij, a.L), j = ij - i * a.L;
+    ulong ij = lf_udiv64(t, C4); uint c4 = (uint)(t - ij * C4);
+    ulong i = lf_udiv64(ij, a.L); uint j = (uint)(ij - i * a.L);
     ulong ji4 = ((ulong)j * a.L + i) * C4 + c4;
     float4 v = a.xh ? float4(((device const half4*)a.xh)[t]) + float4(((device const half4*)a.xh)[ji4])
                     : ((device const float4*)a.x)[t] + ((device const float4*)a.x)[ji4];
@@ -847,9 +862,32 @@ kernel void af3_symmetrise(LF_ARGS(SymmetriseArgs)) {
     return;
   }
   if (t >= (ulong)a.L * a.L * a.C) return;
-  uint ij = lf_udiv((uint)t, a.C), c = (uint)t - ij * a.C, i = lf_udiv(ij, a.L), j = ij - i * a.L;
+  ulong ij = lf_udiv64(t, a.C); uint c = (uint)(t - ij * a.C);
+  ulong i = lf_udiv64(ij, a.L); uint j = (uint)(ij - i * a.L);
   ulong jic = ((ulong)j * a.L + i) * a.C + c;
   float v = a.xh ? (float)a.xh[t] + (float)a.xh[jic] : a.x[t] + a.x[jic];
+  a.y[t] = v * a.scale;
+}
+kernel void af3_symmetrise_rows(LF_ARGS(SymmetriseRowsArgs)) {
+  ulong t = LF_INDEX;
+  if ((a.C & 3) == 0) {
+    uint C4 = a.C >> 2;
+    if (t >= a.rows * a.L * C4) return;
+    ulong ij = lf_udiv64(t, C4); uint c4 = (uint)(t - ij * C4);
+    ulong ii = lf_udiv64(ij, a.L); uint j = (uint)(ij - ii * a.L);
+    ulong i = a.r0 + ii;
+    ulong ij4 = (i * a.L + j) * C4 + c4, ji4 = ((ulong)j * a.L + i) * C4 + c4;
+    float4 v = a.xh ? float4(((device const half4*)a.xh)[ij4]) + float4(((device const half4*)a.xh)[ji4])
+                    : ((device const float4*)a.x)[ij4] + ((device const float4*)a.x)[ji4];
+    ((device float4*)a.y)[t] = v * a.scale;
+    return;
+  }
+  if (t >= a.rows * a.L * a.C) return;
+  ulong ij = lf_udiv64(t, a.C); uint c = (uint)(t - ij * a.C);
+  ulong ii = lf_udiv64(ij, a.L); uint j = (uint)(ij - ii * a.L);
+  ulong i = a.r0 + ii;
+  ulong ijc = (i * a.L + j) * a.C + c, jic = ((ulong)j * a.L + i) * a.C + c;
+  float v = a.xh ? (float)a.xh[ijc] + (float)a.xh[jic] : a.x[ijc] + a.x[jic];
   a.y[t] = v * a.scale;
 }
 kernel void af3_contact_bins(LF_ARGS(ContactBinsArgs)) {
@@ -873,13 +911,14 @@ kernel void af3_contact_probs(LF_ARGS(ContactProbsArgs)) {
 kernel void af3_convert(LF_ARGS(ConvertArgs)) {
   ulong t = LF_INDEX;
   if (t >= (ulong)a.ns * a.count * a.C) return;
-  uint i = lf_udiv((uint)t, a.C), c = (uint)t - i * a.C, k = lf_udiv(i, a.count), g = i - k * a.count;
+  ulong i = lf_udiv64(t, a.C); uint c = (uint)(t - i * a.C);
+  ulong k = lf_udiv64(i, a.count); uint g = (uint)(i - k * a.count);
   a.out[t] = a.mask[g] != 0.f ? a.src[((ulong)a.idx[g] + k * a.srcRows) * a.C + c] : 0.f;
 }
 kernel void af3_per_atom(LF_ARGS(PerAtomArgs)) {
   ulong t = LF_INDEX;
   if (t >= (ulong)a.rows * a.C) return;
-  uint r = lf_udiv((uint)t, a.C), c = (uint)t - r * a.C;
+  ulong r = lf_udiv64(t, a.C); uint c = (uint)(t - r * a.C);
   float m = a.mask[r], ch = a.rawCharge ? a.charge[r] : asinh(a.charge[r]);
   float v = ((a.pos[r * 3] * a.Wpos[c]) + a.pos[r * 3 + 1] * a.Wpos[a.C + c]) + a.pos[r * 3 + 2] * a.Wpos[2 * a.C + c];
   if (a.bias) v += a.bias[c];
@@ -896,7 +935,7 @@ kernel void af3_per_atom(LF_ARGS(PerAtomArgs)) {
 }
 kernel void af3_relu_h(LF_ARGS(ReluHArgs)) {
   ulong t = LF_INDEX;
-  if (t < a.n) a.y[t] = (half)max(a.x[t], 0.f);
+  if (t < a.n) a.y[t] = lf_sat_half(max(a.x[t], 0.f));
 }
 kernel void af3_atom_pair(LF_ARGS(AtomPairArgs)) {
   ulong t = LF_INDEX;
@@ -917,10 +956,10 @@ kernel void af3_atom_pair(LF_ARGS(AtomPairArgs)) {
 kernel void af3_atom_logits(LF_ARGS(AtomLogitsArgs)) {
   ulong t = LF_INDEX;
   if (t >= (ulong)a.subsets * a.heads * a.queries * a.keys) return;
-  uint u = (uint)t, qv = lf_udiv(u, a.keys), key = u - qv * a.keys;
-  uint hv = lf_udiv(qv, a.queries), q = qv - hv * a.queries;
-  uint s = lf_udiv(hv, a.heads), h = hv - s * a.heads;
-  ulong qi = (ulong)s * a.queries + q, ki = (ulong)s * a.keys + key;
+  ulong qv = lf_udiv64(t, a.keys); uint key = (uint)(t - qv * a.keys);
+  ulong hv = lf_udiv64(qv, a.queries); uint q = (uint)(qv - hv * a.queries);
+  ulong s = lf_udiv64(hv, a.heads); uint h = (uint)(hv - s * a.heads);
+  ulong qi = s * a.queries + q, ki = s * a.keys + key;
   float pl = a.flat[(qi * a.keys + key) * a.nblocks * a.heads + a.block * a.heads + h];
   if (a.qUid && !(a.tqMask[qi] != 0.f && a.tkMask[ki] != 0.f && a.qUid[qi] == a.kUid[ki])) pl = -1e9f;
   if (a.qMask && a.kMask) {
@@ -948,7 +987,7 @@ kernel void af3_ada_ln_128(constant AdaLnArgs& a [[buffer(0)]], uint3 tg [[threa
   ulong row = ((ulong)tg.y * ng.x + tg.x) * (tpg.x >> 5) + sg;
   if (row >= a.rows) return;
   device float4* x4 = (device float4*)(a.x + row * 128);
-  uint r32 = (uint)row, prRow = r32 < a.period ? r32 : r32 - lf_udiv(r32, a.period) * a.period;
+  uint prRow = row < a.period ? (uint)row : (uint)(row - lf_udiv64(row, a.period) * a.period);
   ulong pr = (ulong)prRow * a.ld, gpr = (ulong)prRow * a.resLd;
   const bool rawS = (a.raw & 1) != 0, rawG = (a.raw & 2) != 0;
   float4 xv = x4[lane];
@@ -994,7 +1033,7 @@ kernel void af3_ada_ln_768(constant AdaLnArgs& a [[buffer(0)]], uint3 tg [[threa
   ulong row = ((ulong)tg.y * ng.x + tg.x) * (tpg.x >> 5) + sg;
   if (row >= a.rows) return;
   device float4* x4 = (device float4*)(a.x + row * 768);
-  uint r32 = (uint)row, prRow = r32 < a.period ? r32 : r32 - lf_udiv(r32, a.period) * a.period;
+  uint prRow = row < a.period ? (uint)row : (uint)(row - lf_udiv64(row, a.period) * a.period);
   ulong pr = (ulong)prRow * a.ld, gpr = (ulong)prRow * a.resLd;
   const bool rawS = (a.raw & 1) != 0, rawG = (a.raw & 2) != 0;
   device const float4* sc4 = (device const float4*)(a.scale + pr);
@@ -1081,7 +1120,7 @@ kernel void af3_ada_ln(constant AdaLnArgs& a [[buffer(0)]], uint3 tg [[threadgro
   ulong row = ((ulong)tg.y * ng.x + tg.x) * (tpg.x >> 5) + sg;
   if (row >= a.rows) return;
   device float* x = a.x + row * a.C;
-  uint r32 = (uint)row, prRow = r32 < a.period ? r32 : r32 - lf_udiv(r32, a.period) * a.period;
+  uint prRow = row < a.period ? (uint)row : (uint)(row - lf_udiv64(row, a.period) * a.period);
   ulong pr = (ulong)prRow * a.ld, gpr = (ulong)prRow * a.resLd;
   const bool rawS = (a.raw & 1) != 0, rawG = (a.raw & 2) != 0;
   float s = 0.f;
@@ -1203,20 +1242,20 @@ kernel void af3_atom_attention(constant AtomAttnArgs& a [[buffer(0)]], uint3 tg 
 kernel void af3_gated_residual(LF_ARGS(GatedResidualArgs)) {
   ulong t = LF_INDEX;
   if (t >= a.n) return;
-  uint u = (uint)t, per = (uint)a.period, g = u - lf_udiv(u, per) * per;
+  ulong g = a.period <= 0xffffffffull ? t - lf_udiv64(t, (uint)a.period) * a.period : t % a.period;
   float y = a.yh ? (float)a.yh[t] * a.scale : a.y[t];
   a.act[t] += y * a.gate[g];
 }
 kernel void af3_mul_h(LF_ARGS(MulHArgs)) {
   ulong t = LF_INDEX;
-  if (t < a.n) a.x[t] = (half)((float)a.x[t] * (float)a.y[t]);
+  if (t < a.n) a.x[t] = lf_sat_half((float)a.x[t] * (float)a.y[t]);
 }
 kernel void af3_encoder_start(LF_ARGS(EncoderStartArgs)) {
   ulong t = LF_INDEX;
   if (a.C == 128) {
     if (t >= a.rows * 32) return;
-    uint u = (uint)t, q = u >> 5, c4 = u & 31;
-    uint q1 = (uint)a.q1, k = lf_udiv(q, q1), gq = q - k * q1;
+    ulong q = t >> 5; uint c4 = (uint)(t & 31);
+    uint q1 = (uint)a.q1; ulong k = lf_udiv64(q, q1); uint gq = (uint)(q - k * q1);
     float4 v = float4(0.f);
     if (a.gmask[gq] != 0.f) {
       uint at = (uint)a.idx[gq];
@@ -1271,8 +1310,8 @@ kernel void af3_encoder_start(LF_ARGS(EncoderStartArgs)) {
   if ((a.C & 3) == 0) {
     uint C4 = a.C >> 2;
     if (t >= a.rows * C4) return;
-    uint u = (uint)t, q = lf_udiv(u, C4), c4 = u - q * C4;
-    uint q1 = (uint)a.q1, k = lf_udiv(q, q1), gq = q - k * q1;
+    ulong q = lf_udiv64(t, C4); uint c4 = (uint)(t - q * C4);
+    uint q1 = (uint)a.q1; ulong k = lf_udiv64(q, q1); uint gq = (uint)(q - k * q1);
     float4 v = float4(0.f);
     if (a.gmask[gq] != 0.f) {
       uint at = (uint)a.idx[gq];
@@ -1300,8 +1339,8 @@ kernel void af3_encoder_start(LF_ARGS(EncoderStartArgs)) {
     return;
   }
   if (t >= a.rows * a.C) return;
-  uint u = (uint)t, q = lf_udiv(u, a.C), c = u - q * a.C;
-  uint q1 = (uint)a.q1, k = lf_udiv(q, q1), gq = q - k * q1;
+  ulong q = lf_udiv64(t, a.C); uint c = (uint)(t - q * a.C);
+  uint q1 = (uint)a.q1; ulong k = lf_udiv64(q, q1); uint gq = (uint)(q - k * q1);
   float v = 0.f;
   if (a.gmask[gq] != 0.f) {
     uint at = (uint)a.idx[gq];
@@ -1314,14 +1353,14 @@ kernel void af3_encoder_start(LF_ARGS(EncoderStartArgs)) {
       v += (g[0] * a.Wc[c] + g[1] * a.Wc[a.C + c]) + g[2] * a.Wc[2 * a.C + c];
     }
   }
-  a.act[t] = a.qStart[gq * a.C + c] + v * a.qMask[gq];
+  a.act[t] = a.qStart[(ulong)gq * a.C + c] + v * a.qMask[gq];
 }
 kernel void af3_aggregate(constant AggregateArgs& a [[buffer(0)]], uint3 tg [[threadgroup_position_in_grid]],
                           uint3 ng [[threadgroups_per_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                           uint lane [[thread_index_in_simdgroup]], uint3 tpg [[threads_per_threadgroup]]) {
   ulong token = ((ulong)tg.y * ng.x + tg.x) * (tpg.x >> 5) + sg;
   if (token >= a.rows) return;
-  uint t32 = (uint)token, k = lf_udiv(t32, a.tokens), tok = t32 - k * a.tokens, g0 = tok * a.dense;
+  ulong k = lf_udiv64(token, a.tokens); uint tok = (uint)(token - k * a.tokens), g0 = tok * a.dense;
   if (a.Cp == 768) {
     float count = 0.f;
     float4 sum[6] = {float4(0.f), float4(0.f), float4(0.f), float4(0.f), float4(0.f), float4(0.f)};
@@ -1413,18 +1452,18 @@ kernel void af3_target_feat(LF_ARGS(TargetFeatArgs)) {
   const uint width = 31 * 2 + 1 + 384;
   ulong t = LF_INDEX;
   if (t >= (ulong)a.tokens * width) return;
-  uint token = lf_udiv((uint)t, width), c = (uint)t - token * width;
+  ulong token = lf_udiv64(t, width); uint c = (uint)(t - token * width);
   float v;
   if (c < 31) v = a.aatype[token] == (int)c ? 1.f : 0.f;
   else if (c < 62) v = a.profile[token * 31 + (c - 31)];
   else if (c == 62) v = a.delMean[token];
-  else v = a.atom[(ulong)token * 384 + (c - 63)];
+  else v = a.atom[token * 384 + (c - 63)];
   a.out[t] = v;
 }
 kernel void af3_target_feat_sum(LF_ARGS(TargetFeatSumArgs)) {
   ulong t = LF_INDEX;
   if (t >= (ulong)a.tokens * a.C) return;
-  uint token = lf_udiv((uint)t, a.C), c = (uint)t - token * a.C;
+  ulong token = lf_udiv64(t, a.C); uint c = (uint)(t - token * a.C);
   float v = 0.f;
   int aa = a.aatype[token];
   if (aa >= 0 && aa < 31) v += a.wRes[aa * a.C + c];
@@ -1461,10 +1500,10 @@ kernel void af3_concat_pad(LF_ARGS(ConcatPadArgs)) {
   uint w = a.wa + a.wb + (a.p0 >= 0) + (a.p1 >= 0);
   ulong t = LF_INDEX;
   if (t >= (ulong)a.rows * w) return;
-  uint r = lf_udiv((uint)t, w); int c = (int)((uint)t - r * w);
+  ulong r = lf_udiv64(t, w); int c = (int)(t - r * w);
   if (c == a.p0 || c == a.p1) { a.out[t] = 0.f; return; }
   int src = c - (a.p0 >= 0 && c > a.p0) - (a.p1 >= 0 && c > a.p1);
-  a.out[t] = src < (int)a.wa ? a.a[(ulong)r * a.wa + src] : a.b[(ulong)r * a.wb + (src - a.wa)];
+  a.out[t] = src < (int)a.wa ? a.a[r * a.wa + src] : a.b[r * a.wb + (src - a.wa)];
 }
 kernel void af3_fourier(LF_ARGS(FourierArgs)) {
   uint t = (uint)LF_INDEX;
@@ -1474,24 +1513,26 @@ kernel void af3_fourier(LF_ARGS(FourierArgs)) {
   a.out[t] = cos(6.283185307179586f * (tr * a.w[c] + a.b[c]));
 }
 kernel void af3_single_batch_init(LF_ARGS(SingleBatchInitArgs)) {
-  uint t = (uint)LF_INDEX;
+  ulong t = LF_INDEX;
   if ((a.Cs & 3) == 0) {
     uint Cs4 = a.Cs >> 2;
-    if (t >= a.K * a.n * Cs4) return;
-    uint r = lf_udiv(t, Cs4), c4 = t - r * Cs4, k = lf_udiv(r, a.n), i = r - k * a.n;
-    ((device float4*)a.out)[t] = ((device const float4*)a.base)[(ulong)i * Cs4 + c4] + ((device const float4*)a.projs)[(ulong)k * Cs4 + c4];
+    if (t >= (ulong)a.K * a.n * Cs4) return;
+    ulong r = lf_udiv64(t, Cs4); uint c4 = (uint)(t - r * Cs4);
+    ulong k = lf_udiv64(r, a.n); uint i = (uint)(r - k * a.n);
+    ((device float4*)a.out)[t] = ((device const float4*)a.base)[(ulong)i * Cs4 + c4] + ((device const float4*)a.projs)[k * Cs4 + c4];
     return;
   }
-  if (t >= a.K * a.n * a.Cs) return;
-  uint r = lf_udiv(t, a.Cs), c = t - r * a.Cs, k = lf_udiv(r, a.n), i = r - k * a.n;
-  a.out[t] = a.base[(ulong)i * a.Cs + c] + a.projs[(ulong)k * a.Cs + c];
+  if (t >= (ulong)a.K * a.n * a.Cs) return;
+  ulong r = lf_udiv64(t, a.Cs); uint c = (uint)(t - r * a.Cs);
+  ulong k = lf_udiv64(r, a.n); uint i = (uint)(r - k * a.n);
+  a.out[t] = a.base[(ulong)i * a.Cs + c] + a.projs[k * a.Cs + c];
 }
 kernel void af3_cond_norm_cast(constant CondNormCastArgs& a [[buffer(0)]], uint3 tg [[threadgroup_position_in_grid]],
                                uint3 ng [[threadgroups_per_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                                uint lane [[thread_index_in_simdgroup]]) {
   ulong row = ((ulong)tg.y * ng.x + tg.x) * 8 + sg;
   if (row >= (ulong)a.K * a.pn) return;
-  uint k = lf_udiv((uint)row, a.pn), r = (uint)row - k * a.pn;
+  ulong k = lf_udiv64(row, a.pn); uint r = (uint)(row - k * a.pn);
   device half* cn = a.cn + row * a.Cc;
   device half* ch = a.ch + row * a.Cc;
   if ((a.Cc & 3) == 0 && a.Cc <= 512) {
@@ -1516,8 +1557,8 @@ kernel void af3_cond_norm_cast(constant CondNormCastArgs& a [[buffer(0)]], uint3
     for (int i = 0; i < 4; ++i) {
       uint c4 = lane + 32 * i;
       if (c4 < C4) {
-        cn4[c4] = half4((xv[i] - mean) * inv);
-        ch4[c4] = half4(xv[i]);
+        cn4[c4] = lf_sat_half4((xv[i] - mean) * inv);
+        ch4[c4] = lf_sat_half4(xv[i]);
       }
     }
     return;
@@ -1534,8 +1575,8 @@ kernel void af3_cond_norm_cast(constant CondNormCastArgs& a [[buffer(0)]], uint3
   float inv = rsqrt(simd_sum(v) / a.Cc + 1e-5f);
   for (uint c = lane; c < a.Cc; c += 32) {
     float xc = x[c];
-    cn[c] = (half)((xc - mean) * inv);
-    ch[c] = (half)xc;
+    cn[c] = lf_sat_half((xc - mean) * inv);
+    ch[c] = lf_sat_half(xc);
   }
 }
 kernel void af3_fold_cond(LF_ARGS(FoldCondArgs)) {
@@ -1547,16 +1588,17 @@ kernel void af3_fold_cond(LF_ARGS(FoldCondArgs)) {
 kernel void af3_gated_res_strided(LF_ARGS(GatedResStridedArgs)) {
   ulong t = LF_INDEX;
   if (t >= a.rows * a.C) return;
-  uint r = lf_udiv((uint)t, a.C), c = (uint)t - r * a.C;
-  float g = a.gate[(ulong)(r - lf_udiv(r, a.period) * a.period) * a.ld + c];
+  ulong r = lf_udiv64(t, a.C); uint c = (uint)(t - r * a.C);
+  ulong pr = r - lf_udiv64(r, a.period) * a.period;
+  float g = a.gate[pr * a.ld + c];
   a.act[t] += a.y[t] * (a.pad ? g : lf_sigmoid(g));
 }
 kernel void af3_broadcast_skip(LF_ARGS(BroadcastSkipArgs)) {
   ulong t = LF_INDEX;
   if (a.C == 128) {
     if (t >= a.rows * 32) return;
-    uint u = (uint)t, q = u >> 5, c4 = u & 31;
-    uint q1 = (uint)a.q1, k = lf_udiv(q, q1), gq = q - k * q1;
+    ulong q = t >> 5; uint c4 = (uint)(t & 31);
+    uint q1 = (uint)a.q1; ulong k = lf_udiv64(q, q1); uint gq = (uint)(q - k * q1);
     float4 v = a.gmask[gq] != 0.f ? ((device const float4*)a.proj)[((ulong)lf_udiv((uint)a.idx[gq], a.dense) + k * a.tokens) * 32 + c4] : float4(0.f);
     float4 xv = (v + ((device const float4*)a.skip)[t]) * a.qMask[gq];
     ((device float4*)a.act)[t] = xv;
@@ -1589,15 +1631,15 @@ kernel void af3_broadcast_skip(LF_ARGS(BroadcastSkipArgs)) {
   if ((a.C & 3) == 0) {
     uint C4 = a.C >> 2;
     if (t >= a.rows * C4) return;
-    uint u = (uint)t, q = lf_udiv(u, C4), c4 = u - q * C4;
-    uint q1 = (uint)a.q1, k = lf_udiv(q, q1), gq = q - k * q1;
+    ulong q = lf_udiv64(t, C4); uint c4 = (uint)(t - q * C4);
+    uint q1 = (uint)a.q1; ulong k = lf_udiv64(q, q1); uint gq = (uint)(q - k * q1);
     float4 v = a.gmask[gq] != 0.f ? ((device const float4*)a.proj)[((ulong)lf_udiv((uint)a.idx[gq], a.dense) + k * a.tokens) * C4 + c4] : float4(0.f);
     ((device float4*)a.act)[t] = (v + ((device const float4*)a.skip)[t]) * a.qMask[gq];
     return;
   }
   if (t >= a.rows * a.C) return;
-  uint u = (uint)t, q = lf_udiv(u, a.C), c = u - q * a.C;
-  uint q1 = (uint)a.q1, k = lf_udiv(q, q1), gq = q - k * q1;
+  ulong q = lf_udiv64(t, a.C); uint c = (uint)(t - q * a.C);
+  uint q1 = (uint)a.q1; ulong k = lf_udiv64(q, q1); uint gq = (uint)(q - k * q1);
   float v = a.gmask[gq] != 0.f ? a.proj[((ulong)lf_udiv((uint)a.idx[gq], a.dense) + k * a.tokens) * a.C + c] : 0.f;
   a.act[t] = (v + a.skip[t]) * a.qMask[gq];
 }
@@ -1607,7 +1649,7 @@ kernel void af3_mask_ln_project3(constant MaskLnProject3Args& a [[buffer(0)]], u
   ulong row = ((ulong)tg.y * ng.x + tg.x) * 8 + sg;
   if (row >= a.rows) return;
   device const float* x = a.act + row * a.C;
-  uint r32 = (uint)row, q1 = (uint)a.q1, prRow = r32 - lf_udiv(r32, q1) * q1;
+  uint q1 = (uint)a.q1, prRow = (uint)(row - lf_udiv64(row, q1) * q1);
   if (a.C == 128) {
     float m = a.qMask[prRow];
     device const float4* x4 = (device const float4*)x;
@@ -1654,8 +1696,8 @@ kernel void af3_mask_ln_project3(constant MaskLnProject3Args& a [[buffer(0)]], u
 kernel void af3_denoise_out(LF_ARGS(DenoiseOutArgs)) {
   ulong t = LF_INDEX;
   if (t >= a.total * 3) return;
-  uint u = (uint)t, at = lf_udiv(u, 3u), c = u - at * 3u, atoms = (uint)a.atoms;
-  uint k = lf_udiv(at, atoms), g = at - k * atoms;
+  ulong at = lf_udiv64(t, 3u); uint c = (uint)(t - at * 3u), atoms = (uint)a.atoms;
+  ulong k = lf_udiv64(at, atoms); uint g = (uint)(at - k * atoms);
   float xt = a.x[t];
   float upd = a.q2tIdx ? (a.q2tMask[g] != 0.f ? a.upd[((ulong)a.q2tIdx[g] + k * a.q1) * 3 + c] : 0.f) : a.upd[t];
   float den = (a.skip * xt + a.out * upd) * a.mask[g];
@@ -1863,24 +1905,26 @@ kernel void af3_conf_pair_init(LF_ARGS(ConfPairInitArgs)) {
   if ((a.C & 3) == 0) {
     uint C4 = a.C >> 2;
     if (t >= (ulong)a.n * a.n * C4) return;
-    uint ij = lf_udiv((uint)t, C4), c4 = (uint)t - ij * C4, i = lf_udiv(ij, a.n), j = ij - i * a.n;
-    float4 v = ((device const float4*)a.left)[j * C4 + c4] + ((device const float4*)a.right)[i * C4 + c4];
+    ulong ij = lf_udiv64(t, C4); uint c4 = (uint)(t - ij * C4);
+    ulong i = lf_udiv64(ij, a.n); uint j = (uint)(ij - i * a.n);
+    float4 v = ((device const float4*)a.left)[(ulong)j * C4 + c4] + ((device const float4*)a.right)[i * C4 + c4];
     int bin = a.bin[ij];
     if (bin >= 0) v += ((device const float4*)a.Wd)[bin * C4 + c4] * (a.unmasked ? 1.f : a.pairMask[ij]);
     if (!a.caBins && a.Wdist) v += sqrt(a.sq[ij] + 1e-10f) * ((device const float4*)a.Wdist)[c4];
     float4 p = (a.srcPair ? ((device const float4*)a.srcPair)[t] : ((device const float4*)a.pair)[t]) + v;
-    if (a.outH) ((device half4*)a.outH)[t] = half4(p);
+    if (a.outH) ((device half4*)a.outH)[t] = lf_sat_half4(p);
     else ((device float4*)a.pair)[t] = p;
     return;
   }
   if (t >= (ulong)a.n * a.n * a.C) return;
-  uint ij = lf_udiv((uint)t, a.C), c = (uint)t - ij * a.C, i = lf_udiv(ij, a.n), j = ij - i * a.n;
-  float v = a.left[j * a.C + c] + a.right[i * a.C + c];
+  ulong ij = lf_udiv64(t, a.C); uint c = (uint)(t - ij * a.C);
+  ulong i = lf_udiv64(ij, a.n); uint j = (uint)(ij - i * a.n);
+  float v = a.left[(ulong)j * a.C + c] + a.right[i * a.C + c];
   int bin = a.bin[ij];
   if (bin >= 0) v += a.Wd[bin * a.C + c] * (a.unmasked ? 1.f : a.pairMask[ij]);
   if (!a.caBins && a.Wdist) v += sqrt(a.sq[ij] + 1e-10f) * a.Wdist[c];
   float p = (a.srcPair ? a.srcPair[t] : a.pair[t]) + v;
-  if (a.outH) a.outH[t] = (half)p;
+  if (a.outH) a.outH[t] = lf_sat_half(p);
   else a.pair[t] = p;
 }
 kernel void af3_expectation(LF_ARGS(ExpectationArgs)) {
@@ -1899,10 +1943,26 @@ kernel void af3_expectation(LF_ARGS(ExpectationArgs)) {
   a.out[r] = weighted / total * a.scale * (a.mask ? a.mask[r] : 1.f);
   if (a.out2) a.out2[r] = weighted2 / total * a.scale;
 }
+kernel void af3_tm_chain(LF_ARGS(TmChainArgs)) {
+  ulong r = LF_INDEX;
+  if (r >= a.rows) return;
+  ulong p = a.r0 + r;
+  ulong i = lf_udiv64(p, a.n); uint j = (uint)(p - i * a.n);
+  int ca = a.chainOf[i], cb = a.chainOf[j];
+  if (ca < 0 || cb < 0) { a.out[r] = 0.f; return; }
+  device const float* l = a.logits + r * a.bins;
+  device const float* t = a.tables + ((ulong)ca * a.nc + cb) * a.bins;
+  float mx = -INFINITY;
+  for (uint k = 0; k < a.bins; ++k) mx = max(mx, l[k]);
+  float total = 0.f, w = 0.f;
+  for (uint k = 0; k < a.bins; ++k) { float e = exp(l[k] - mx); total += e; w += e * t[k]; }
+  a.out[r] = w / total;
+}
 kernel void af3_inter_chain(LF_ARGS(InterChainArgs)) {
   ulong t = LF_INDEX;
   if (t >= (ulong)a.n * a.n * a.bins) return;
-  uint ij = lf_udiv((uint)t, a.bins), i = lf_udiv(ij, a.n), j = ij - i * a.n;
+  ulong ij = lf_udiv64(t, a.bins);
+  ulong i = lf_udiv64(ij, a.n); uint j = (uint)(ij - i * a.n);
   if (a.asym[i] != a.asym[j]) a.logits[t] = a.inter[t];
 }
 kernel void af3_clamp(LF_ARGS(ClampArgs)) {
@@ -2067,11 +2127,12 @@ kernel void af3_reembed_pair(LF_ARGS(ReembedPairArgs)) {
   if ((a.C & 3) == 0) {
     uint C4 = a.C >> 2;
     if (t >= (ulong)a.n * a.n * C4) return;
-    uint ij = lf_udiv((uint)t, C4), c4 = (uint)t - ij * C4, i = lf_udiv(ij, a.n), j = ij - i * a.n;
+    ulong ij = lf_udiv64(t, C4); uint c4 = (uint)(t - ij * C4);
+    ulong i = lf_udiv64(ij, a.n); uint j = (uint)(ij - i * a.n);
     int o = a.orders ? boltzBondType((int)a.orders[ij]) : 0;
     if (o < 0 || o >= 7) o = 0;
     ((device float4*)a.pair)[t] += ((device const float4*)a.right)[i * C4 + c4] +
-                                   ((device const float4*)a.left)[j * C4 + c4] +
+                                   ((device const float4*)a.left)[(ulong)j * C4 + c4] +
                                    ((device const float4*)a.Wd)[a.bin[ij] * C4 + c4] * a.pairMask[ij] +
                                    (a.bonds ? a.bonds[ij] * ((device const float4*)a.wBond)[c4] : float4(0.f)) +
                                    ((device const float4*)a.wBondType)[o * C4 + c4] +
@@ -2079,10 +2140,11 @@ kernel void af3_reembed_pair(LF_ARGS(ReembedPairArgs)) {
     return;
   }
   if (t >= (ulong)a.n * a.n * a.C) return;
-  uint ij = lf_udiv((uint)t, a.C), c = (uint)t - ij * a.C, i = lf_udiv(ij, a.n), j = ij - i * a.n;
+  ulong ij = lf_udiv64(t, a.C); uint c = (uint)(t - ij * a.C);
+  ulong i = lf_udiv64(ij, a.n); uint j = (uint)(ij - i * a.n);
   int o = a.orders ? boltzBondType((int)a.orders[ij]) : 0;
   if (o < 0 || o >= 7) o = 0;
-  a.pair[t] += a.right[i * a.C + c] + a.left[j * a.C + c] + a.Wd[a.bin[ij] * a.C + c] * a.pairMask[ij] +
+  a.pair[t] += a.right[i * a.C + c] + a.left[(ulong)j * a.C + c] + a.Wd[a.bin[ij] * a.C + c] * a.pairMask[ij] +
                (a.bonds ? a.bonds[ij] * a.wBond[c] : 0.f) + a.wBondType[o * a.C + c] + a.unspecified[c];
 }
 kernel void af3_outer_prod(LF_ARGS(OuterProdArgs)) {
@@ -2090,13 +2152,15 @@ kernel void af3_outer_prod(LF_ARGS(OuterProdArgs)) {
   if ((a.C & 3) == 0) {
     uint C4 = a.C >> 2;
     if (t >= (ulong)a.rows * a.n * C4) return;
-    uint ij = lf_udiv((uint)t, C4), e4 = (uint)t - ij * C4, ii = lf_udiv(ij, a.n), j = ij - ii * a.n;
-    ((device half4*)a.out)[t] = half4(((device const float4*)a.a)[(a.i0 + ii) * C4 + e4] * ((device const float4*)a.b)[j * C4 + e4]);
+    ulong ij = lf_udiv64(t, C4); uint e4 = (uint)(t - ij * C4);
+    ulong ii = lf_udiv64(ij, a.n); uint j = (uint)(ij - ii * a.n);
+    ((device half4*)a.out)[t] = lf_sat_half4(((device const float4*)a.a)[(a.i0 + ii) * C4 + e4] * ((device const float4*)a.b)[(ulong)j * C4 + e4]);
     return;
   }
   if (t >= (ulong)a.rows * a.n * a.C) return;
-  uint ij = lf_udiv((uint)t, a.C), e = (uint)t - ij * a.C, ii = lf_udiv(ij, a.n), j = ij - ii * a.n;
-  a.out[t] = (half)(a.a[(a.i0 + ii) * a.C + e] * a.b[j * a.C + e]);
+  ulong ij = lf_udiv64(t, a.C); uint e = (uint)(t - ij * a.C);
+  ulong ii = lf_udiv64(ij, a.n); uint j = (uint)(ij - ii * a.n);
+  a.out[t] = lf_sat_half(a.a[(a.i0 + ii) * a.C + e] * a.b[(ulong)j * a.C + e]);
 }
 
 // ---------------------------------------------------------------- rosettafold3
@@ -2182,7 +2246,8 @@ inline float3 lf_chiral_pos(device const float* x, constant ChiralGradArgs& a, i
 kernel void af3_chiral_grad(LF_ARGS(ChiralGradArgs)) {
   ulong t = LF_INDEX;
   if (t >= a.atoms * a.ns) return;
-  uint u = (uint)t, atoms = (uint)a.atoms, k = lf_udiv(u, atoms), atom = u - k * atoms;
+  uint atoms = (uint)a.atoms;
+  ulong k = lf_udiv64(t, atoms); uint atom = (uint)(t - k * atoms);
   int e0 = a.offsets[atom], e1 = a.offsets[atom + 1];
   if (e0 == e1) { a.grads[t * 3] = 0.f; a.grads[t * 3 + 1] = 0.f; a.grads[t * 3 + 2] = 0.f; return; }
   device const float* x = a.positions + (ulong)k * a.atoms * 3;
@@ -2258,27 +2323,27 @@ kernel void af3_apply_norm(LF_ARGS(ApplyNormArgs)) {
 kernel void af3_gather_parent(LF_ARGS(GatherParentArgs)) {
   ulong t = LF_INDEX;
   if (t >= (ulong)a.n * a.C) return;
-  uint i = lf_udiv((uint)t, a.C), c = (uint)t - i * a.C;
+  ulong i = lf_udiv64(t, a.C); uint c = (uint)(t - i * a.C);
   a.out[t] = a.src[(ulong)a.parent[i] * a.C + c] + (a.roleEmb ? a.roleEmb[a.role[i] * a.C + c] : 0.f);
 }
 kernel void af3_silu(LF_ARGS(SiluInPlaceArgs)) {
   ulong t = LF_INDEX;
   if (t >= a.n) return;
   float v = lf_silu(a.x[t]);
-  if (a.outH) a.outH[t] = (half)v;
+  if (a.outH) a.outH[t] = lf_sat_half(v);
   else a.x[t] = v;
 }
 kernel void af3_swiglu_f32(LF_ARGS(SwigluF32Args)) {
-  uint t = (uint)LF_INDEX;
+  ulong t = LF_INDEX;
   if (t >= a.n) return;
-  uint r = lf_udiv(t, a.I), j = t - r * a.I;
-  ulong at = (ulong)r * 2 * a.I + (j >> 3) * 16 + (j & 7);
+  ulong r = lf_udiv64(t, a.I); uint j = (uint)(t - r * a.I);
+  ulong at = r * 2 * a.I + (j >> 3) * 16 + (j & 7);
   a.g[t] = lf_silu(a.ab[at]) * a.ab[at + 8];
 }
 kernel void af3_single_struct(LF_ARGS(SingleStructArgs)) {
   ulong t = LF_INDEX;
   if (t >= (ulong)a.n * a.C) return;
-  uint i = lf_udiv((uint)t, a.C), c = (uint)t - i * a.C;
+  ulong i = lf_udiv64(t, a.C); uint c = (uint)(t - i * a.C);
   a.out[t] = a.a[t] + a.b[t] + a.roleEmb[a.role[i] * a.C + c];
 }
 kernel void af3_gather_pair_sorted(LF_ARGS(GatherPairSortedArgs)) {
@@ -2286,22 +2351,22 @@ kernel void af3_gather_pair_sorted(LF_ARGS(GatherPairSortedArgs)) {
   if ((a.C & 3) == 0) {
     uint C4 = a.C >> 2;
     if (t >= a.rows * C4) return;
-    ulong r = t / C4; uint c4 = (uint)(t - r * C4);
+    ulong r = lf_udiv64(t, C4); uint c4 = (uint)(t - r * C4);
     int ij = a.order[r], i = ij / (int)a.n, j = ij - i * (int)a.n;
-    ((device half4*)a.out)[t] = half4(((device const float4*)a.pair)[((ulong)a.parent[i] * a.nRes + a.parent[j]) * C4 + c4]);
+    ((device half4*)a.out)[t] = lf_sat_half4(((device const float4*)a.pair)[((ulong)a.parent[i] * a.nRes + a.parent[j]) * C4 + c4]);
     return;
   }
   if (t >= a.rows * a.C) return;
-  ulong r = t / a.C; uint c = (uint)(t - r * a.C);
+  ulong r = lf_udiv64(t, a.C); uint c = (uint)(t - r * a.C);
   int ij = a.order[r], i = ij / (int)a.n, j = ij - i * (int)a.n;
-  a.out[t] = (half)a.pair[((ulong)a.parent[i] * a.nRes + a.parent[j]) * a.C + c];
+  a.out[t] = lf_sat_half(a.pair[((ulong)a.parent[i] * a.nRes + a.parent[j]) * a.C + c]);
 }
 kernel void af3_scatter_pair(LF_ARGS(ScatterPairArgs)) {
   ulong t = LF_INDEX;
   if ((a.C & 3) == 0) {
     uint C4 = a.C >> 2;
     if (t >= a.rows * C4) return;
-    ulong r = t / C4; uint c4 = (uint)(t - r * C4);
+    ulong r = lf_udiv64(t, C4); uint c4 = (uint)(t - r * C4);
     int ij = a.order[r], i = ij / (int)a.n, j = ij - i * (int)a.n;
     float4 v = ((device const float4*)a.trunkPair)[((ulong)a.parent[i] * a.nRes + a.parent[j]) * C4 + c4] +
                ((device const float4*)a.projected)[t] +
@@ -2310,17 +2375,17 @@ kernel void af3_scatter_pair(LF_ARGS(ScatterPairArgs)) {
                ((device const float4*)a.ePrev)[a.prev[ij] * C4 + c4] +
                ((device const float4*)a.eNext)[a.next[ij] * C4 + c4] +
                ((device const float4*)a.eType)[a.type[ij] * C4 + c4];
-    if (a.outH) ((device half4*)a.outH)[(ulong)ij * C4 + c4] = half4(v);
+    if (a.outH) ((device half4*)a.outH)[(ulong)ij * C4 + c4] = lf_sat_half4(v);
     else ((device float4*)a.pair)[(ulong)ij * C4 + c4] = v;
     return;
   }
   if (t >= a.rows * a.C) return;
-  ulong r = t / a.C; uint c = (uint)(t - r * a.C);
+  ulong r = lf_udiv64(t, a.C); uint c = (uint)(t - r * a.C);
   int ij = a.order[r], i = ij / (int)a.n, j = ij - i * (int)a.n;
   float v = a.trunkPair[((ulong)a.parent[i] * a.nRes + a.parent[j]) * a.C + c] + a.projected[t] +
             a.eSame[a.sameParent[ij] * a.C + c] + a.eTwin[a.twin[ij] * a.C + c] + a.ePrev[a.prev[ij] * a.C + c] +
             a.eNext[a.next[ij] * a.C + c] + a.eType[a.type[ij] * a.C + c];
-  if (a.outH) a.outH[(ulong)ij * a.C + c] = (half)v;
+  if (a.outH) a.outH[(ulong)ij * a.C + c] = lf_sat_half(v);
   else a.pair[(ulong)ij * a.C + c] = v;
 }
 kernel void af3_attn_bias(LF_ARGS(AttnBiasArgs)) {
@@ -2337,75 +2402,77 @@ kernel void af3_dde_pair_init(LF_ARGS(DdePairInitArgs)) {
   if ((a.C & 3) == 0) {
     uint C4 = a.C >> 2;
     if (t >= (ulong)a.n * a.n * C4) return;
-    uint ij = lf_udiv((uint)t, C4), c4 = (uint)t - ij * C4, i = lf_udiv(ij, a.n), j = ij - i * a.n;
+    ulong ij = lf_udiv64(t, C4); uint c4 = (uint)(t - ij * C4);
+    ulong i = lf_udiv64(ij, a.n); uint j = (uint)(ij - i * a.n);
     float sq = 0.f;
-    for (int k = 0; k < 3; ++k) { float d = a.coords[i * 3 + k] - a.coords[j * 3 + k]; sq += d * d; }
+    for (int k = 0; k < 3; ++k) { float d = a.coords[i * 3 + k] - a.coords[(ulong)j * 3 + k]; sq += d * d; }
     float distance = sqrt(max(1e-10f, sq));
     int bin = (int)floor((distance - 3.25f) / 1.25f);
     if (distance < 3.25f) bin = -1;
     if (bin >= (int)a.bins) bin = a.bins - 1;
-    float4 v = ((device const float4*)a.s1)[j * C4 + c4] + ((device const float4*)a.s2)[i * C4 + c4] +
+    float4 v = ((device const float4*)a.s1)[(ulong)j * C4 + c4] + ((device const float4*)a.s2)[i * C4 + c4] +
                (bin >= 0 ? ((device const float4*)a.Wd)[bin * C4 + c4] : float4(0.f)) +
                distance * ((device const float4*)a.Wraw)[c4];
     float4 p = (a.srcPair ? ((device const float4*)a.srcPair)[t] : ((device const float4*)a.pair)[t]) + v;
-    if (a.outH) ((device half4*)a.outH)[t] = half4(p);
+    if (a.outH) ((device half4*)a.outH)[t] = lf_sat_half4(p);
     else ((device float4*)a.pair)[t] = p;
     return;
   }
   if (t >= (ulong)a.n * a.n * a.C) return;
-  uint ij = lf_udiv((uint)t, a.C), c = (uint)t - ij * a.C, i = lf_udiv(ij, a.n), j = ij - i * a.n;
+  ulong ij = lf_udiv64(t, a.C); uint c = (uint)(t - ij * a.C);
+  ulong i = lf_udiv64(ij, a.n); uint j = (uint)(ij - i * a.n);
   float sq = 0.f;
-  for (int k = 0; k < 3; ++k) { float d = a.coords[i * 3 + k] - a.coords[j * 3 + k]; sq += d * d; }
+  for (int k = 0; k < 3; ++k) { float d = a.coords[i * 3 + k] - a.coords[(ulong)j * 3 + k]; sq += d * d; }
   float distance = sqrt(max(1e-10f, sq));
   int bin = (int)floor((distance - 3.25f) / 1.25f);
   if (distance < 3.25f) bin = -1;
   if (bin >= (int)a.bins) bin = a.bins - 1;
-  float v = a.s1[j * a.C + c] + a.s2[i * a.C + c] + (bin >= 0 ? a.Wd[bin * a.C + c] : 0.f) + distance * a.Wraw[c];
+  float v = a.s1[(ulong)j * a.C + c] + a.s2[i * a.C + c] + (bin >= 0 ? a.Wd[bin * a.C + c] : 0.f) + distance * a.Wraw[c];
   float p = (a.srcPair ? a.srcPair[t] : a.pair[t]) + v;
-  if (a.outH) a.outH[t] = (half)p;
+  if (a.outH) a.outH[t] = lf_sat_half(p);
   else a.pair[t] = p;
 }
 kernel void af3_slot_major(LF_ARGS(SlotMajorArgs)) {
   ulong t = LF_INDEX;
   if (t >= (ulong)a.slots * a.C * a.bins) return;
   uint b = (uint)(t % a.bins); ulong r = t / a.bins; uint c = (uint)(r % a.C), slot = (uint)(r / a.C);
-  a.out[(ulong)c * a.slots * a.bins + slot * a.bins + b] = (half)a.w[t];
+  a.out[(ulong)c * a.slots * a.bins + slot * a.bins + b] = lf_sat_half(a.w[t]);
 }
 
 // ---------------------------------------------------------------- ESM2 3B
 kernel void af3_expand8(LF_ARGS(Expand8Args)) {
   ulong t = LF_INDEX;
   if (t >= (ulong)a.rows * a.out) return;
-  uint row = lf_udiv((uint)t, a.out), col = (uint)t - row * a.out;
-  device const uchar* s = a.scales + 4 * ((ulong)lf_udiv(row, a.g) * a.out + col);
+  ulong row = lf_udiv64(t, a.out); uint col = (uint)(t - row * a.out);
+  device const uchar* s = a.scales + 4 * (lf_udiv64(row, a.g) * a.out + col);
   float scale = as_type<float>((uint)s[0] | ((uint)s[1] << 8) | ((uint)s[2] << 16) | ((uint)s[3] << 24));
-  a.w[(ulong)row * a.ld + a.col0 + col] = (half)((float)(char)a.codes[t] * scale);
+  a.w[row * a.ld + a.col0 + col] = lf_sat_half((float)(char)a.codes[t] * scale);
 }
 kernel void af3_esm_embed(LF_ARGS(EsmEmbedArgs)) {
   ulong t = LF_INDEX;
   if (t >= (ulong)a.rows * a.C) return;
-  uint r = lf_udiv((uint)t, a.C), c = (uint)t - r * a.C;
+  ulong r = lf_udiv64(t, a.C); uint c = (uint)(t - r * a.C);
   a.x[t] = a.table[(ulong)a.ids[r] * a.C + c] * a.scale;
 }
 kernel void af3_esm_pack(LF_ARGS(EsmPackArgs)) {
   ulong t = LF_INDEX;
   if (t >= (ulong)a.rows * a.C) return;
-  uint r = lf_udiv((uint)t, a.C), c = (uint)t - r * a.C, d = c & 63;
-  device const float* row = a.qkv + (ulong)r * 3 * a.C;
-  device half* out = a.qkvg + (ulong)r * 4 * a.C;
+  ulong r = lf_udiv64(t, a.C); uint c = (uint)(t - r * a.C), d = c & 63;
+  device const float* row = a.qkv + r * 3 * a.C;
+  device half* out = a.qkvg + r * 4 * a.C;
   for (int which = 0; which < 2; ++which) {       // q and k: rotated
     float x = row[which * a.C + c], y;
     float co = a.cosT[r * 32 + (d & 31)], si = a.sinT[r * 32 + (d & 31)];
-    if (d < 32) { y = row[which * a.C + c + 32]; out[which * a.C + c] = (half)(x * co - y * si); }
-    else { y = row[which * a.C + c - 32]; out[which * a.C + c] = (half)(y * si + x * co); }
+    if (d < 32) { y = row[which * a.C + c + 32]; out[which * a.C + c] = lf_sat_half(x * co - y * si); }
+    else { y = row[which * a.C + c - 32]; out[which * a.C + c] = lf_sat_half(y * si + x * co); }
   }
-  out[2 * a.C + c] = (half)row[2 * a.C + c];
+  out[2 * a.C + c] = lf_sat_half(row[2 * a.C + c]);
   out[3 * a.C + c] = (half)30.f;                  // (sigmoid(30) is 1 to within 1e-13: no gate)
 }
 kernel void af3_gather_esm(LF_ARGS(GatherEsmArgs)) {
   ulong t = LF_INDEX;
   if (t >= (ulong)a.tokens * a.E) return;
-  uint token = lf_udiv((uint)t, a.E), e = (uint)t - token * a.E;
+  ulong token = lf_udiv64(t, a.E); uint e = (uint)(t - token * a.E);
   int r = a.tokenRow[token];
   a.out[t] = r < 0 ? 0.f : a.rows[(ulong)r * a.E + e];
 }
@@ -2416,7 +2483,8 @@ kernel void af3_chai_relenc(LF_ARGS(ChaiRelEncArgs)) {
   if ((a.C & 3) == 0) {
     uint C4 = a.C >> 2;
     if (t >= (ulong)a.n * a.n * C4) return;
-    uint ij = lf_udiv((uint)t, C4), c4 = (uint)t - ij * C4, i = lf_udiv(ij, a.n), j = ij - i * a.n;
+    ulong ij = lf_udiv64(t, C4); uint c4 = (uint)(t - ij * C4);
+    ulong i = lf_udiv64(ij, a.n); uint j = (uint)(ij - i * a.n);
     bool sameChain = a.r.asym[i] == a.r.asym[j];
     int rss = sameChain ? clamp(a.r.ri[i] - a.r.ri[j] + 33, 0, 65) : 66;
     int rts = sameChain && a.r.ri[i] == a.r.ri[j] ? clamp(a.r.ti[i] - a.r.ti[j] + 32, 0, 65) : 66;
@@ -2433,7 +2501,8 @@ kernel void af3_chai_relenc(LF_ARGS(ChaiRelEncArgs)) {
     return;
   }
   if (t >= (ulong)a.n * a.n * a.C) return;
-  uint ij = lf_udiv((uint)t, a.C), c = (uint)t - ij * a.C, i = lf_udiv(ij, a.n), j = ij - i * a.n;
+  ulong ij = lf_udiv64(t, a.C); uint c = (uint)(t - ij * a.C);
+  ulong i = lf_udiv64(ij, a.n); uint j = (uint)(ij - i * a.n);
   bool sameChain = a.r.asym[i] == a.r.asym[j];
   int rss = sameChain ? clamp(a.r.ri[i] - a.r.ri[j] + 33, 0, 65) : 66;
   int rts = sameChain && a.r.ri[i] == a.r.ri[j] ? clamp(a.r.ti[i] - a.r.ti[j] + 32, 0, 65) : 66;
@@ -2449,7 +2518,7 @@ kernel void af3_chai_relenc(LF_ARGS(ChaiRelEncArgs)) {
 kernel void af3_chai_chain_hit(LF_ARGS(ChaiChainHitArgs)) {
   ulong t = LF_INDEX;
   if (t >= a.count) return;
-  uint s = lf_udiv((uint)t, a.n), k = (uint)t - s * a.n;
+  ulong s = lf_udiv64(t, a.n); uint k = (uint)(t - s * a.n);
   if (a.msaMask[t] != 0.f && a.rows[t] != 21) a.hit[s * a.chains + a.asym[k]] = 1;
 }
 kernel void af3_chai_msa_embed(LF_ARGS(ChaiMsaEmbedArgs)) {
@@ -2457,7 +2526,8 @@ kernel void af3_chai_msa_embed(LF_ARGS(ChaiMsaEmbedArgs)) {
   if ((a.C & 3) == 0) {
     uint C4 = a.C >> 2;
     if (t >= a.count * C4) return;
-    uint row = lf_udiv((uint)t, C4), c4 = (uint)t - row * C4, s = lf_udiv(row, a.n), token = row - s * a.n;
+    ulong row = lf_udiv64(t, C4); uint c4 = (uint)(t - row * C4);
+    ulong s = lf_udiv64(row, a.n); uint token = (uint)(row - s * a.n);
     bool paired = a.pairedCell ? a.pairedCell[row] != 0
                : s > 0 && s < a.pairedRows && a.msaMask[row] != 0.f && a.chainHit[s * a.chains + a.asym[token]] != 0
                && a.chainHit[s * a.chains + a.asym[0]] != 0;
@@ -2469,11 +2539,12 @@ kernel void af3_chai_msa_embed(LF_ARGS(ChaiMsaEmbedArgs)) {
                W4[(1 + (a.pairedCell ? a.source[row] : s == 0 ? 4 : a.source ? a.source[s] : 2)) * C4 + c4] +
                atan(d / 3.f) * (2.f / M_PI_F) * W4[7 * C4 + c4] + clamp(d, 0.f, 1.f) * W4[8 * C4 + c4] +
                (code >= 0 && code < 32 ? W4[(9 + code) * C4 + c4] : float4(0.f));
-    ((device float4*)a.msa)[t] = v + ((device const float4*)a.fromSingle)[token * C4 + c4];
+    ((device float4*)a.msa)[t] = v + ((device const float4*)a.fromSingle)[(ulong)token * C4 + c4];
     return;
   }
   if (t >= a.count * a.C) return;
-  uint row = lf_udiv((uint)t, a.C), c = (uint)t - row * a.C, s = lf_udiv(row, a.n), token = row - s * a.n;
+  ulong row = lf_udiv64(t, a.C); uint c = (uint)(t - row * a.C);
+  ulong s = lf_udiv64(row, a.n); uint token = (uint)(row - s * a.n);
   bool paired = a.pairedCell ? a.pairedCell[row] != 0
              : s > 0 && s < a.pairedRows && a.msaMask[row] != 0.f && a.chainHit[s * a.chains + a.asym[token]] != 0
              && a.chainHit[s * a.chains + a.asym[0]] != 0;
@@ -2483,7 +2554,7 @@ kernel void af3_chai_msa_embed(LF_ARGS(ChaiMsaEmbedArgs)) {
   float v = a.bias[c] + (paired ? a.W[c] : 0.f) + a.W[(1 + (a.pairedCell ? a.source[row] : s == 0 ? 4 : a.source ? a.source[s] : 2)) * a.C + c] +
             atan(d / 3.f) * (2.f / M_PI_F) * a.W[7 * a.C + c] + clamp(d, 0.f, 1.f) * a.W[8 * a.C + c] +
             (code >= 0 && code < 32 ? a.W[(9 + code) * a.C + c] : 0.f);
-  a.msa[t] = v + a.fromSingle[token * a.C + c];
+  a.msa[t] = v + a.fromSingle[(ulong)token * a.C + c];
 }
 kernel void af3_group_major8_tiled(constant GroupMajorArgs& a [[buffer(0)]],
                                    uint3 tg [[threadgroup_position_in_grid]],
@@ -2578,7 +2649,7 @@ kernel void af3_grouped_permute_ln(constant GroupedPermuteLnArgs& a [[buffer(0)]
                                    uint3 tpg [[threads_per_threadgroup]]) {
   ulong row = ((ulong)tg.y * ng.x + tg.x) * (tpg.x >> 5) + sg;
   if (row >= (ulong)a.bi * a.n) return;
-  uint i = lf_udiv((uint)row, a.n), j = (uint)row - i * a.n;
+  ulong i = lf_udiv64(row, a.n); uint j = (uint)(row - i * a.n);
   const uint per = a.G * a.K * a.K;
   if (a.K == 8 && per == 512) {
     device const float4* P4 = (device const float4*)a.P;
@@ -2606,7 +2677,7 @@ kernel void af3_grouped_permute_ln(constant GroupedPermuteLnArgs& a [[buffer(0)]
       _Pragma("clang loop unroll(full)")
       for (uint m = 0; m < 4; ++m) {
         uint c4 = lane + m * 32;
-        out4[c4] = half4((xv[m] - mean) * inv * sc4[c4] + of4[c4]);
+        out4[c4] = lf_sat_half4((xv[m] - mean) * inv * sc4[c4] + of4[c4]);
       }
     } else {
       device float4* out4 = (device float4*)(a.out + row * 512);
@@ -2644,7 +2715,7 @@ kernel void af3_grouped_permute_ln(constant GroupedPermuteLnArgs& a [[buffer(0)]
       _Pragma("clang loop unroll(full)")
       for (uint m = 0; m < 8; ++m) {
         uint c4 = lane + m * 32;
-        out4[c4] = half4((xv[m] - mean) * inv * sc4[c4] + of4[c4]);
+        out4[c4] = lf_sat_half4((xv[m] - mean) * inv * sc4[c4] + of4[c4]);
       }
     } else {
       device float4* out4 = (device float4*)(a.out + row * 1024);
@@ -2672,7 +2743,7 @@ kernel void af3_grouped_permute_ln(constant GroupedPermuteLnArgs& a [[buffer(0)]
   for (uint c = lane; c < per; c += 32) {
     uint g = lf_udiv(c, K2), rem = c - g * K2, k = lf_udiv(rem, a.K), l = rem - k * a.K;
     float v = (a.P[(ulong)g * ((ulong)a.bi * a.K * a.n * a.K) + (((ulong)i * a.K + k) * a.n + j) * a.K + l] - mean) * inv * a.scale[c] + a.offset[c];
-    if (a.outH) a.outH[row * per + c] = (half)v;
+    if (a.outH) a.outH[row * per + c] = lf_sat_half(v);
     else a.out[row * per + c] = v;
   }
 }
@@ -2710,7 +2781,7 @@ kernel void af3_add_const(LF_ARGS(AddConstArgs)) {
 kernel void af3_chai_token_feat(LF_ARGS(ChaiTokenFeatArgs)) {
   ulong t = LF_INDEX;
   if (t >= (ulong)a.tokens * a.C) return;
-  uint token = lf_udiv((uint)t, a.C), c = (uint)t - token * a.C;
+  ulong token = lf_udiv64(t, a.C); uint c = (uint)(t - token * a.C);
   int aa = a.aatype[token];
   float v = a.bt[c] + (aa >= 0 && aa < 31 ? a.Wt[aa * a.C + c] : 0.f);
   if (a.dx && a.isDna && a.isDna[token] != 0 && aa == 30) v += a.dx[c];

@@ -22,10 +22,16 @@ inline uint lf_udiv(uint a, uint d) {
   else if ((q + 1) * d <= a) ++q;
   return q;
 }
+inline half lf_sat_half(float v) {
+  return (half)(isfinite(v) ? clamp(v, -65504.f, 65504.f) : v);
+}
+inline half4 lf_sat_half4(float4 v) {
+  return half4(select(v, clamp(v, -65504.f, 65504.f), isfinite(v)));
+}
 inline float lf_ld(device const float* p, ulong i) { return p[i]; }
 inline float lf_ld(device const half* p, ulong i) { return (float)p[i]; }
 inline void lf_st(device float* p, ulong i, float v) { p[i] = v; }
-inline void lf_st(device half* p, ulong i, float v) { p[i] = (half)v; }
+inline void lf_st(device half* p, ulong i, float v) { p[i] = lf_sat_half(v); }
 inline float lf_ldf(device const float* p) { return *p; }
 inline float lf_ldf(device const half* p) { return (float)*p; }
 
@@ -125,12 +131,12 @@ inline void lf_emit_ln(thread CT& cg, thread CT& cv, device const TD* D, threadg
       float4 y = x;
       if (sc) y *= sc4[k];
       if (of) y += of4[k];
-      *(device half4*)(out + rowOff + k * CSTEP) = half4(y);
+      *(device half4*)(out + rowOff + k * CSTEP) = lf_sat_half4(y);
       if (out2) {
         float4 y2 = x;
         if (sc2) y2 *= sc2_4[k];
         if (of2) y2 += of2_4[k];
-        *(device half4*)(out2 + rowOff + k * CSTEP) = half4(y2);
+        *(device half4*)(out2 + rowOff + k * CSTEP) = lf_sat_half4(y2);
       }
     }
   }
@@ -221,12 +227,12 @@ inline void lf_emit_ln_wide(device const TD* D, thread float (&s4)[NR], thread c
         float4 y = x;
         if (sc) y *= sc4[k];
         if (of) y += of4[k];
-        *(device half4*)(out + rowOff + k * CSTEP) = half4(y);
+        *(device half4*)(out + rowOff + k * CSTEP) = lf_sat_half4(y);
         if (out2) {
           float4 y2 = x;
           if (sc2) y2 *= sc2_4[k];
           if (of2) y2 += of2_4[k];
-          *(device half4*)(out2 + rowOff + k * CSTEP) = half4(y2);
+          *(device half4*)(out2 + rowOff + k * CSTEP) = lf_sat_half4(y2);
         }
       }
     }
@@ -236,7 +242,7 @@ inline void lf_emit_ln_wide(device const TD* D, thread float (&s4)[NR], thread c
 // a vector epilogue's 4 results stored in the output's type - a half output saturating at half's largest finite value
 // (the half pair: a residual past it is clamped, not turned into infinity)
 template <typename T> inline vec<T, 4> lf_out4(float4 v) { return vec<T, 4>(v); }
-template <> inline half4 lf_out4<half>(float4 v) { return half4(clamp(v, -65504.f, 65504.f)); }
+template <> inline half4 lf_out4<half>(float4 v) { return lf_sat_half4(v); }
 
 // Operands as matmul2d sees them: left X = op(B)^T (n x k), right W = op(A)^T (k x m), destination D (n x m), each a
 // tensor over the GEMM's own pointers - extents innermost first, the leading dimension a stride, a transposed operand
@@ -306,8 +312,8 @@ kernel void lf_gemm_tensor(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threa
       const float m = mask[g.tgR0 + jg];
       const uint p = (uint)(g.tgR0 + jg);
       const ulong q = g.tgNp == g.tgN ? (ulong)p : (ulong)lf_udiv(p, (uint)g.tgN) * (uint)(g.tgNp - g.tgN) + p;
-      const half4 ha = half4(fast::divide(vpa * m, 1.f + fast::exp(-vga)));
-      const half4 hb = half4(fast::divide(vpb * m, 1.f + fast::exp(-vgb)));
+      const half4 ha = lf_sat_half4(fast::divide(vpa * m, 1.f + fast::exp(-vga)));
+      const half4 hb = lf_sat_half4(fast::divide(vpb * m, 1.f + fast::exp(-vgb)));
       _Pragma("clang loop unroll(full)")
       for (int k = 0; k < 4; ++k) {
         const ulong off = (ulong)(ch0 + k) * g.tgPairs + q;
@@ -1376,8 +1382,8 @@ kernel void lf_gemm_tensor(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threa
       const float m = mask[g.tgR0 + jg];
       uint p = (uint)(g.tgR0 + jg), r = lf_udiv(p, (uint)g.tgN);
       ulong q = (ulong)r * g.tgNp + (p - r * (uint)g.tgN);
-      outA[(ulong)ch * g.tgPairs + q] = (half)(vpa * m / (1.f + exp(-vga)));
-      outB[(ulong)ch * g.tgPairs + q] = (half)(vpb * m / (1.f + exp(-vgb)));
+      outA[(ulong)ch * g.tgPairs + q] = lf_sat_half(vpa * m / (1.f + exp(-vga)));
+      outB[(ulong)ch * g.tgPairs + q] = lf_sat_half(vpb * m / (1.f + exp(-vgb)));
     }
     return;
   } else {

@@ -7,7 +7,7 @@ using namespace metal;
 // a kernel's arguments and its linear index over a grid folded into y (core.h's grid1d)
 #define LF_ARGS(T) constant T& a [[buffer(0)]], uint3 _tg [[threadgroup_position_in_grid]], \
   uint3 _ng [[threadgroups_per_grid]], uint _tid [[thread_index_in_threadgroup]], uint3 _tpg [[threads_per_threadgroup]]
-#define LF_INDEX ((ulong)(_tg.y * _ng.x + _tg.x) * _tpg.x + _tid)
+#define LF_INDEX (((ulong)_tg.y * _ng.x + _tg.x) * _tpg.x + _tid)
 // a 32-bit unsigned division by a runtime divisor: Apple's GPUs have no integer divider, and `a / d` is a software
 // routine - a float reciprocal and one correction instead, exact for a < 2^24
 inline uint lf_udiv(uint a, uint d) {
@@ -16,6 +16,17 @@ inline uint lf_udiv(uint a, uint d) {
   if (q * d > a) --q;
   else if ((q + 1) * d <= a) ++q;
   return q;
+}
+// 64-bit unsigned division by a runtime 32-bit divisor: fast 32-bit path under 2^32, exact 64-bit above
+inline ulong lf_udiv64(ulong a, uint d) {
+  return a <= 0xffffffffull ? (ulong)lf_udiv((uint)a, d) : a / (ulong)d;
+}
+// saturating float -> half conversion: clamp finite values to [-65504, 65504] so overflow saturates instead of +/-inf
+inline half lf_sat_half(float v) {
+  return (half)(isfinite(v) ? clamp(v, -65504.f, 65504.f) : v);
+}
+inline half4 lf_sat_half4(float4 v) {
+  return half4(select(v, clamp(v, -65504.f, 65504.f), isfinite(v)));
 }
 inline float lf_sigmoid(float x) { return 1.f / (1.f + exp(-x)); }
 inline float lf_silu(float x) { return x / (1.f + exp(-x)); }
@@ -61,22 +72,24 @@ kernel void lf_copy2d16(LF_ARGS(Copy2DArgs)) {     // (pitches and width in 16-b
   ((device uint4*)a.dst)[y * a.dpitch + x] = ((device const uint4*)a.src)[y * a.spitch + x];
 }
 kernel void lf_pad_zero(LF_ARGS(PadZeroArgs)) {
-  // (32-bit index arithmetic: the GPU's 64-bit division is slow - 104 ms a trunk pass at 510 tokens with it)
-  const uint i = (uint)LF_INDEX, np = a.np, n = a.n, w = np - n;
+  const ulong i = LF_INDEX;
+  const uint np = a.np, n = a.n, w = np - n;
   const uint per = np * np - n * n;
-  if ((ulong)i >= a.planes * per) return;
-  const uint pl = lf_udiv(i, per), r = i - pl * per, tail = w * np;
+  if (i >= a.planes * per) return;
+  const ulong pl = lf_udiv64(i, per);
+  const uint r = (uint)(i - pl * per), tail = w * np;
   uint pos;
   if (r < tail) pos = n * np + r;                                    // rows n..np-1, whole
   else { const uint k = r - tail, kr = lf_udiv(k, w); pos = kr * np + n + (k - kr * w); }   // rows ..n-1, columns n..
-  a.dst[(ulong)pl * np * np + pos] = 0.h;
+  a.dst[pl * np * np + pos] = 0.h;
 }
 
 kernel void lf_tri_quarters(LF_ARGS(TriQuartersArgs)) {
   ulong i = LF_INDEX;
   const uint W4 = 4 * a.C;
   if (i >= a.rows * W4) return;
-  const uint r = lf_udiv((uint)i, W4), nc = (uint)i - r * W4, t = nc / 128, p = (nc % 128) / 32, ch = t * 32 + nc % 32;
+  const ulong r = lf_udiv64(i, W4);
+  const uint nc = (uint)(i - r * W4), t = nc / 128, p = (nc % 128) / 32, ch = t * 32 + nc % 32;
   const uint oc = (ch / 8) * 32 + p * 8 + ch % 8;
   a.dst[i] = a.src[i - nc + oc];
   if (a.srcf && i < W4) a.dstf[nc] = a.srcf[oc];
@@ -125,7 +138,7 @@ kernel void lf_decode(constant DecodeArgs& a [[buffer(0)]], uint3 tg [[threadgro
   for (ulong o = (ulong)tg.x * 256 + tid; o < d.n; o += (ulong)ng.x * 256) {
     ulong i = d.first + o;
     float v = small ? lf_decode_at<uint>(a, d, (uint)i) : lf_decode_at<ulong>(a, d, i);
-    if (d.out16) ((device half*)d.dst)[o] = (half)v;
+    if (d.out16) ((device half*)d.dst)[o] = lf_sat_half(v);
     else ((device float*)d.dst)[o] = v;
   }
 }
@@ -162,7 +175,7 @@ kernel void lf_gather(constant GatherArgs& a [[buffer(0)]], uint3 tg [[threadgro
 kernel void lf_layernorm(constant LayerNormArgs& a [[buffer(0)]], uint3 tg [[threadgroup_position_in_grid]],
                          uint3 ng [[threadgroups_per_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                          uint sgs [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  ulong row = (ulong)(tg.y * ng.x + tg.x) * sgs + sg;
+  ulong row = ((ulong)tg.y * ng.x + tg.x) * sgs + sg;
   if (row >= a.rows) return;
   const int C = a.C;
   device const float* x = a.x ? a.x + row * a.ldx : nullptr;
@@ -177,13 +190,13 @@ kernel void lf_layernorm(constant LayerNormArgs& a [[buffer(0)]], uint3 tg [[thr
     float n = n0;
     if (a.scale) n *= a.scale[c];
     if (a.offset) n += a.offset[c];
-    if (a.yh) a.yh[row * a.ldy + c] = (half)n;
+    if (a.yh) a.yh[row * a.ldy + c] = lf_sat_half(n);
     if (a.y) a.y[row * a.ldy + c] = n;
     if (a.yh2) {
       float n2 = n0;
       if (a.scale2) n2 *= a.scale2[c];
       if (a.offset2) n2 += a.offset2[c];
-      a.yh2[row * a.ldy + c] = (half)n2;
+      a.yh2[row * a.ldy + c] = lf_sat_half(n2);
     }
   }
 }
@@ -193,7 +206,7 @@ template <int MAXV>
 kernel void lf_layernorm4(constant LayerNormArgs& a [[buffer(0)]], uint3 tg [[threadgroup_position_in_grid]],
                           uint3 ng [[threadgroups_per_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                           uint sgs [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  ulong row = (ulong)(tg.y * ng.x + tg.x) * sgs + sg;
+  ulong row = ((ulong)tg.y * ng.x + tg.x) * sgs + sg;
   if (row >= a.rows) return;
   const int C4 = a.C / 4;
   const bool aligned = (a.ldx & 3) == 0;
@@ -260,10 +273,10 @@ kernel void lf_layernorm4(constant LayerNormArgs& a [[buffer(0)]], uint3 tg [[th
           float4 n0 = (float4(rh[k]) - mean) * inv;
           float4 n = sc4 ? n0 * sc4[c] : n0;
           if (of4) n += of4[c];
-          yh4[c] = half4(n);
+          yh4[c] = lf_sat_half4(n);
           float4 n2 = sc2_4 ? n0 * sc2_4[c] : n0;
           if (of2_4) n2 += of2_4[c];
-          yh2_4[c] = half4(n2);
+          yh2_4[c] = lf_sat_half4(n2);
         }
       } else {
         _Pragma("clang loop unroll(full)")
@@ -272,7 +285,7 @@ kernel void lf_layernorm4(constant LayerNormArgs& a [[buffer(0)]], uint3 tg [[th
           float4 n = (float4(rh[k]) - mean) * inv;
           if (sc4) n *= sc4[c];
           if (of4) n += of4[c];
-          yh4[c] = half4(n);
+          yh4[c] = lf_sat_half4(n);
         }
       }
       return;
@@ -303,10 +316,10 @@ kernel void lf_layernorm4(constant LayerNormArgs& a [[buffer(0)]], uint3 tg [[th
         float4 n0 = (r[k] - mean) * inv;
         float4 n = sc4 ? n0 * sc4[c] : n0;
         if (of4) n += of4[c];
-        yh4[c] = half4(n);
+        yh4[c] = lf_sat_half4(n);
         float4 n2 = sc2_4 ? n0 * sc2_4[c] : n0;
         if (of2_4) n2 += of2_4[c];
-        yh2_4[c] = half4(n2);
+        yh2_4[c] = lf_sat_half4(n2);
       }
     } else {
       _Pragma("clang loop unroll(full)")
@@ -315,7 +328,7 @@ kernel void lf_layernorm4(constant LayerNormArgs& a [[buffer(0)]], uint3 tg [[th
         float4 n = (r[k] - mean) * inv;
         if (sc4) n *= sc4[c];
         if (of4) n += of4[c];
-        yh4[c] = half4(n);
+        yh4[c] = lf_sat_half4(n);
       }
     }
     return;
@@ -346,8 +359,8 @@ kernel void lf_layernorm4(constant LayerNormArgs& a [[buffer(0)]], uint3 tg [[th
     if (a.scale) n *= ((device const float4*)a.scale)[c];
     if (a.offset) n += ((device const float4*)a.offset)[c];
     if (a.yh) {
-      if (outAligned) ((device half4*)(a.yh + row * a.ldy))[c] = half4(n);
-      else for (int e = 0; e < 4; ++e) a.yh[row * a.ldy + 4 * c + e] = (half)n[e];
+      if (outAligned) ((device half4*)(a.yh + row * a.ldy))[c] = lf_sat_half4(n);
+      else for (int e = 0; e < 4; ++e) a.yh[row * a.ldy + 4 * c + e] = lf_sat_half(n[e]);
     }
     if (a.y) {
       if (outAligned) ((device float4*)(a.y + row * a.ldy))[c] = n;
@@ -357,8 +370,8 @@ kernel void lf_layernorm4(constant LayerNormArgs& a [[buffer(0)]], uint3 tg [[th
       float4 n2 = n0;
       if (a.scale2) n2 *= ((device const float4*)a.scale2)[c];
       if (a.offset2) n2 += ((device const float4*)a.offset2)[c];
-      if (outAligned) ((device half4*)(a.yh2 + row * a.ldy))[c] = half4(n2);
-      else for (int e = 0; e < 4; ++e) a.yh2[row * a.ldy + 4 * c + e] = (half)n2[e];
+      if (outAligned) ((device half4*)(a.yh2 + row * a.ldy))[c] = lf_sat_half4(n2);
+      else for (int e = 0; e < 4; ++e) a.yh2[row * a.ldy + 4 * c + e] = lf_sat_half(n2[e]);
     }
   }
 }
@@ -370,10 +383,10 @@ LF_LN4(1) LF_LN4(2) LF_LN4(3) LF_LN4(4) LF_LN4(6) LF_LN4(8) LF_LN4(9) LF_LN4(12)
 kernel void lf_to_half(LF_ARGS(ConvArgs)) {
   ulong i = LF_INDEX * 4;
   if (i + 4 <= a.n) {
-    *(device half4*)(a.y + i) = half4(*(device const float4*)(a.x + i));
+    *(device half4*)(a.y + i) = lf_sat_half4(*(device const float4*)(a.x + i));
     return;
   }
-  for (int e = 0; e < 4; ++e) if (i + e < a.n) a.y[i + e] = (half)a.x[i + e];
+  for (int e = 0; e < 4; ++e) if (i + e < a.n) a.y[i + e] = lf_sat_half(a.x[i + e]);
 }
 kernel void lf_to_float(LF_ARGS(ConvBackArgs)) {
   ulong i = LF_INDEX * 4;
@@ -414,9 +427,9 @@ kernel void lf_center_norm(constant CenterNormArgs& a [[buffer(0)]], uint3 tg [[
   const uint lane = tid & 31, grp = tid >> 5, C = a.C, nk = C / 8;
   const bool exact = C == 8 * NK;
   const uint ld = exact ? (8 * NK) : (C + 4);
-  const ulong r0 = (ulong)(tg.y * ng.x + tg.x) * 32;
-  const uint rr = (uint)(r0 + lane), ii = lf_udiv(rr, a.L);
-  const ulong q = (ulong)ii * a.Lp + (rr - ii * a.L), plane = (ulong)a.Lp * a.Lp;
+  const ulong r0 = ((ulong)tg.y * ng.x + tg.x) * 32;
+  const ulong rr = r0 + lane, ii = lf_udiv64(rr, a.L);
+  const ulong q = ii * a.Lp + (rr - ii * a.L), plane = (ulong)a.Lp * a.Lp;
   const bool live = r0 + lane < a.pairs;
   float v[NK];
   float s = 0.f;
@@ -494,13 +507,13 @@ kernel void lf_center_norm_h(constant CenterNormArgs& a [[buffer(0)]], uint3 tg 
   const uint lane = tid & 31, grp = tid >> 5, C = a.C, nk = C / 8;
   const bool exact = C == 8 * NK;
   const uint ld = exact ? (8 * NK) : (C + 4);
-  const ulong r0 = (ulong)(tg.y * ng.x + tg.x) * R, plane = (ulong)a.Lp * a.Lp;
+  const ulong r0 = ((ulong)tg.y * ng.x + tg.x) * R, plane = (ulong)a.Lp * a.Lp;
   ulong q[PP]; bool live[PP];
   _Pragma("clang loop unroll(full)")
   for (uint p = 0; p < PP; ++p) {
-    const uint rr = (uint)(r0 + PP * lane + p), ii = lf_udiv(rr, a.L);
-    q[p] = (ulong)ii * a.Lp + (rr - ii * a.L);
-    live[p] = r0 + PP * lane + p < a.pairs;
+    const ulong rr = r0 + PP * lane + p, ii = lf_udiv64(rr, a.L);
+    q[p] = ii * a.Lp + (rr - ii * a.L);
+    live[p] = rr < a.pairs;
   }
   half v[PP][NK];
   if (PP == 2 && exact && live[0] && live[1] && q[1] == q[0] + 1 && (q[0] & 1) == 0) {
@@ -677,9 +690,9 @@ kernel void lf_center_norm_wide_t(constant CenterNormArgs& a [[buffer(0)]], uint
   threadgroup float* part2 = part + 256;
   device const TP* prod = sizeof(TP) == 2 ? (device const TP*)a.prodh : (device const TP*)a.prod;
   const uint lane = tid & 31, grp = tid >> 5, C = a.C;
-  const ulong r0 = (ulong)(tg.y * ng.x + tg.x) * 32;
-  const uint rr = (uint)(r0 + lane), ii = lf_udiv(rr, a.L);
-  const ulong q = (ulong)ii * a.Lp + (rr - ii * a.L), plane = (ulong)a.Lp * a.Lp;
+  const ulong r0 = ((ulong)tg.y * ng.x + tg.x) * 32;
+  const ulong rr = r0 + lane, ii = lf_udiv64(rr, a.L);
+  const ulong q = ii * a.Lp + (rr - ii * a.L), plane = (ulong)a.Lp * a.Lp;
   const bool live = r0 + lane < a.pairs;
   if constexpr (sizeof(TP) == 2) {
     if (C == 384) { lf_center_norm_wide_h_chunks<3>(a, (device const half*)prod, T, r0, q, plane, live, lane, grp); return; }

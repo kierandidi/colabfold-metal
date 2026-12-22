@@ -68,6 +68,8 @@ struct OpmAddArgs { DP(float) pair; CP(float) Y; CP(float) bias; CP(float) norm;
 
 // ---------------------------------------------------------------- the distogram
 struct SymmetriseArgs { CP(float) x; CP(half) xh; DP(float) y; uint L, C; float scale; uint pad; };    // y = (x + x^T) scale
+// rows [r0, r0 + rows) of (x + x^T) scale (from float x or half xh)
+struct SymmetriseRowsArgs { CP(float) x; CP(half) xh; DP(float) y; u64 r0, rows; uint L, C; float scale; uint pad; };
 struct ContactBinsArgs { CP(int) classes; CP(int) table; DP(int) out; uint n, pad; };
 struct ContactProbsArgs { CP(float) logits; CP(int) bins; CP(float) pairMask; DP(float) out; u64 pairs; uint nb, pad; };
 
@@ -161,6 +163,8 @@ struct ConfPairInitArgs { DP(float) pair; CP(float) srcPair; DP(half) outH; CP(f
 // the expectation over bins of softmax(logits) . centres (symmetricN: logits[ij] + logits[ji]), times scale (mask)
 struct ExpectationArgs { CP(float) logits; DP(float) out; CP(float) mask; CP(float) centres; DP(float) out2; CP(float) centres2;
                          u64 rows; uint bins, symmetricN; float scale; uint pad; };
+// AlphaFold 3's interface TM term over pair rows [r0, r0 + rows) of the n x n: softmax(logits) . tables[a][b]
+struct TmChainArgs { CP(float) logits; DP(float) out; CP(int) chainOf; CP(float) tables; u64 rows, r0; uint n, bins, nc, pad; };
 struct InterChainArgs { DP(float) logits; CP(float) inter; CP(int) asym; uint n, bins; };
 struct ClampArgs { DP(float) x; u64 n; float limit; uint pad; };
 // boltz2's re-embedded confidence pair: its own 64-bin distance embedding (2..22 A), the bond and bond-order terms

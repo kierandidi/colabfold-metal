@@ -6,6 +6,7 @@
 #include <cmath>
 
 static const int ROLES = 7;
+static const size_t CHUNK = (size_t)16 << 20;      // elements of a chunked pair-sized working tensor
 
 // The expander and the refiner. Reads the residue batch (call before the structural batch is swapped in).
 Structural expandStructural(Trunk& t) {
@@ -40,31 +41,37 @@ Structural expandStructural(Trunk& t) {
   // the pair: each structural pair through the matrix its two roles name (49 of them), one GEMM per matrix over the
   // pairs sorted by it
   const int* hr = M.hostI("structural.role");
-  std::vector<int> order(pairs), start(ROLES * ROLES + 1, 0);
+  std::vector<int> order(pairs);
+  std::vector<size_t> start(ROLES * ROLES + 1, 0);
   for (size_t ij = 0; ij < pairs; ++ij) ++start[hr[ij / n] * ROLES + hr[ij % n] + 1];
   for (int k = 0; k < ROLES * ROLES; ++k) start[k + 1] += start[k];
-  { std::vector<int> at(start.begin(), start.end() - 1);
+  { std::vector<size_t> at(start.begin(), start.end() - 1);
     for (size_t ij = 0; ij < pairs; ++ij) order[at[hr[ij / n] * ROLES + hr[ij % n]]++] = (int)ij; }
   int* dOrder = uploadNew(order.data(), pairs);
   if (lenW(E + "pairBlockProj") != (size_t)ROLES * ROLES * C * C) die("pairBlockProj is not 49 x C x C");
   const bool useHalf = C % 8 == 0;
   half* zh = useHalf ? scratch<half>("sx.zh", pairs * C) : nullptr;
   s.pair = useHalf ? nullptr : allocT<float>(pairs * C);
-  half* gathered = scratch<half>("sx.gathered", pairs * C);
-  float* projected = scratch<float>("sx.projected", pairs * C);
-  run1d("af3_gather_pair_sorted", (C & 3) ? pairs * C : pairs * (C >> 2),
-        GatherPairSortedArgs{t.pair, dOrder, parent, gathered, pairs, (uint)n, (uint)nRes, (uint)C, 0});
+  const size_t per = std::min(pairs, std::max<size_t>(1, CHUNK / (size_t)C));
+  half* gathered = scratch<half>("sx.gathered", per * C);
+  float* projected = scratch<float>("sx.projected", per * C);
   const half* Wp = Wh(E + "pairBlockProj");
-  for (int k = 0; k < ROLES * ROLES; ++k) {
-    size_t lo = start[k], hi = start[k + 1];
-    if (lo < hi) linW(gathered + lo * C, Wp + (size_t)k * C * C, projected + lo * C, hi - lo, C, C, 0.f, nullptr, 1.f, "expander pair");
-  }
   const int *sp = M.i("structural.sameParent"), *tw = M.i("structural.twin"), *pv = M.i("structural.prevBackbone"),
             *nx = M.i("structural.nextBackbone"), *ty = M.i("structural.rolePairType");
-  run1d("af3_scatter_pair", (C & 3) ? pairs * C : pairs * (C >> 2),
-        ScatterPairArgs{s.pair, zh, t.pair, parent, projected, dOrder, sp, tw, pv, nx, ty, W(E + "sameParentEmbedding"),
-                        W(E + "sameResidueTwinEmbedding"), W(E + "prevBbChainEmbedding"), W(E + "nextBbChainEmbedding"),
-                        W(E + "rolePairTypeEmbedding"), pairs, (uint)n, (uint)nRes, (uint)C, 0});
+  for (size_t a = 0; a < pairs; a += per) {
+    size_t cnt = std::min(per, pairs - a);
+    run1d("af3_gather_pair_sorted", (C & 3) ? cnt * C : cnt * (C >> 2),
+          GatherPairSortedArgs{t.pair, dOrder + a, parent, gathered, (u64)cnt, (uint)n, (uint)nRes, (uint)C, 0});
+    for (int k = 0; k < ROLES * ROLES; ++k) {
+      size_t lo = std::max(start[k], a), hi = std::min(start[k + 1], a + cnt);
+      if (lo < hi)
+        linW(gathered + (lo - a) * C, Wp + (size_t)k * C * C, projected + (lo - a) * C, hi - lo, C, C, 0.f, nullptr, 1.f, "expander pair");
+    }
+    run1d("af3_scatter_pair", (C & 3) ? cnt * C : cnt * (C >> 2),
+          ScatterPairArgs{s.pair, zh, t.pair, parent, projected, dOrder + a, sp, tw, pv, nx, ty, W(E + "sameParentEmbedding"),
+                          W(E + "sameResidueTwinEmbedding"), W(E + "prevBbChainEmbedding"), W(E + "nextBbChainEmbedding"),
+                          W(E + "rolePairTypeEmbedding"), (u64)cnt, (uint)n, (uint)nRes, (uint)C, 0});
+  }
   s.bias = allocT<float>(pairs);
   run1d("af3_attn_bias", pairs, AttnBiasArgs{s.bias, sp, tw, pv, nx, ty, W(E + "attnBiasSameParent"), W(E + "attnBiasSameResidueTwin"),
                                              W(E + "attnBiasPrevBbChain"), W(E + "attnBiasNextBbChain"), W(E + "attnBiasRolePairType"), pairs});
@@ -144,12 +151,14 @@ DdeConfidence ddeConfidence(Structural& st, const float* coords, int dense, int 
       pairformerBlock(pair, sn, st.masks, n, C, Cs, P + "blocks." + num(k), st.bias, k + 1 < nb ? P + "blocks." + num(k + 1) : "");
   }
   releaseScratch({"pr.", "grid.", "tr.", "st.", "par."});
-  // PAE from the pair, PDE from the symmetrised pair; 64 bins over [0, 32]
+  // PAE from the pair, PDE from the symmetrised pair; 64 bins over [0, 32], in row blocks to bound working memory
   int NB = std::max(paeBins, pdeBins);
-  half* lnP = scratch<half>("ddc.ln", pairs * C);
-  float* sym = scratch<float>("ddc.sym", pairs * C);
-  float* logits = scratch<float>("ddc.logits", pairs * NB);
-  float* pde = scratch<float>("ddc.pde", pairs); float* pae = scratch<float>("ddc.pae", pairs); float* tm = scratch<float>("ddc.tm", pairs);
+  const size_t R = std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * std::max(C, NB))));
+  half* lnP = scratch<half>("ddc.ln", R * n * C);
+  float* sym = scratch<float>("ddc.sym", R * n * C);
+  float* logits = scratch<float>("ddc.logits", R * n * NB);
+  float* pde = scratch<float>("ddc.pde", pairs); float* pae = scratch<float>("ddc.pae", pairs);
+  float* tm = scratch<float>("ddc.tm", pairs); float* tmc = scratch<float>("ddc.tmChain", pairs);
   auto centresFor = [](int nb) { std::vector<float> c(nb); for (int b = 0; b < nb; ++b) c[b] = 32.f / nb * (b + 0.5f); return c; };
   std::vector<float> pdeC = centresFor(pdeBins), paeC = centresFor(paeBins);
   double d0 = 1.24 * std::cbrt(std::max(tmTokens, 19) - 15.0) - 1.8;
@@ -158,27 +167,35 @@ DdeConfidence ddeConfidence(Structural& st, const float* coords, int dense, int 
   float* dPde = scratch<float>("ddc.pdeC", pdeBins); upload(dPde, pdeC.data(), pdeBins * 4);
   float* dPae = scratch<float>("ddc.paeC", paeBins); upload(dPae, paeC.data(), paeBins * 4);
   float* dPer = scratch<float>("ddc.perBin", paeBins); upload(dPer, perBin.data(), paeBins * 4);
-  run1d("af3_symmetrise", (C & 3) ? pairs * C : pairs * (C >> 2), SymmetriseArgs{pair, zh, sym, (uint)n, (uint)C, 1.f, 0});
-  ln(sym, lnP, pairs, C, P + "pdeLnScale", P + "pdeLnOffset");
-  lin(lnP, P + "pde", logits, pairs, C, pdeBins);
-  run1d("af3_expectation", pairs, ExpectationArgs{logits, pde, nullptr, dPde, nullptr, nullptr, pairs, (uint)pdeBins, 0, 1.f, 0});
-  if (zh) ln(zh, lnP, pairs, C, P + "paeLnScale", P + "paeLnOffset");
-  else ln(pair, lnP, pairs, C, P + "paeLnScale", P + "paeLnOffset");
-  lin(lnP, P + "pae", logits, pairs, C, paeBins);
-  run1d("af3_expectation", pairs, ExpectationArgs{logits, pae, nullptr, dPae, tm, dPer, pairs, (uint)paeBins, 0, 1.f, 0});
-  DdeConfidence out;
-  out.pde = download(pde, pairs); out.pae = download(pae, pairs); out.tmTerm = download(tm, pairs);
-  {   // AF3's interface term (frames.h): each structural token in its parent residue's chain, d0 from the residue counts
-    const int nRes = (int)M.meta("batch.tokens");
-    const int* parent = M.hostI("structural.parent"); const int* rAsym = M.hostI("batch.asymId"); const float* rSeq = M.hostF("batch.seqMask");
-    std::vector<int> chainOf(n, -1); std::vector<float> live(n, 0.f);
-    for (int i = 0; i < n; ++i) {
-      const int r = residueTokens ? i : parent[i];      // (residueTokens: each token its own residue)
-      if (r >= 0 && r < nRes && rSeq[r] > 0) { chainOf[i] = rAsym[r]; live[i] = 1.f; }
-    }
-    const std::vector<float> lg = download(logits, (size_t)pairs * paeBins);
-    out.tmChain = interfaceTmTerm(lg.data(), n, paeBins, paeC.data(), chainOf.data(), live.data(), rAsym, rSeq, nRes);
+  // AF3's interface term (frames.h): each structural token in its parent residue's chain, d0 from the residue counts
+  const int nRes = (int)M.meta("batch.tokens");
+  const int* parent = residueTokens ? nullptr : M.hostI("structural.parent");
+  const int* rAsym = M.hostI("batch.asymId"); const float* rSeq = M.hostF("batch.seqMask");
+  std::vector<int> chainOf(n, -1); std::vector<float> live(n, 0.f);
+  for (int i = 0; i < n; ++i) {
+    const int r = residueTokens ? i : parent[i];      // (residueTokens: each token its own residue)
+    if (r >= 0 && r < nRes && rSeq[r] > 0) { chainOf[i] = rAsym[r]; live[i] = 1.f; }
   }
+  const ptm::Layout chainL = ptm::layout(chainOf.data(), live.data(), n, rAsym, rSeq, nRes);
+  const std::vector<float> chainTab = ptm::tables(chainL, paeC.data(), paeBins);
+  int* dChainOf = scratch<int>("ddc.chainOf", n); upload(dChainOf, chainL.of.data(), (size_t)n * sizeof(int));
+  float* dChainTab = scratch<float>("ddc.tmTab", chainTab.size()); upload(dChainTab, chainTab.data(), chainTab.size() * 4);
+  for (size_t r0 = 0; r0 < (size_t)n; r0 += R) {
+    size_t r = std::min(R, (size_t)n - r0), rows = r * n, p0 = r0 * n;
+    run1d("af3_symmetrise_rows", (C & 3) ? rows * C : rows * (C >> 2),
+          SymmetriseRowsArgs{pair, zh, sym, (u64)r0, (u64)r, (uint)n, (uint)C, 1.f, 0});
+    ln(sym, lnP, rows, C, P + "pdeLnScale", P + "pdeLnOffset");
+    lin(lnP, P + "pde", logits, rows, C, pdeBins);
+    run1d("af3_expectation", rows, ExpectationArgs{logits, pde + p0, nullptr, dPde, nullptr, nullptr, (u64)rows, (uint)pdeBins, 0, 1.f, 0});
+    if (zh) ln(zh + p0 * C, lnP, rows, C, P + "paeLnScale", P + "paeLnOffset");
+    else ln(pair + p0 * C, lnP, rows, C, P + "paeLnScale", P + "paeLnOffset");
+    lin(lnP, P + "pae", logits, rows, C, paeBins);
+    run1d("af3_expectation", rows, ExpectationArgs{logits, pae + p0, nullptr, dPae, tm + p0, dPer, (u64)rows, (uint)paeBins, 0, 1.f, 0});
+    run1d("af3_tm_chain", rows, TmChainArgs{logits, tmc + p0, dChainOf, dChainTab, (u64)rows, (u64)p0, (uint)n, (uint)paeBins, (uint)chainL.nc(), 0});
+  }
+  DdeConfidence out;
+  out.pde = download(pde, pairs); out.pae = download(pae, pairs); out.tmTerm = download(tm, pairs); out.tmChain = download(tmc, pairs);
+  releaseScratch({"ddc.pair", "ddc.zh", "ddc.ln", "ddc.sym", "ddc.logits", "ddc.pde", "ddc.pae", "ddc.tm", "ddc.tmChain", "ddc.chainOf", "ddc.tmTab"});
   // pLDDT per atom: the token's normalised single against the matrix of the atom's dense slot
   const half* wk = M.derived<half>("dde.plddtSlotMajor", (size_t)slots * Cs * PB, [&](half* o) {
     run1d("af3_slot_major", (size_t)slots * Cs * PB, SlotMajorArgs{W(P + "plddtWeight"), o, (uint)slots, (uint)Cs, (uint)PB, 0});

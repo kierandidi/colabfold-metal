@@ -5,12 +5,10 @@ constant int BE2_WQ = 32, BE2_WK = 128, BE2_CTX = 48;   // atom query / key wind
 constant float BE2_NEG_INF = -1e6f;                       // the vendor's -INF (1e6): a masked logit, not -inf
 
 // a simdgroup a row, eight rows a threadgroup of 256 (core's LayerNorm's dispatch)
-#define BE2_ROW ((ulong)(_tg.y * _ng.x + _tg.x) * 8 + (_tid >> 5))
+#define BE2_ROW (((ulong)_tg.y * _ng.x + _tg.x) * 8 + (_tid >> 5))
 #define BE2_LANE (_tid & 31)
-// an element index split by a runtime width without a 64-bit division (Apple's GPUs have no integer divider: `ulong / d`
-// is a long software routine - tokens_to_atoms took 0.94 ms for 2.2 M elements). The host keeps these tensors under
-// 2^32 elements (be2Run1d)
-#define BE2_SPLIT(t, d, q, r) uint q = lf_udiv((uint)(t), (d)), r = (uint)(t) - q * (d)
+// an element index split by a runtime width: 32-bit fast path via lf_udiv64 when t < 2^32, exact 64-bit fallback otherwise
+#define BE2_SPLIT(t, d, q, r) ulong q = lf_udiv64((ulong)(t), (d)); uint r = (uint)((ulong)(t) - q * (d))
 
 // ---------------------------------------------------------------- the atoms and their windowed pair
 // c = proj_atom_continuous([ref, charge]) + embed_element[element] + sum_q embed_atom_name_chars_q[name[q]], zero on padding
@@ -294,8 +292,8 @@ kernel void be2_gated_add(LF_ARGS(Be2GatedAddArgs)) {
   const uint C4 = a.C >> 2;
   if (t >= a.rows * C4) return;
   BE2_SPLIT(t, C4, r, c4);
-  uint g = a.map ? (uint)a.map[r] : r;
-  ((device float4*)a.x)[t] += ((device const float4*)(a.gate + (ulong)g * a.ldg))[c4] * ((device const float4*)a.h)[t];
+  ulong g = a.map ? (ulong)(uint)a.map[r] : r;
+  ((device float4*)a.x)[t] += ((device const float4*)(a.gate + g * a.ldg))[c4] * ((device const float4*)a.h)[t];
 }
 kernel void be2_ada_ln(LF_ARGS(Be2AdaLnArgs)) {
   const ulong row = BE2_ROW; const uint lane = BE2_LANE;
@@ -526,7 +524,7 @@ kernel void be2_cs_tok(LF_ARGS(Be2CsTokArgs)) {
   const ulong row = BE2_ROW; const uint lane = BE2_LANE;
   if (row >= a.rows) return;
   device const float* xr = a.a + row * a.C;
-  const uint t = (uint)row - lf_udiv((uint)row, a.T) * a.T;
+  const uint t = (uint)(row - lf_udiv64(row, a.T) * a.T);
   device const float* al = a.cqc + (ulong)t * a.ldc;
   if (a.C == 768) {
     device const float4* xr4 = (device const float4*)xr;
@@ -579,7 +577,7 @@ kernel void be2_cs_atom(LF_ARGS(Be2CsAtomArgs)) {
     xq4[lane] = h;
     xq4[32 + lane] = half4(val - float4(h));
     if (lane == 0) {
-      const uint smp = lf_udiv((uint)row, a.N), al = (uint)row - smp * a.N;
+      const ulong smp = lf_udiv64(row, a.N); const uint al = (uint)(row - smp * a.N);
       const int st = a.pad[al] ? (int)(smp * a.T) + a.tokIdx[al] : -1;
       float ma = 0, ssa = 0, sa = 0;
       if (st >= 0) { ma = a.tstats[st * 3]; ssa = a.tstats[st * 3 + 1]; sa = a.tstats[st * 3 + 2]; }
@@ -599,7 +597,7 @@ kernel void be2_cs_atom(LF_ARGS(Be2CsAtomArgs)) {
   const float ssq = simd_sum(v);
   const float sq = sqrt(ssq / a.Ca + 1e-5f);
   if (lane == 0) {
-    const uint smp = lf_udiv((uint)row, a.N), al = (uint)row - smp * a.N;
+    const ulong smp = lf_udiv64(row, a.N); const uint al = (uint)(row - smp * a.N);
     const int st = a.pad[al] ? (int)(smp * a.T) + a.tokIdx[al] : -1;
     float ma = 0, ssa = 0, sa = 0;
     if (st >= 0) { ma = a.tstats[st * 3]; ssa = a.tstats[st * 3 + 1]; sa = a.tstats[st * 3 + 2]; }
@@ -729,7 +727,7 @@ kernel void be2_cond_in(LF_ARGS(Be2CondInArgs)) {
     }
     return;
   }
-  const uint j = lf_udiv((uint)row, a.Rc), r = (uint)row - j * a.Rc;
+  const ulong j = lf_udiv64(row, a.Rc); const uint r = (uint)(row - j * a.Rc);
   device const float* x = a.c + (ulong)r * a.C;
   device const float* w = a.w + (ulong)(a.l0 + j) * a.C;
   device const float* b = a.b ? a.b + (ulong)(a.l0 + j) * a.C : nullptr;
@@ -775,8 +773,8 @@ kernel void be2_batch_bias(LF_ARGS(Be2BatchBiasArgs)) {
   const uint O4 = a.O >> 2;
   if (t >= (a.n >> 2)) return;
   BE2_SPLIT(t, O4, row, o4);
-  const uint j = lf_udiv(row, a.Rc);
-  ((device float4*)a.y)[t] += ((device const float4*)a.bias)[(ulong)(a.l0 + j) * O4 + o4];
+  const ulong j = lf_udiv64(row, a.Rc);
+  ((device float4*)a.y)[t] += ((device const float4*)a.bias)[(a.l0 + j) * O4 + o4];
 }
 kernel void be2_swiglu_weight(constant Be2SwigluWArgs& a [[buffer(0)]], uint3 tg [[threadgroup_position_in_grid]],
                               uint tid [[thread_index_in_threadgroup]]) {
@@ -976,7 +974,7 @@ kernel void be2_opm_permute(LF_ARGS(Be2OpmPermuteArgs)) {
 kernel void be2_opm_direct_h(LF_ARGS(Be2OpmDirectHArgs)) {
   const ulong ij = BE2_ROW; const uint lane = BE2_LANE;
   if (ij >= (ulong)a.T * a.T) return;
-  const uint i = lf_udiv((uint)ij, a.T), j = (uint)ij - i * a.T;
+  const ulong i = lf_udiv64(ij, a.T); const uint j = (uint)(ij - i * a.T);
   device half* out = a.yh + ij * 1024 + lane;
   if (a.S == 1) {
     const float av0 = a.proj[(ulong)i * 64 + lane];
@@ -1018,11 +1016,12 @@ kernel void be2_token_bias(LF_ARGS(Be2TokenBiasArgs)) {
   const uint stride = a.outh ? ((a.T + 63) & ~63u) : a.T;
   const ulong P = (ulong)a.T * stride, per = P * a.H;
   if (t >= (ulong)L * per) return;
-  BE2_SPLIT(t, (uint)per, l, rem);
-  uint h = rem % a.H, pos = rem / a.H, i = lf_udiv(pos, stride), j = pos - i * stride;
-  const ulong dst = ((ulong)l * a.H + h) * P + pos;
+  const ulong l = per <= 0xffffffffull ? lf_udiv64(t, (uint)per) : t / per, rem = t - l * per;
+  const ulong pos = lf_udiv64(rem, a.H); const uint h = (uint)(rem - pos * a.H);
+  const ulong i = lf_udiv64(pos, stride); const uint j = (uint)(pos - i * stride);
+  const ulong dst = (l * a.H + h) * P + pos;
   if (a.outh) {
-    a.outh[dst] = j < a.T ? (half)(a.proj[(((ulong)l * a.T + i) * a.T + j) * a.H + h] * a.mul) : (half)-INFINITY;
+    a.outh[dst] = j < a.T ? lf_sat_half(a.proj[((l * a.T + i) * a.T + j) * a.H + h] * a.mul) : (half)-INFINITY;
   } else a.out[dst] = a.proj[t];
 }
 kernel void be2_trigate_weight(LF_ARGS(Be2TriGateWArgs)) {
@@ -1070,8 +1069,8 @@ kernel void be2_q_init(LF_ARGS(Be2QInitArgs)) {
   const uint C4 = a.Ca >> 2;
   if (t >= a.rows * C4) return;
   BE2_SPLIT(t, C4, row, c4);
-  const uint smp = lf_udiv(row, a.N), at = row - smp * a.N, c = c4 << 2;
-  const ulong xoff = (ulong)row * 3;
+  const ulong smp = lf_udiv64(row, a.N); const uint at = (uint)(row - smp * a.N), c = c4 << 2;
+  const ulong xoff = row * 3;
   const float3 r = a.mask[at] ? a.cIn * float3(a.x[xoff], a.x[xoff + 1], a.x[xoff + 2]) : float3(0.f);
   float4 v = ((device const float4*)(a.q0 + (ulong)at * a.Ca))[c4];
   _Pragma("clang loop unroll(full)")
@@ -1109,7 +1108,7 @@ kernel void be2_a_init(LF_ARGS(Be2AInitArgs)) {
       for (int k = 0; k < 6; ++k) dst4[lane + 32 * k] = float4(0.f);
       return;
     }
-    const uint smp = lf_udiv((uint)row, a.T), tok = (uint)row - smp * a.T;
+    const ulong smp = lf_udiv64(row, a.T); const uint tok = (uint)(row - smp * a.T);
     const uint ca = (uint)a.centre[tok];
     const ulong xoff = ((ulong)smp * a.N + ca) * 3;
     const float3 r = a.mask[ca] ? a.cIn * float3(a.x[xoff], a.x[xoff + 1], a.x[xoff + 2]) : float3(0.f);
@@ -1150,7 +1149,7 @@ kernel void be2_a_init(LF_ARGS(Be2AInitArgs)) {
   const uint C4 = a.Dt >> 2;
   if (t >= a.rows * C4) return;
   BE2_SPLIT(t, C4, row, c4);
-  const uint smp = lf_udiv(row, a.T), tok = row - smp * a.T, c = c4 << 2;
+  const ulong smp = lf_udiv64(row, a.T); const uint tok = (uint)(row - smp * a.T), c = c4 << 2;
   const uint ca = (uint)a.centre[tok];
   const ulong xoff = ((ulong)smp * a.N + ca) * 3;
   const float3 r = a.mask[ca] ? a.cIn * float3(a.x[xoff], a.x[xoff + 1], a.x[xoff + 2]) : float3(0.f);
@@ -1165,7 +1164,7 @@ kernel void be2_a_init(LF_ARGS(Be2AInitArgs)) {
 kernel void be2_readout_tail(LF_ARGS(Be2ReadoutTailArgs)) {
   const ulong row = BE2_ROW; const uint lane = BE2_LANE;
   if (row >= a.rows) return;
-  const uint smp = lf_udiv((uint)row, a.N), al = (uint)row - smp * a.N;
+  const ulong smp = lf_udiv64(row, a.N); const uint al = (uint)(row - smp * a.N);
   const bool hasTok = a.pad[al] != 0;
   device const float* hr = a.h + row * a.Hd;
   device const float* ar = hasTok ? a.ah + ((ulong)smp * a.T + (uint)a.tokIdx[al]) * a.Hd : nullptr;
@@ -1222,7 +1221,7 @@ kernel void be2_cos_embed(LF_ARGS(Be2CosEmbedArgs)) {
   ulong idx = LF_INDEX;
   const uint K = max(a.K, 1u);
   if (idx >= (ulong)K * a.n) return;
-  const uint s = K > 1 ? lf_udiv((uint)idx, a.n) : 0, k = (uint)idx - s * a.n;
+  const ulong s = K > 1 ? lf_udiv64(idx, a.n) : 0; const uint k = (uint)(idx - s * a.n);
   const float tv = a.ts ? a.ts[s] : a.t;
   a.out[idx] = cos(2.f * M_PI_F * (tv * a.w[k] + a.b[k]));
 }
@@ -1230,8 +1229,8 @@ kernel void be2_broadcast_add(LF_ARGS(Be2BroadcastAddArgs)) {
   ulong t = LF_INDEX;
   if (t >= a.rows * a.C) return;
   BE2_SPLIT(t, a.C, r, c);
-  const uint s = a.pad0 > 0 ? lf_udiv(r, a.pad0) : 0;
-  a.y[t] += a.v[(ulong)s * a.C + c];
+  const ulong s = a.pad0 > 0 ? lf_udiv64(r, a.pad0) : 0;
+  a.y[t] += a.v[s * a.C + c];
 }
 kernel void be2_scaled_add(LF_ARGS(Be2ScaledAddArgs)) {
   ulong t = LF_INDEX;
@@ -1240,7 +1239,8 @@ kernel void be2_scaled_add(LF_ARGS(Be2ScaledAddArgs)) {
 kernel void be2_repeat(LF_ARGS(Be2RepeatArgs)) {
   ulong t = LF_INDEX;
   if (t >= a.total) return;
-  BE2_SPLIT(t, (uint)a.elems, k, e);
+  const ulong k = a.elems <= 0xffffffffull ? lf_udiv64(t, (uint)a.elems) : t / a.elems;
+  const ulong e = t - k * a.elems;
   (void)k;
   a.dst[t] = a.src[e];
 }

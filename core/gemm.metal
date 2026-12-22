@@ -16,10 +16,19 @@ inline uint lf_udiv(uint a, uint d) {
   else if ((q + 1) * d <= a) ++q;
   return q;
 }
+inline half lf_sat_half(float v) {
+  return (half)(isfinite(v) ? clamp(v, -65504.f, 65504.f) : v);
+}
+inline half2 lf_sat_half2(float2 v) {
+  return half2(select(v, clamp(v, -65504.f, 65504.f), isfinite(v)));
+}
+inline half4 lf_sat_half4(float4 v) {
+  return half4(select(v, clamp(v, -65504.f, 65504.f), isfinite(v)));
+}
 inline float lf_ld(device const float* p, ulong i) { return p[i]; }
 inline float lf_ld(device const half* p, ulong i) { return (float)p[i]; }
 inline void lf_st(device float* p, ulong i, float v) { p[i] = v; }
-inline void lf_st(device half* p, ulong i, float v) { p[i] = (half)v; }
+inline void lf_st(device half* p, ulong i, float v) { p[i] = lf_sat_half(v); }
 
 // Tiles: BM x BN of C a threadgroup (four simdgroups, 2 x 2), BK of k a step. A and B are staged in threadgroup
 // memory in the type the multiply takes (half for f16 inputs, float otherwise), along
@@ -40,8 +49,8 @@ template <> inline void lf_stage8<half, half>(threadgroup half* dst, device cons
   *(threadgroup half4*)(dst + 4) = *(device const half4*)(src + 4);
 }
 template <> inline void lf_stage8<float, half>(threadgroup half* dst, device const float* src) {
-  *(threadgroup half4*)dst = half4(*(device const float4*)src);
-  *(threadgroup half4*)(dst + 4) = half4(*(device const float4*)(src + 4));
+  *(threadgroup half4*)dst = lf_sat_half4(*(device const float4*)src);
+  *(threadgroup half4*)(dst + 4) = lf_sat_half4(*(device const float4*)(src + 4));
 }
 template <> inline void lf_stage8<float, float>(threadgroup float* dst, device const float* src) {
   *(threadgroup float4*)dst = *(device const float4*)src;
@@ -201,8 +210,8 @@ kernel void lf_gemm(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threadgroup_
           _Pragma("clang loop unroll(full)")
           for (int t = 0; t < 2; ++t) {
             float vpa = pa[t] + bpa[t], vga = ga[t] + bga[t], vpb = pb[t] + bpb[t], vgb = gb[t] + bgb[t];
-            oa[t] = (half)(vpa * m / (1.f + exp(-vga)));
-            ob[t] = (half)(vpb * m / (1.f + exp(-vgb)));
+            oa[t] = lf_sat_half(vpa * m / (1.f + exp(-vga)));
+            ob[t] = lf_sat_half(vpb * m / (1.f + exp(-vgb)));
           }
           const int cl0 = (sc + b * 8) / 4;     // (the tile's channel of this block's first: 8 a 32 columns)
           simdgroup_store(ma, Sab + cl0 * SROW + sr + a * 8, SROW, ulong2(0, 0), true);
@@ -398,7 +407,7 @@ kernel void lf_gemm(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threadgroup_
             const float2 uv = inv_row[a] * (pv + sq_row[a] * float2((float)e[0], (float)e[1]) + dq_row[a] * qv) + bv;
             const float2 u2 = simd_shuffle_xor(uv, 1);
             if ((lane & 1) == 0)
-              *(device half2*)(D + (ulong)jr * g.ldd + (col >> 1)) = half2(fast::divide(uv, 1.f + fast::exp(-uv)) * u2);
+              *(device half2*)(D + (ulong)jr * g.ldd + (col >> 1)) = lf_sat_half2(fast::divide(uv, 1.f + fast::exp(-uv)) * u2);
           }
         }
       } else if constexpr (FC % 2 == 0) {
@@ -421,7 +430,7 @@ kernel void lf_gemm(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threadgroup_
             const float2 b1 = *(device const float2*)(qb + g.m + col), b2 = *(device const float2*)(qb + g.m + col + 8);
             const float2 u1 = inv_row[a] * (p1 + sq_row[a] * float2((float)ea[0], (float)ea[1]) + dq_row[a] * q1) + b1;
             const float2 u2 = inv_row[a] * (p2 + sq_row[a] * float2((float)eb[0], (float)eb[1]) + dq_row[a] * q2) + b2;
-            *(device half2*)(D + (ulong)jr * g.ldd + (i >> 1) + sn) = half2(fast::divide(u1, 1.f + fast::exp(-u1)) * u2);
+            *(device half2*)(D + (ulong)jr * g.ldd + (i >> 1) + sn) = lf_sat_half2(fast::divide(u1, 1.f + fast::exp(-u1)) * u2);
           }
         }
       }
@@ -854,11 +863,11 @@ kernel void lf_gemm(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threadgroup_
           const float n0 = ((float)e[0] - m) * inv, n1 = ((float)e[1] - m) * inv;
           const float s0 = lnSc ? lnSc[sc0] : 1.f, s1 = lnSc ? lnSc[sc0 + 1] : 1.f;
           const float o0 = lnOf ? lnOf[sc0] : 0.f, o1 = lnOf ? lnOf[sc0 + 1] : 0.f;
-          *(device half2*)(lnOut + (ulong)jr * g.ldd + ic0) = half2((half)(n0 * s0 + o0), (half)(n1 * s1 + o1));
+          *(device half2*)(lnOut + (ulong)jr * g.ldd + ic0) = lf_sat_half2(float2(n0 * s0 + o0, n1 * s1 + o1));
           if (lnOut2) {
             const float t0 = lnSc2 ? lnSc2[sc0] : 1.f, t1 = lnSc2 ? lnSc2[sc0 + 1] : 1.f;
             const float p0 = lnOf2 ? lnOf2[sc0] : 0.f, p1 = lnOf2 ? lnOf2[sc0 + 1] : 0.f;
-            *(device half2*)(lnOut2 + (ulong)jr * g.ldd + ic0) = half2((half)(n0 * t0 + p0), (half)(n1 * t1 + p1));
+            *(device half2*)(lnOut2 + (ulong)jr * g.ldd + ic0) = lf_sat_half2(float2(n0 * t0 + p0, n1 * t1 + p1));
           }
         }
       }
@@ -1083,7 +1092,7 @@ kernel void lf_gemm_dual(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threadg
           const float n0 = (eg[0] - m) * inv, n1 = (eg[1] - m) * inv;
           const float s0 = lnSc ? lnSc[col0] : 1.f, s1 = lnSc ? lnSc[col0 + 1] : 1.f;
           const float o0 = lnOf ? lnOf[col0] : 0.f, o1 = lnOf ? lnOf[col0 + 1] : 0.f;
-          *(device half2*)(lnOut + (ulong)jr * g.ldd + ic0) = half2((half)(n0 * s0 + o0), (half)(n1 * s1 + o1));
+          *(device half2*)(lnOut + (ulong)jr * g.ldd + ic0) = lf_sat_half2(float2(n0 * s0 + o0, n1 * s1 + o1));
         }
       }
     }

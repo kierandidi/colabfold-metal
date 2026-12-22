@@ -14,27 +14,29 @@ kernel void af2_broadcast_rows(LF_ARGS(BroadcastRowsArgs)) {   // msa[s, i] += r
   if ((a.C & 3) == 0) {
     uint C4 = a.C >> 2;
     if (t >= a.rows * C4) return;
-    uint r = lf_udiv((uint)t, C4), c4 = (uint)t - r * C4, i = r - lf_udiv(r, a.L) * a.L;
-    ((device float4*)a.msa)[t] += ((device const float4*)a.row)[i * C4 + c4];
+    ulong r = lf_udiv64(t, C4); uint c4 = (uint)(t - r * C4), i = (uint)(r - lf_udiv64(r, a.L) * a.L);
+    ((device float4*)a.msa)[t] += ((device const float4*)a.row)[(ulong)i * C4 + c4];
     return;
   }
   if (t >= a.rows * a.C) return;
-  uint r = lf_udiv((uint)t, a.C), c = (uint)t - r * a.C, i = r - lf_udiv(r, a.L) * a.L;
-  a.msa[t] += a.row[i * a.C + c];
+  ulong r = lf_udiv64(t, a.C); uint c = (uint)(t - r * a.C), i = (uint)(r - lf_udiv64(r, a.L) * a.L);
+  a.msa[t] += a.row[(ulong)i * a.C + c];
 }
 kernel void af2_outer_sum(LF_ARGS(OuterSumArgs)) {      // pair = left[i] + right[j] (+ pair, where add)
   ulong t = LF_INDEX;
   if ((a.C & 3) == 0) {
     uint C4 = a.C >> 2;
     if (t >= (ulong)a.L * a.L * C4) return;
-    uint ij = lf_udiv((uint)t, C4), c4 = (uint)t - ij * C4, i = lf_udiv(ij, a.L), j = ij - i * a.L;
-    float4 v = ((device const float4*)a.left)[i * C4 + c4] + ((device const float4*)a.right)[j * C4 + c4];
+    ulong ij = lf_udiv64(t, C4); uint c4 = (uint)(t - ij * C4);
+    ulong i = lf_udiv64(ij, a.L); uint j = (uint)(ij - i * a.L);
+    float4 v = ((device const float4*)a.left)[i * C4 + c4] + ((device const float4*)a.right)[(ulong)j * C4 + c4];
     ((device float4*)a.pair)[t] = a.add ? v + ((device const float4*)a.pair)[t] : v;
     return;
   }
   if (t >= (ulong)a.L * a.L * a.C) return;
-  uint ij = lf_udiv((uint)t, a.C), c = (uint)t - ij * a.C, i = lf_udiv(ij, a.L), j = ij - i * a.L;
-  float v = a.left[i * a.C + c] + a.right[j * a.C + c];
+  ulong ij = lf_udiv64(t, a.C); uint c = (uint)(t - ij * a.C);
+  ulong i = lf_udiv64(ij, a.L); uint j = (uint)(ij - i * a.L);
+  float v = a.left[i * a.C + c] + a.right[(ulong)j * a.C + c];
   a.pair[t] = a.add ? v + a.pair[t] : v;
 }
 // pseudo-beta (CB; CA for glycine) from atom37 positions, then the 15-bin distogram AF2 recycles
@@ -265,15 +267,15 @@ kernel void af2_scale_rows_h(LF_ARGS(ScaleRowsHArgs)) {
   if ((a.C & 3) == 0) {
     uint C4 = a.C >> 2;
     if (t >= a.rows * C4) return;
-    float m = a.mask[lf_udiv((uint)t, C4)];
-    ((device half4*)a.x)[t] = half4(float4(((device const half4*)a.x)[t]) * m);
-    if (a.y) ((device half4*)a.y)[t] = half4(float4(((device const half4*)a.y)[t]) * m);
+    float m = a.mask[lf_udiv64(t, C4)];
+    ((device half4*)a.x)[t] = lf_sat_half4(float4(((device const half4*)a.x)[t]) * m);
+    if (a.y) ((device half4*)a.y)[t] = lf_sat_half4(float4(((device const half4*)a.y)[t]) * m);
     return;
   }
   if (t >= a.rows * a.C) return;
-  float m = a.mask[lf_udiv((uint)t, a.C)];
-  a.x[t] = (half)((float)a.x[t] * m);
-  if (a.y) a.y[t] = (half)((float)a.y[t] * m);
+  float m = a.mask[lf_udiv64(t, a.C)];
+  a.x[t] = lf_sat_half((float)a.x[t] * m);
+  if (a.y) a.y[t] = lf_sat_half((float)a.y[t] * m);
 }
 // norm[i][j] = sum_s mask[s][i] mask[s][j]
 kernel void af2_mask_norm(LF_ARGS(MaskNormArgs)) {
@@ -289,11 +291,10 @@ kernel void af2_opm_permute(LF_ARGS(OpmPermuteArgs)) {
   ulong t = LF_INDEX;
   uint O8 = a.O / 8;
   if (t >= (ulong)a.bi * a.L * a.O * O8) return;
-  // (32-bit division - the host's block keeps t under 2^32 - the 64-bit one held this to ~16 GB/s)
-  uint r = lf_udiv((uint)t, O8), e8 = (uint)t - r * O8;
-  uint r2 = lf_udiv(r, a.O), c = r - r2 * a.O;
-  uint i = lf_udiv(r2, a.L), j = r2 - i * a.L;
-  ((device uint4*)a.X)[t] = ((device const uint4*)a.Pm)[(((ulong)i * a.O + c) * ((ulong)a.L * a.O) + (ulong)j * a.O) / 8 + e8];
+  ulong r = lf_udiv64(t, O8); uint e8 = (uint)(t - r * O8);
+  ulong r2 = lf_udiv64(r, a.O); uint c = (uint)(r - r2 * a.O);
+  ulong i = lf_udiv64(r2, a.L); uint j = (uint)(r2 - i * a.L);
+  ((device uint4*)a.X)[t] = ((device const uint4*)a.Pm)[((i * a.O + c) * ((ulong)a.L * a.O) + (ulong)j * a.O) / 8 + e8];
 }
 // pair[i][j] += (bias + Y) / (1e-3 + norm[i][j]), rows i0.., 4 channels (float4) a thread (one 32-lane simdgroup a pair row)
 kernel void af2_opm_add(LF_ARGS(OpmAddArgs)) {
@@ -418,17 +419,17 @@ kernel void af2_global_gate(LF_ARGS(GlobalGateArgs)) {
   if ((a.W & 3) == 0 && (a.pad & 3) == 0) {
     uint W4 = a.W >> 2, A4 = a.pad ? (a.pad >> 2) : W4;
     if (t >= (ulong)a.S * a.L * W4) return;
-    uint r = lf_udiv((uint)t, W4), w4 = (uint)t - r * W4, i = r - lf_udiv(r, a.L) * a.L;
+    ulong r = lf_udiv64(t, W4); uint w4 = (uint)(t - r * W4), i = (uint)(r - lf_udiv64(r, a.L) * a.L);
     uint a4 = a.pad ? w4 - lf_udiv(w4, A4) * A4 : w4;
     float4 av = ((device const float4*)a.avg)[(ulong)i * A4 + a4];
     float4 gv = ((device const float4*)a.gate)[t];
-    ((device half4*)a.out)[t] = half4(av * (1.f / (1.f + exp(-gv))));
+    ((device half4*)a.out)[t] = lf_sat_half4(av * (1.f / (1.f + exp(-gv))));
     return;
   }
   if (t >= (ulong)a.S * a.L * a.W) return;
-  uint r = lf_udiv((uint)t, a.W), w = (uint)t - r * a.W, i = r - lf_udiv(r, a.L) * a.L;
+  ulong r = lf_udiv64(t, a.W); uint w = (uint)(t - r * a.W), i = (uint)(r - lf_udiv64(r, a.L) * a.L);
   uint aw = a.pad ? w % a.pad : w, astr = a.pad ? a.pad : a.W;
-  a.out[t] = (half)(a.avg[(ulong)i * astr + aw] * lf_sigmoid(a.gate[t]));
+  a.out[t] = lf_sat_half(a.avg[(ulong)i * astr + aw] * lf_sigmoid(a.gate[t]));
 }
 // out[r, w] = v[r, w] * sigmoid(g[r, w]) for single-key (n == 1) attention where vg is [rows, 2 * W]
 kernel void af2_vg_gate(LF_ARGS(VgGateArgs)) {
@@ -436,16 +437,16 @@ kernel void af2_vg_gate(LF_ARGS(VgGateArgs)) {
   if ((a.W & 3) == 0) {
     uint W4 = a.W >> 2;
     if (t >= (ulong)a.rows * W4) return;
-    uint r = lf_udiv((uint)t, W4), w4 = (uint)t - r * W4;
-    device const half4* vg = (device const half4*)(a.vg + (ulong)r * 2 * a.W);
+    ulong r = lf_udiv64(t, W4); uint w4 = (uint)(t - r * W4);
+    device const half4* vg = (device const half4*)(a.vg + r * 2 * a.W);
     float4 v = float4(vg[w4]), g = float4(vg[W4 + w4]);
-    ((device half4*)a.out)[t] = half4(v * (1.f / (1.f + exp(-g))));
+    ((device half4*)a.out)[t] = lf_sat_half4(v * (1.f / (1.f + exp(-g))));
     return;
   }
   if (t >= (ulong)a.rows * a.W) return;
-  uint r = lf_udiv((uint)t, a.W), w = (uint)t - r * a.W;
-  device const half* vg = a.vg + (ulong)r * 2 * a.W;
-  a.out[t] = (half)((float)vg[w] * lf_sigmoid((float)vg[a.W + w]));
+  ulong r = lf_udiv64(t, a.W); uint w = (uint)(t - r * a.W);
+  device const half* vg = a.vg + r * 2 * a.W;
+  a.out[t] = lf_sat_half((float)vg[w] * lf_sigmoid((float)vg[a.W + w]));
 }
 
 // ---------------------------------------------------------------- inference-time dropout (--use-dropout)
@@ -455,7 +456,7 @@ kernel void af2_vg_gate(LF_ARGS(VgGateArgs)) {
 kernel void af2_dropout_draw(LF_ARGS(DropDrawArgs)) {
   const ulong t = LF_INDEX; const uint q = a.stride >> 2;
   if (t >= (ulong)q * a.count) return;
-  const uint blk = (uint)(t / q), i = ((uint)t - blk * q) * 4, LP = a.L * a.pairC;
+  const ulong blk = lf_udiv64(t, q); const uint i = (uint)(t - blk * q) * 4, LP = a.L * a.pairC;
   const uint site = min(i / LP, 4u);
   uint4 ctr = uint4((i - site * LP) / 4, site, blk, a.pass);
   uint2 key = uint2(a.seed, 0xaf200000u + a.stack);
@@ -955,12 +956,14 @@ kernel void af2_symmetrise(LF_ARGS(SymmetriseArgs)) {   // y[i][j] = x[i][j] + x
   if ((a.C & 3) == 0) {
     uint C4 = a.C >> 2;
     if (t >= (ulong)a.L * a.L * C4) return;
-    uint ij = lf_udiv((uint)t, C4), c4 = (uint)t - ij * C4, i = lf_udiv(ij, a.L), j = ij - i * a.L;
+    ulong ij = lf_udiv64(t, C4); uint c4 = (uint)(t - ij * C4);
+    ulong i = lf_udiv64(ij, a.L); uint j = (uint)(ij - i * a.L);
     ((device float4*)a.y)[t] = ((device const float4*)a.x)[t] + ((device const float4*)a.x)[((ulong)j * a.L + i) * C4 + c4];
     return;
   }
   if (t >= (ulong)a.L * a.L * a.C) return;
-  uint ij = lf_udiv((uint)t, a.C), c = (uint)t - ij * a.C, i = lf_udiv(ij, a.L), j = ij - i * a.L;
+  ulong ij = lf_udiv64(t, a.C); uint c = (uint)(t - ij * a.C);
+  ulong i = lf_udiv64(ij, a.L); uint j = (uint)(ij - i * a.L);
   a.y[t] = a.x[t] + a.x[((ulong)j * a.L + i) * a.C + c];
 }
 kernel void af2_contact8(LF_ARGS(Contact8Args)) {
