@@ -160,7 +160,9 @@ kernel void af3_relenc(LF_ARGS(RelEncArgs)) {
     uint ij = lf_udiv((uint)t, C4), c4 = (uint)t - ij * C4, i = lf_udiv(ij, a.n), j = ij - i * a.n;
     const int maxIdx = 32, maxChain = 2, positionBins = 2 * maxIdx + 2;
     bool sameChain = a.r.asym[i] == a.r.asym[j], sameEntity = a.r.ent[i] == a.r.ent[j];
-    int c0 = sameChain ? clamp(a.r.ri[i] - a.r.ri[j] + maxIdx, 0, 2 * maxIdx) : 2 * maxIdx + 1;
+    int dRes = a.r.ri[i] - a.r.ri[j];
+    if (sameChain && a.r.cyc) { float p = a.r.cyc[j]; if (p > 0.f) dRes = (int)rint((float)dRes - p * rint((float)dRes / p)); }
+    int c0 = sameChain ? clamp(dRes + maxIdx, 0, 2 * maxIdx) : 2 * maxIdx + 1;
     bool sameResidue = sameChain && a.r.ri[i] == a.r.ri[j];
     int c1 = positionBins + (sameResidue ? clamp(a.r.ti[i] - a.r.ti[j] + maxIdx, 0, 2 * maxIdx) : 2 * maxIdx + 1);
     int c3 = positionBins * 2 + 1 + (sameEntity ? clamp(a.r.sym[i] - a.r.sym[j] + maxChain, 0, 2 * maxChain) : 2 * maxChain + 1);
@@ -174,7 +176,9 @@ kernel void af3_relenc(LF_ARGS(RelEncArgs)) {
   uint ij = lf_udiv((uint)t, a.C), c = (uint)t - ij * a.C, i = lf_udiv(ij, a.n), j = ij - i * a.n;
   const int maxIdx = 32, maxChain = 2, positionBins = 2 * maxIdx + 2;
   bool sameChain = a.r.asym[i] == a.r.asym[j], sameEntity = a.r.ent[i] == a.r.ent[j];
-  int c0 = sameChain ? clamp(a.r.ri[i] - a.r.ri[j] + maxIdx, 0, 2 * maxIdx) : 2 * maxIdx + 1;
+  int dRes = a.r.ri[i] - a.r.ri[j];
+  if (sameChain && a.r.cyc) { float p = a.r.cyc[j]; if (p > 0.f) dRes = (int)rint((float)dRes - p * rint((float)dRes / p)); }
+  int c0 = sameChain ? clamp(dRes + maxIdx, 0, 2 * maxIdx) : 2 * maxIdx + 1;
   bool sameResidue = sameChain && a.r.ri[i] == a.r.ri[j];
   int c1 = positionBins + (sameResidue ? clamp(a.r.ti[i] - a.r.ti[j] + maxIdx, 0, 2 * maxIdx) : 2 * maxIdx + 1);
   int c3 = positionBins * 2 + 1 + (sameEntity ? clamp(a.r.sym[i] - a.r.sym[j] + maxChain, 0, 2 * maxChain) : 2 * maxChain + 1);
@@ -1410,15 +1414,18 @@ kernel void af3_aggregate(constant AggregateArgs& a [[buffer(0)]], uint3 tg [[th
   }
 }
 kernel void af3_target_feat(LF_ARGS(TargetFeatArgs)) {
-  const uint width = 31 * 2 + 1 + 384;
+  const uint width = 31 * 2 + 1 + 384 + (a.dn ? 2u : 0u);
   ulong t = LF_INDEX;
   if (t >= (ulong)a.tokens * width) return;
   uint token = lf_udiv((uint)t, width), c = (uint)t - token * width;
+  const bool dna = a.dn && a.isDna && a.isDna[token] != 0;
   float v;
-  if (c < 31) v = a.aatype[token] == (int)c ? 1.f : 0.f;
-  else if (c < 62) v = a.profile[token * 31 + (c - 31)];
+  if (c < 31) v = (a.aatype[token] == (int)c && !(dna && c == 30)) ? 1.f : 0.f;
+  else if (c < 62) v = (dna && c == 61) ? 0.f : a.profile[token * 31 + (c - 31)];
   else if (c == 62) v = a.delMean[token];
-  else v = a.atom[(ulong)token * 384 + (c - 63)];
+  else if (c < 447) v = a.atom[(ulong)token * 384 + (c - 63)];
+  else if (c == 447) v = (dna && a.aatype[token] == 30) ? 1.f : 0.f;
+  else v = dna ? a.profile[token * 31 + 30] : 0.f;
   a.out[t] = v;
 }
 kernel void af3_target_feat_sum(LF_ARGS(TargetFeatSumArgs)) {
@@ -1434,6 +1441,10 @@ kernel void af3_target_feat_sum(LF_ARGS(TargetFeatSumArgs)) {
   if (a.dnRes && a.isDna && a.isDna[token] != 0) v += (aa == 30 ? a.dnRes[c] : 0.f) + a.profile[token * 31 + 30] * a.dnProf[c];
   int mol = a.isLigand && a.isLigand[token] ? 3 : a.isRna && a.isRna[token] ? 2 : a.isDna && a.isDna[token] ? 1 : 0;
   v += a.wMol[mol * a.C + c];
+  if (a.cyclicPeriod && a.wCyclic) {
+    float cyc = a.cyclicPeriod[token];
+    if (cyc > 0.f) v += min(cyc, 1.f) * a.wCyclic[c];
+  }
   v += a.wMethod[1 * a.C + c];                  // x-ray diffraction, the default method
   v += a.wMod[(a.isModified && a.isModified[token] ? 1 : 0) * a.C + c];
   a.tf[t] += v;
@@ -1450,7 +1461,9 @@ kernel void af3_pair_features(LF_ARGS(PairFeatArgs)) {
   if (c < a.Czt) { a.out[t] = a.trunkPair[ij * a.Czt + c]; return; }
   int k = (int)c - (int)a.Czt;
   bool sameChain = a.r.asym[i] == a.r.asym[j], sameEntity = a.r.ent[i] == a.r.ent[j];
-  int c0 = sameChain ? clamp(a.r.ri[i] - a.r.ri[j] + maxIdx, 0, 2 * maxIdx) : 2 * maxIdx + 1;
+  int dRes = a.r.ri[i] - a.r.ri[j];
+  if (sameChain && a.r.cyc) { float p = a.r.cyc[j]; if (p > 0.f) dRes = (int)rint((float)dRes - p * rint((float)dRes / p)); }
+  int c0 = sameChain ? clamp(dRes + maxIdx, 0, 2 * maxIdx) : 2 * maxIdx + 1;
   bool sameResidue = sameChain && a.r.ri[i] == a.r.ri[j];
   int c1 = positionBins + (sameResidue ? clamp(a.r.ti[i] - a.r.ti[j] + maxIdx, 0, 2 * maxIdx) : 2 * maxIdx + 1);
   int c2 = positionBins * 2;
@@ -1458,11 +1471,14 @@ kernel void af3_pair_features(LF_ARGS(PairFeatArgs)) {
   a.out[t] = (k == c0 || k == c1 || k == c3 || (k == c2 && sameEntity)) ? 1.f : 0.f;
 }
 kernel void af3_concat_pad(LF_ARGS(ConcatPadArgs)) {
-  uint w = a.wa + a.wb + (a.p0 >= 0) + (a.p1 >= 0);
+  uint w = a.wa + a.wb + (a.p0 >= 0) + (a.p1 >= 0) - a.tail;
   ulong t = LF_INDEX;
   if (t >= (ulong)a.rows * w) return;
   uint r = lf_udiv((uint)t, w); int c = (int)((uint)t - r * w);
-  if (c == a.p0 || c == a.p1) { a.out[t] = 0.f; return; }
+  if (c == a.p0 || c == a.p1) {
+    a.out[t] = a.tail ? a.b[(ulong)r * a.wb + a.wb - a.tail + (c == a.p1 ? 1u : 0u)] : 0.f;
+    return;
+  }
   int src = c - (a.p0 >= 0 && c > a.p0) - (a.p1 >= 0 && c > a.p1);
   a.out[t] = src < (int)a.wa ? a.a[(ulong)r * a.wa + src] : a.b[(ulong)r * a.wb + (src - a.wa)];
 }

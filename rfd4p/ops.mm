@@ -57,9 +57,8 @@ void swiglu(const float* h, float* g, size_t rows, int I) {
   run1d("rfd4p_swiglu", rows * (size_t)I, a);
 }
 
-void transition(const float* x, float* y, size_t rows, int dim, int expansion, const std::string& prefix, float* hid,
+void transition(const float* x, float* y, size_t rows, int dim, int inner, const std::string& prefix, float* hid,
                 float* gated) {
-  const int inner = dim * expansion;
   lin(x, prefix + ".swish_linear.0.weight", hid, rows, dim, 2 * inner, opt(prefix + ".swish_linear.0.bias"));
   swiglu(hid, gated, rows, inner);
   lin(gated, prefix + ".linear_out.weight", y, rows, inner, dim, opt(prefix + ".linear_out.bias"));
@@ -131,9 +130,8 @@ void linHF(const half* X, const std::string& w, float* Y, size_t rows, int in, i
   gemm(g);
 }
 
-void transitionH(const half* x, half* y, size_t rows, int dim, int expansion, const std::string& prefix, half* hid,
+void transitionH(const half* x, half* y, size_t rows, int dim, int inner, const std::string& prefix, half* hid,
                  half* gated) {
-  const int inner = dim * expansion;
   linH(x, prefix + ".swish_linear.0.weight", hid, rows, dim, 2 * inner, opt(prefix + ".swish_linear.0.bias"));
   RfdSwigluHArgs a{};
   a.h = hid; a.g = gated; a.rows = rows; a.I = (uint)inner;

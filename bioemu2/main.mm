@@ -15,6 +15,7 @@
 // residual is that stage's alone and a bug cannot hide behind, or be blamed on, an upstream one.
 #include "bioemu2.h"
 #include "standalone_api.h"
+#include "structure.h"
 #include "weights_dir.h"   // --weights=, and its old names rewritten
 #include <chrono>
 #include <cmath>
@@ -28,7 +29,7 @@ namespace {
 double ms(double t0) { return (now() - t0) * 1e3; }
 
 struct Opts { std::string dir, oracle, out = "fold.pdb", frames, sampler = "edm", potentials; uint64_t seed = 0;
-              int samples = 5, steps = 200, passes = 4;
+              int samples = 5, steps = 200, passes = 4, resamplingGroupSize = 0;
               bool defaults = false, samplesGiven = false, seedGiven = false;   // --defaults: the vendor CLI's 8 samples where unset
               double stepScale = -1; bool profile = false; };
 
@@ -196,9 +197,18 @@ int foldInput(const Opts& given) {
     ss.stepScale = o.stepScale > 0 ? o.stepScale : equilibrium || chain ? 1.0 : 1.5;
     std::vector<std::vector<float>> out;
     if (o.sampler != "edm") {
-      if (chain) { fprintf(stderr, "Error: BioEmu2 propagation runs unsteered here; use the edm sampler to propagate\n"); return 1; }
+      if (chain > 1 && (o.sampler == "edm_fk" || o.sampler == "edm_fkc")) {
+        fprintf(stderr, "Error: BioEmu2 multi-step propagation does not support resampling samplers (%s); use edm or edm_gd\n", o.sampler.c_str());
+        return 1;
+      }
       try {
-        out = steeredFold(d, ss, o.sampler, o.potentials, o.seed, o.samples);
+        if (chain) {
+          std::vector<float> x0(M.hostF("x0"), M.hostF("x0") + (size_t)N * 3);
+          auto frames = propagateSteered(d, ss, o.sampler, o.potentials, o.seed, o.samples, chain, x0, o.resamplingGroupSize);
+          for (auto& tr : frames) for (auto& f : tr) out.push_back(std::move(f));
+        } else {
+          out = steeredFold(d, ss, o.sampler, o.potentials, o.seed, o.samples, o.resamplingGroupSize);
+        }
       } catch (const std::exception& e) {
         fprintf(stderr, "Error: %s\n", e.what());
         return 1;
@@ -238,9 +248,10 @@ int foldInput(const Opts& given) {
     memReport("sampler");
     printf("sampler %.1f ms (%d sample(s), %d steps)\n", ms(t0), (int)out.size(), ss.steps);
     if (o.profile) profileReport("sampler", 2000);
-    const std::string stem = o.out.size() > 4 && o.out.substr(o.out.size() - 4) == ".pdb" ? o.out.substr(0, o.out.size() - 4) : o.out;
+    const std::string stem = structureStem(o.out);
+    const char* ext = cifPath(o.out) ? ".cif" : ".pdb";
     for (size_t k = 0; k < out.size(); ++k)
-      writePdb(o.dir + "/pdb.template", k == 0 ? o.out : stem + "_sample-" + std::to_string(k) + ".pdb", out[k]);
+      writeStructure(o.dir, k == 0 ? o.out : stem + "_sample-" + std::to_string(k) + ext, out[k]);
     writeConfidences(o.dir, o.out, T, contacts);
     printf("-> %s%s\n", o.out.c_str(), out.size() > 1 ? (" (+" + std::to_string(out.size() - 1) + " more samples)").c_str() : "");
   }
@@ -258,6 +269,9 @@ int flagInto(const std::string& f, Opts& o) {
   else if (!f.compare(0, 9, "--passes=")) { if (!parseStrictInt("--passes", f.c_str() + 9, 1, 1000, o.passes)) return -1; }
   else if (!f.compare(0, 10, "--sampler=")) o.sampler = f.substr(10);
   else if (!f.compare(0, 13, "--potentials=")) o.potentials = f.substr(13);
+  else if (!f.compare(0, 24, "--resampling-group-size=")) {
+    if (!parseStrictInt("--resampling-group-size", f.c_str() + 24, 1, 100000, o.resamplingGroupSize)) return -1;
+  }
   else if (!f.compare(0, 9, "--frames=")) o.frames = f.substr(9);
   else return 0;
   return 1;
@@ -267,9 +281,16 @@ int flagInto(const std::string& f, Opts& o) {
 // and 4 passes are this port's already; cpp/featurise/run_defaults.h and cuda's bioemu2 likewise)
 bool samplerRefused(Opts& o) {
   if (o.defaults && !o.samplesGiven) o.samples = 8;
-  if (o.sampler == "edm" || o.sampler == "edm_gd" || o.sampler == "edm_fk" || o.sampler == "edm_fkc") return false;
-  fprintf(stderr, "Error: BioEmu2 sampler %s: edm, edm_gd, edm_fk or edm_fkc\n", o.sampler.c_str());
-  return true;
+  if (o.sampler != "edm" && o.sampler != "edm_gd" && o.sampler != "edm_fk" && o.sampler != "edm_fkc") {
+    fprintf(stderr, "Error: BioEmu2 sampler %s: edm, edm_gd, edm_fk or edm_fkc\n", o.sampler.c_str());
+    return true;
+  }
+  if (o.resamplingGroupSize > 0 && o.samples > 0 && (o.sampler == "edm_fk" || o.sampler == "edm_fkc") &&
+      o.samples % o.resamplingGroupSize != 0) {
+    fprintf(stderr, "Error: --resampling-group-size=%d must divide --samples=%d\n", o.resamplingGroupSize, o.samples);
+    return true;
+  }
+  return false;
 }
 
 }  // namespace

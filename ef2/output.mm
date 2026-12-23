@@ -28,6 +28,54 @@ void writePdb(const std::string& templatePath, const std::string& out, const std
   fclose(f);
 }
 
+// Use full chain and component identities for mmCIF; PDB keeps its legacy layout.
+void writeStructure(const std::string& dir, const std::string& out, const std::vector<float>& x,
+                    const std::vector<float>& bfactor, int tokens) {
+  if (!cifPath(out)) {
+    writePdb(dir + "/pdb.template", out, x, &bfactor);
+    return;
+  }
+  const std::string tpl = dir + "/pdb.template";
+  std::ifstream in(tpl);
+  if (!in) die("no %s (the featuriser writes it)", tpl.c_str());
+  std::vector<float> slots;
+  auto atoms = pdbAtoms(in, &slots);
+  const int nAtoms = (int)(x.size() / 3);
+  const int* a2t = M.hostI("atom_to_token");
+  const int* asym = M.hostI("asym_id");
+  const int* mol = M.has("mol_type") ? M.hostI("mol_type") : nullptr;
+  int firstAsym = 0;
+  if (tokens > 0) {
+    firstAsym = asym[0];
+    for (int t = 1; t < tokens; ++t) if (asym[t] < firstAsym) firstAsym = asym[t];
+  }
+  std::ifstream cf(dir + "/components.txt");
+  std::map<int, std::string> components;
+  for (int from, count; cf >> from >> count;) {
+    std::string code;
+    cf >> code;
+    for (int k = 0; k < count; ++k) components[from + k] = code;
+  }
+  for (size_t i = 0; i < atoms.size(); ++i) {
+    auto& a = atoms[i];
+    const long slot = std::lround(slots[i * 3]) * 1000L + std::lround(slots[i * 3 + 1]);
+    if (slot < 0 || slot >= nAtoms || (size_t)slot >= bfactor.size())
+      die("pdb.template atom index %ld out of range for %d atoms", slot, nAtoms);
+    a.slot = (size_t)slot;
+    const int token = a2t[a.slot];
+    if (token < 0 || token >= tokens)
+      die("pdb.template atom %zu maps to token %d out of range for %d tokens", a.slot, token, tokens);
+    a.chain = chainLabel(asym[token] - firstAsym + 1);
+    a.molecule = mol ? mol[token] + 1 : 0;
+    if (auto it = components.find(token); it != components.end()) a.comp = it->second;
+  }
+  try {
+    writeCif(out, x, bfactor.data(), atoms, pdbLinks(tpl));
+  } catch (const std::exception& e) {
+    die("Error: %s", e.what());
+  }
+}
+
 // a square matrix as the confidence files write it: rows "[a, b, ...]" joined by ",\n  ", two decimals
 static void appendMatrix2(std::string& j, const float* m, int L) {
   j.reserve(j.size() + (size_t)L * L * 7 + 16);

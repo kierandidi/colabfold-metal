@@ -54,13 +54,13 @@ void checkDecoderDims() {
   DD_.layers = layers;
   const int trans2 = dim("transformer_layers.0.transition.transition.swish_linear.0.weight", 0);
   if (DD_.D <= 0 || DD_.H <= 0 || DD_.D % DD_.H != 0 || DD_.C <= 0 || DD_.feat <= 0 || DD_.types <= 0 ||
-      DD_.latent <= 0 || DD_.layers <= 0 || trans2 <= 0 || trans2 % (2 * DD_.D) != 0)
+      DD_.latent <= 0 || DD_.layers <= 0 || trans2 <= 0 || trans2 % 2 != 0)
     die("rfd4p decoder: invalid tensor dimensions D=%d C=%d H=%d feat=%d types=%d latent=%d layers=%d",
         DD_.D, DD_.C, DD_.H, DD_.feat, DD_.types, DD_.latent, DD_.layers);
-  DD_.transExp = trans2 / (2 * DD_.D);
+  DD_.transInner = trans2 / 2;
+  DD_.transExp = DD_.transInner / DD_.D;
   DD_.ln = DD_.cfgNormSet ? DD_.cfgLn
-                          : (M.has("w/autoencoder.decoder.transformer_layers.0.mhba.mha.node_norm.bias") ||
-                             M.has("w/autoencoder.decoder.logit_linear.0.bias"));
+                          : M.has("w/autoencoder.decoder.transformer_layers.0.mhba.mha.node_norm.bias");
 }
 
 void decoderFeatures(const float* caNm, const float* zLatent, const int* tokenType, const int* seq, const float* pad,
@@ -96,7 +96,7 @@ void decoderFeatures(const float* caNm, const float* zLatent, const int* tokenTy
 }
 
 void aeLayer(const std::string& prefix, const AeDims& ad, int layer, float* s, const float* c, size_t rows) {
-  const int D = ad.D, H = ad.H, dimHead = ad.D / ad.H, C = ad.C, exp = ad.transExp;
+  const int D = ad.D, H = ad.H, dimHead = ad.D / ad.H, C = ad.C;
   const bool ln = ad.ln;
   const std::string L = prefix + "transformer_layers." + std::to_string(layer) + ".";
   const std::string MHA = L + "mhba.mha.";
@@ -113,7 +113,11 @@ void aeLayer(const std::string& prefix, const AeDims& ad, int layer, float* s, c
   lin(nodeN, MHA + "to_qkv.weight", qkv, rows, D, 3 * D, opt(MHA + "to_qkv.bias"));
   float* q = scratch<float>("dl.q", rows * D);
   float* k = scratch<float>("dl.k", rows * D);
-  if (ln) {
+  const bool hasQkln = M.has("w/" + MHA + "q_layer_norm.weight") && M.has("w/" + MHA + "k_layer_norm.weight");
+  if (!hasQkln) {
+    copy2d(q, (size_t)D * 4, qkv, (size_t)3 * D * 4, (size_t)D * 4, rows);
+    copy2d(k, (size_t)D * 4, qkv + D, (size_t)3 * D * 4, (size_t)D * 4, rows);
+  } else if (ln) {
     layerNorm(qkv, q, rows, D, M.f("w/" + MHA + "q_layer_norm.weight"), opt(MHA + "q_layer_norm.bias"), 1e-5f, 3 * D, D);
     layerNorm(qkv + D, k, rows, D, M.f("w/" + MHA + "k_layer_norm.weight"), opt(MHA + "k_layer_norm.bias"), 1e-5f, 3 * D, D);
   } else {
@@ -140,10 +144,14 @@ void aeLayer(const std::string& prefix, const AeDims& ad, int layer, float* s, c
   scaleAdd(s, attnOut, c, L + "mhba.scale_output", rows, D, C);
 
   adalnRows(s, c, L + "transition.adaln", xa, rows, D, C, ln);
-  float* hid = scratch<float>("dl.hid", rows * 2 * exp * D);
-  float* gated = scratch<float>("dl.gated", rows * exp * D);
+  const std::string TR = L + "transition.transition";
+  const int inner = M.has("w/" + TR + ".linear_out.weight")
+                        ? (int)M.dim("w/" + TR + ".linear_out.weight", 1)
+                        : (ad.transInner > 0 ? ad.transInner : ad.transExp * D);
+  float* hid = scratch<float>("dl.hid", rows * 2 * (size_t)inner);
+  float* gated = scratch<float>("dl.gated", rows * (size_t)inner);
   float* tr = scratch<float>("dl.tr", rows * D);
-  transition(xa, tr, rows, D, exp, L + "transition.transition", hid, gated);
+  transition(xa, tr, rows, D, inner, TR, hid, gated);
   scaleAdd(s, tr, c, L + "transition.scale_output", rows, D, C);
 }
 
@@ -169,7 +177,8 @@ void decode(const float* feats, const int* attnIdx, int na, float* sOut, float* 
   const Head hs[] = {{"logit_linear", logits, DD_.types}, {"struct_linear", coors, 111},
                      {"atom_presence_linear", presence, 37}};
   for (const Head& h : hs) {
-    normRows(s, hn, na, D, M.f("w/" + P + h.name + ".0.weight"), opt(P + h.name + ".0.bias"), DD_.ln);
+    // Stock DecoderTransformer heads always use nn.LayerNorm regardless of block norm_type.
+    layerNorm(s, hn, na, D, M.f("w/" + P + h.name + ".0.weight"), opt(P + h.name + ".0.bias"));
     lin(hn, P + std::string(h.name) + ".1.weight", h.out, na, D, h.width, opt(P + h.name + ".1.bias"));
   }
 }

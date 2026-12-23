@@ -35,7 +35,7 @@ struct DropAddArgs { DP(float) x; CP(float) u; CP(uchar) keep; u64 n; uint LC, C
 struct DropAddHArgs { DP(half) x; CP(half) u; CP(uchar) keep; u64 n; uint LC, C, ending; float scale; };
 
 // ---------------------------------------------------------------- templates
-struct TmplPairArgs { CP(int) aatype; CP(float) pos; CP(float) mask; CP(float) w0; CP(float) w1; CP(float) w2; CP(float) w3;
+struct TmplPairArgs { CP(int) aatype; CP(float) pos; CP(float) mask; CP(int) asym; CP(float) w0; CP(float) w1; CP(float) w2; CP(float) w3;
                       CP(float) w4; CP(float) w5; CP(float) w6; CP(float) w7; CP(float) bsum; DP(float) act; uint L, C; };
 struct TmplPairMonoArgs { CP(int) aatype; CP(float) pos; CP(float) mask; CP(float) w; CP(float) b; DP(float) act; uint L, C; };
 struct ReluScaleArgs { CP(float) x; DP(half) y; u64 n; float s; uint pad; };

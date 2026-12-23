@@ -784,7 +784,7 @@ int main(int argc, char** argv) {
   const float* pairCondF = nullptr;
   if (D_.P > 0) {
     pairF = requireInput("in/pair", nn * (size_t)D_.pairDim);
-    pairCondF = requireInput("in/pairCond", (size_t)D_.pairCondDim);
+    if (D_.hasPairCond) pairCondF = requireInput("in/pairCond", (size_t)D_.pairCondDim);
   }
 
   // the attended tokens, as indices: `attn = padding_mask & ~is_in_context_conditioning`, which the input dir

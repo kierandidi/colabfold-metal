@@ -33,12 +33,20 @@ struct Dims {
   int types = 147;      // sequence_readout out
   bool hasSeqReadout = true;
   bool hasInsertion = true;
-  int transExp = 4;     // token transition SwiGLU expansion
-  int condExp = 2;      // cond transition SwiGLU expansion
+  bool hasTriMult = false;
+  bool hasRecycle = true;
+  bool hasPairCond = true;
+  bool useQkln = true;
+  int transExp = 4;     // token transition SwiGLU expansion (legacy summary)
+  int condExp = 2;      // cond transition SwiGLU expansion (legacy summary)
+  int transInner = 0;   // token transition SwiGLU inner dim (derived from weights)
+  int condInner = 0;    // cond transition SwiGLU inner dim (derived from weights)
   bool ln = false;      // false: RMSNorm, true: LayerNorm
   uint32_t triGate = 0; // 0: sigmoid, 1: silu
-  uint32_t pairWriteMode = 0; // 0: hadamard, 1: outer sum
+  uint32_t pairWriteMode = 1; // 0: hadamard, 1: outer sum (stock default)
   int cfgHeads = 0;     // optional trunk nheads from config.json
+  int cfgBbParam = 0;   // optional bb_ca output_parameterization (0: v, 1: x_1)
+  int cfgLlParam = 0;   // optional local_latents output_parameterization (0: v, 1: x_1)
   std::vector<uint8_t> hasPairUpdate;
   int seqDim = 0;       // the sequence features' width (897 at this checkpoint)
   int condDim = 0;      // 609
@@ -91,8 +99,8 @@ void normRows(const float* x, float* y, size_t rows, int C, const float* w, cons
 void normRowsH(const float* x, half* yh, size_t rows, int C, const float* w, const float* b, bool ln, float eps = 1e-5f);
 // g[r][i] = silu(h[r][I + i]) * h[r][i], from the one [rows][2I] product `swish_linear.0` makes
 void swiglu(const float* h, float* g, size_t rows, int I);
-// one SwiGLU transition (`transition_c_1`, `transition_c_2`): dimInner = dim * expansion, no bias, no mask
-void transition(const float* x, float* y, size_t rows, int dim, int expansion, const std::string& prefix, float* hid, float* gated);
+// one SwiGLU transition (`transition_c_1`, `transition_c_2`): inner read from linear_out.weight when available, no bias
+void transition(const float* x, float* y, size_t rows, int dim, int inner, const std::string& prefix, float* hid, float* gated);
 // AdaptiveLayerNorm against a conditioning row per row: y = RMS(x) * sigmoid(gamma) + beta, where gamma and beta
 // are that layer's projections of RMSNorm(cond, norm_cond.weight) - `prefix` is the adaLN's (e.g. "....mhba.adaln")
 void adalnRows(const float* x, const float* cond, const std::string& prefix, float* y, size_t rows, int dim,
@@ -109,7 +117,7 @@ int condStride(int layers, int dim);
 void adalnPre(const float* x, const float* gb, int layer, int which, int layers, float* y, size_t rows, int dim,
               half* yh = nullptr, bool ln = false);
 // one SwiGLU transition with half operands throughout (`--f16`): the product, the gate and the projection
-void transitionH(const half* x, half* y, size_t rows, int dim, int expansion, const std::string& prefix, half* hid,
+void transitionH(const half* x, half* y, size_t rows, int dim, int inner, const std::string& prefix, half* hid,
                  half* gated);
 // x += y * sigmoid(scale_output's gamma of `cond`) - AdaptiveOutputScale and the block's residual
 void scaleAdd(float* x, const float* y, const float* cond, const std::string& prefix, size_t rows, int dim,
@@ -130,13 +138,16 @@ struct Z {
   bool any() const { return f != nullptr || h != nullptr; }
 };
 struct AeDims {
-  int layers = 12, D = 768, C = 128, H = 12, feat = 0, types = 147, latent = 32, transExp = 4;
+  int layers = 12, D = 768, C = 128, H = 12, feat = 0, types = 147, latent = 32, transExp = 4, transInner = 0;
   bool ln = true;
   int cfgHeads = 0;     // optional nheads from config.json
   bool cfgNormSet = false;
   bool cfgLn = true;
 };
-struct DecDims : AeDims { DecDims() { feat = 214; } };
+struct DecDims : AeDims {
+  bool absCoors = true; // stock DecoderTransformer default: absolute coordinates in nm
+  DecDims() { feat = 214; }
+};
 extern DecDims DD_;
 void checkDecoderDims();
 // the decoder's input features [n][DD_.feat] (ca_coors_nm, z_latent_seq, the token-type embedding, the C_SEQ
@@ -187,7 +198,7 @@ void tokenLayer(int layer, float* s, Z z, const float* c, const half* cH = nullp
 // triangle multiplications, and the pair transition - each with a residual
 void pairUpdate(int layer, const float* s, Z z);
 void pairUpdateAt(const std::string& prefix, int layer, const float* s, Z z, int n, int D, int P, int T,
-                  uint32_t pairWriteMode = 0, uint32_t triGate = 0);
+                  uint32_t pairWriteMode = 1, uint32_t triGate = 0, bool hasTriMult = true);
 // the finished trunk's outputs: the alpha carbons (3), the local latents (32), the sequence logits (147), and the
 // insertion logits (n x n, or null for none)
 void heads(const float* s, float* bbCa, float* localLatents, float* logits, float* insertion);
@@ -205,6 +216,7 @@ void trunkForward(const float* seqF, const float* cond0, const float* cond1, con
 struct Modality {
   std::vector<double> ts, gt;      // nsteps + 1 times, nsteps noise levels
   int mode = 0;                    // 0 vf_tsr, 1 vf, 2 sc
+  int outputParam = 0;             // 0 v (velocity), 1 x_1 (clean target)
   double tsrK = 1, tsrSigma = 1, scn = 1, odeLim = 1, odeBelow = 0;
   bool center = false;
 };

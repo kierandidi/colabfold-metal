@@ -15,7 +15,15 @@ static const size_t CHUNK = (size_t)16 << 20;      // elements of a chunked pair
 static int round8(int n) { return (n + 7) / 8 * 8; }
 static RelIdx relIdx() {
   return {M.i("batch.features.residueIndex"), M.i("batch.features.tokenIndex"), M.i("batch.features.asymId"),
-          M.i("batch.features.entityId"), M.i("batch.features.symId")};
+          M.i("batch.features.entityId"), M.i("batch.features.symId"), boltz2CyclicPeriod()};
+}
+static const void* zeroedDtX = nullptr;
+static size_t zeroedDtRows = 0, zeroedDtProws = 0;
+static const half* zeroedDnSn = nullptr;
+static size_t zeroedDnN = 0, zeroedDnPn = 0;
+void resetDiffusionState() {
+  zeroedDtX = nullptr; zeroedDtRows = 0; zeroedDtProws = 0;
+  zeroedDnSn = nullptr; zeroedDnN = 0; zeroedDnPn = 0;
 }
 // the conditioning's plain transition: LN (scale, offset), SwiGLU, the projection added
 static void plainTransition(float* x, size_t rows, int C, const std::string& P, size_t padRows = 0) {
@@ -109,7 +117,7 @@ static void prepareConditioning(const float* trunkSingle, const float* trunkPair
         lin(tln, P + ".zTrunkProjection", tproj, r, Czt, Cz);
         first = tproj; firstWidth = Cz;
       }
-      run1d("af3_concat_pad", r * width, ConcatPadArgs{first, relProj, f2, (uint)r, (uint)firstWidth, (uint)Cz, -1, -1, 0});
+      run1d("af3_concat_pad", r * width, ConcatPadArgs{first, relProj, f2, (uint)r, (uint)firstWidth, (uint)Cz, -1, -1, 0, 0});
     }
     ln(f2, f2n, r, width, P + ".pairCondInitialNormScale", P + ".pairCondInitialNormOffset");
     lin(f2n, P + ".pairCondInitialProjection", D.pairCond + p0 * Cz, r, width, Cz);
@@ -119,14 +127,18 @@ static void prepareConditioning(const float* trunkSingle, const float* trunkPair
     ln(D.pairCond, D.pairCond, pairs, Cz, P + ".pairCondFinalNormScale", P + ".pairCondFinalNormOffset");
   }
   // [trunk single | target_feat]; the openfold3 lineage pads two always-zero columns (unknown DNA, after the restype
-  // and profile blocks) - free before a linear, not before this LayerNorm
+  // and profile blocks) - free before a linear, not before this LayerNorm. Under targetDnClass target_feat carries
+  // those two itself at its end (columns 447, 448), and they fill the pads.
   bool pad = flag("trunk.dialect.padSingleCondUnknownDna");
-  int sw = Cst + F + (pad ? 2 : 0);
+  bool dn = flag("trunk.dialect.targetDnClass") || F == 449;
+  if (dn && (!pad || F != 449))
+    die("single conditioning: a DNA-unknown target_feat is 449 wide into two padded columns, not %d%s", F, pad ? "" : " unpadded");
+  int sw = Cst + F + (pad && !dn ? 2 : 0);
   if (lenW(P + ".singleCondInitialNormScale") != (size_t)sw) die("single conditioning: the LayerNorm is %zu wide, the features %d",
                                                                   lenW(P + ".singleCondInitialNormScale"), sw);
   float* f1 = scratch<float>("dc.f1", (size_t)n * sw);
   run1d("af3_concat_pad", (size_t)n * sw, ConcatPadArgs{trunkSingle, targetFeat, f1, (uint)n, (uint)Cst, (uint)F,
-                                                        pad ? Cst + 31 : -1, pad ? Cst + 63 : -1, 0});
+                                                        pad ? Cst + 31 : -1, pad ? Cst + 63 : -1, dn ? 2u : 0u, 0});
   half* f1n = scratch<half>("dc.f1n", (size_t)n * sw);
   ln(f1, f1n, n, sw, P + ".singleCondInitialNormScale", P + ".singleCondInitialNormOffset");
   D.singleBase = scratch<float>("dc.singleBase", (size_t)n * Cs);
@@ -354,12 +366,11 @@ static void transformer(float* act, const float* gNorm, const float* gRaw, bool 
   int I = C * factor;
   half* gated = scratch<half>("dt.gated", prows * I);
   float* proj = scratch<float>("dt.proj", prows * C);
-  static const void* zeroed = nullptr; static size_t zeroedRows = 0;
-  if (prows != rows && (zeroed != x || zeroedRows != prows)) {
+  if (prows != rows && (zeroedDtX != x || zeroedDtRows != rows || zeroedDtProws != prows)) {
     fill(x + rows * C, 0, (prows - rows) * C * 2);
     fill(o + rows * Wd, 0, (prows - rows) * Wd * 2);
     fill(tn + rows * C, 0, (prows - rows) * C * 2);
-    zeroed = x; zeroedRows = prows;
+    zeroedDtX = x; zeroedDtRows = rows; zeroedDtProws = prows;
   }
   const float* pendY = nullptr; const float* pendGate = nullptr;
   for (int b = 0; b < D.nblocks; ++b) {
@@ -528,10 +539,9 @@ static float* denoise(const float* x, float level, float* eulerX = nullptr, floa
     single = singleConditioning(level);
     size_t pn = ((size_t)n + 15) / 16 * 16;
     half* sn = scratch<half>("dn.sn", pn * Cs);
-    static const half* zeroedSn = nullptr; static size_t zeroedSnRows = 0;
-    if (pn > (size_t)n && (sn != zeroedSn || pn != zeroedSnRows)) {
+    if (pn > (size_t)n && (sn != zeroedDnSn || (size_t)n != zeroedDnN || pn != zeroedDnPn)) {
       fill(sn + (size_t)n * Cs, 0, (pn - n) * Cs * sizeof(half));
-      zeroedSn = sn; zeroedSnRows = pn;
+      zeroedDnSn = sn; zeroedDnN = (size_t)n; zeroedDnPn = pn;
     }
     if (hasW("diffusion.singleCondEmbeddingNormScale"))
       ln(single, sn, n, Cs, "diffusion.singleCondEmbeddingNormScale", "diffusion.singleCondEmbeddingNormOffset");

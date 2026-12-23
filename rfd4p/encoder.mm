@@ -89,13 +89,13 @@ void checkEncoderDims() {
   ED_.layers = layers;
   const int trans2 = dim("transformer_layers.0.transition.transition.swish_linear.0.weight", 0);
   if (ED_.D <= 0 || ED_.H <= 0 || ED_.D % ED_.H != 0 || ED_.C <= 0 || ED_.feat <= 0 || ED_.latent <= 0 ||
-      ED_.layers <= 0 || trans2 <= 0 || trans2 % (2 * ED_.D) != 0)
+      ED_.layers <= 0 || trans2 <= 0 || trans2 % 2 != 0)
     die("rfd4p encoder: invalid tensor dimensions D=%d C=%d H=%d feat=%d latent=%d layers=%d",
         ED_.D, ED_.C, ED_.H, ED_.feat, ED_.latent, ED_.layers);
-  ED_.transExp = trans2 / (2 * ED_.D);
+  ED_.transInner = trans2 / 2;
+  ED_.transExp = ED_.transInner / ED_.D;
   ED_.ln = ED_.cfgNormSet ? ED_.cfgLn
-                          : (M.has("w/autoencoder.encoder.transformer_layers.0.mhba.mha.node_norm.bias") ||
-                             M.has("w/autoencoder.encoder.latent_decoder_mean_n_log_scale.0.bias"));
+                          : M.has("w/autoencoder.encoder.transformer_layers.0.mhba.mha.node_norm.bias");
   (void)resolveEncoderLayout(ED_.feat);
 }
 
@@ -163,8 +163,9 @@ void encode(const float* feats, const int* attnIdx, int na, float* mean, float* 
     aeLayer(P, ED_, l, s, c, na);
 
   float* hn = scratch<float>("enc.hn", (size_t)na * D);
-  normRows(s, hn, na, D, M.f("w/" + P + "latent_decoder_mean_n_log_scale.0.weight"),
-           opt(P + "latent_decoder_mean_n_log_scale.0.bias"), ED_.ln);
+  // Stock EncoderTransformer head always uses nn.LayerNorm regardless of block norm_type.
+  layerNorm(s, hn, na, D, M.f("w/" + P + "latent_decoder_mean_n_log_scale.0.weight"),
+            opt(P + "latent_decoder_mean_n_log_scale.0.bias"));
   float* flat = scratch<float>("enc.flat", (size_t)na * 2 * L);
   lin(hn, P + "latent_decoder_mean_n_log_scale.1.weight", flat, na, D, 2 * L,
       opt(P + "latent_decoder_mean_n_log_scale.1.bias"));

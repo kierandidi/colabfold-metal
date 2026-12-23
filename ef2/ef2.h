@@ -140,6 +140,8 @@ Confidence confidenceHead(int T, int A, float*& zTrunk, const float* sInputs, in
 // ---------------------------------------------------------------- output (output.mm)
 void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x,
               const std::vector<float>* bfactor = nullptr);
+void writeStructure(const std::string& dir, const std::string& out, const std::vector<float>& x,
+                    const std::vector<float>& bfactor, int tokens);
 void writeConfidences(const std::string& pdb, int T, const Confidence& conf, const std::vector<float>& contacts);
 // a fold's files are named <stem>_*: --out less its .pdb or .cif (a CIF fold wrote export.cif_confidences.json; cuda/ef2's)
 inline std::string outStem(const std::string& out) {

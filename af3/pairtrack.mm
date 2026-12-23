@@ -4,6 +4,7 @@
 // column direction ACROSS the pair's leading axis (its strides), so nothing is transposed.
 #include "af3.h"
 #include <cmath>
+#include <cstring>
 #include <type_traits>
 
 static int round8(int n) { return (n + 7) / 8 * 8; }
@@ -22,11 +23,12 @@ half* biasLayout(const float* raw, const std::string& name, int n, int heads, in
 }
 
 // ---------------------------------------------------------------- triangle multiplication
-const half* triGateWeight(const std::string& pre, int C) {
-  const bool q = triQuartersApply(C);
-  return M.derived<half>((q ? "trigateQ:" : "trigate:") + pre, (size_t)C * 4 * C, [&](half* out) {
-    run1d("af3_trigate_weight", (C & 1) ? (size_t)C * 4 * C : (size_t)C * C,
-          TriGateWArgs{Wh(pre + ".projection"), Wh(pre + ".gate"), out, 0, (uint)C, (uint)C, q ? 1u : 0u, 0});
+const half* triGateWeight(const std::string& pre, int C, int HW) {
+  if (HW <= 0) HW = C;
+  const bool q = triQuartersApply(HW);
+  return M.derived<half>((q ? "trigateQ:" : "trigate:") + pre, (size_t)C * 4 * HW, [&](half* out) {
+    run1d("af3_trigate_weight", (HW & 1) ? (size_t)C * 4 * HW : (size_t)C * HW,
+          TriGateWArgs{Wh(pre + ".projection"), Wh(pre + ".gate"), out, 0, (uint)C, (uint)HW, q ? 1u : 0u, 0});
   });
 }
 // LN -> one GEMM gating a and b into channel-major padded planes (gemmTriGate; AF3 interleaves a and b by channel) ->
@@ -86,6 +88,16 @@ template <class T> constexpr DT dtOf() { return std::is_same<T, half>::value ? F
 // and each update's own scale and offset are folded into the weights that read it (foldNorm): the input and, during the
 // first (in-place) update, the pair itself
 static struct { const void* src[2] = {nullptr, nullptr}; half* xhat = nullptr; } shared;
+static const half* zeroedStXn = nullptr;
+static size_t zeroedStRows = 0;
+static const half *zeroedStNrm = nullptr, *zeroedStO = nullptr;
+static int zeroedStN = 0;
+void resetPairtrackState() {
+  for (auto& e : emitted) e = {};
+  shared = {};
+  zeroedStXn = nullptr; zeroedStRows = 0;
+  zeroedStNrm = nullptr; zeroedStO = nullptr; zeroedStN = 0;
+}
 static const half* sharedNorm(const void* x) {
   return shared.xhat && x && (x == shared.src[0] || x == shared.src[1]) ? shared.xhat : nullptr;
 }
@@ -101,29 +113,39 @@ static void triangleT(T* pair, const Masks& m, int n, int C, const std::string& 
   if (isDeadTriangle(pre)) return;
   size_t P = (size_t)n * n;
   int np = round8(n); size_t plane = (size_t)np * np;
+  int HW = (int)lenW(pre + ".centerNormScale");
   const half* xs = sharedNorm(pair);
   half* xn = xs ? (half*)xs : pairLn(pair, P, C, pre + ".leftNormInput");
   Folded tg, gl;
   if (xs) {
-    tg = foldNorm("tg:" + pre, triGateWeight(pre, C), C, 4 * C, pre + ".leftNormInput", nullptr, true);
+    tg = foldNorm("tg:" + pre, triGateWeight(pre, C, HW), C, 4 * HW, pre + ".leftNormInput", nullptr, true);
     gl = foldNorm("gl:" + pre, Wh(pre + ".gatingLinear"), C, C, pre + ".leftNormInput", nullptr);
   }
   // the planes, their contraction, the centre norm and the gated add's value in pr.big (core's triContract: 0.63 GB at
   // 1044 tokens, where the planes with a float-sized product and pr.h1, pr.h2 beside them were 1.7)
-  void* big = bigBuffer(triBytes(C, np));
-  half* a = triPlanes(big, n, C, np);
-  gemmTriGate(xn, xs ? tg.w : triGateWeight(pre, C), m.pair, a, a + plane, 0, P, C, 2 * plane, n, np, xs ? tg.b : nullptr,
-              triQuartersApply(C));
-  TriMid mid = triContract(big, n, C, outgoing, divide ? 1.f / n : 1.f, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
-                           halfProductScale() ? nullptr : scratch<half>("pr.h1", P * C),
+  void* big = bigBuffer(triBytes(HW, np));
+  half* a = triPlanes(big, n, HW, np);
+  gemmTriGate(xn, xs ? tg.w : triGateWeight(pre, C, HW), m.pair, a, a + plane, 0, P, HW, 2 * plane, n, np, xs ? tg.b : nullptr,
+              triQuartersApply(HW), C);
+  TriMid mid = triContract(big, n, HW, outgoing, divide ? 1.f / n : 1.f, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                           halfProductScale() ? nullptr : scratch<half>("pr.h1", P * HW),
                            outgoing ? "triangle out contraction" : "triangle in contraction");
   half* cn = mid.cn; half* outH = mid.outH;
   half* lnOut = !nextNorm.empty() && canEmitLn(C) && hasW(nextNorm + "Scale") ? lnTarget(P, C, xn) : nullptr;
-  if (gemmGatedAddDual(xn, xs ? gl.w : Wh(pre + ".gatingLinear"), cn, Wh(pre + ".outputProjection"), pair, P, C, C,
-                       xs ? gl.b : nullptr, nullptr, outH,
-                       "triangle output and gated add", lnOut, lnOut ? W(nextNorm + "Scale") : nullptr,
-                       lnOut ? Wopt(nextNorm + "Offset") : nullptr))
-    emit(0, pair, nextNorm, lnOut);
+  bool emittedLn = false;
+  if (HW == C) {
+    emittedLn = gemmGatedAddDual(xn, xs ? gl.w : Wh(pre + ".gatingLinear"), cn, Wh(pre + ".outputProjection"), pair, P, C, C,
+                                 xs ? gl.b : nullptr, nullptr, outH,
+                                 "triangle output and gated add", lnOut, lnOut ? W(nextNorm + "Scale") : nullptr,
+                                 lnOut ? Wopt(nextNorm + "Offset") : nullptr);
+  } else {
+    half* val = HW >= C ? outH : scratch<half>("pr.h2", P * C);
+    linH(cn, pre + ".outputProjection", val, P, HW, C);
+    emittedLn = gemmGatedAdd(xn, xs ? gl.w : Wh(pre + ".gatingLinear"), val, pair, P, C, C,
+                             xs ? gl.b : nullptr, lnOut, lnOut ? W(nextNorm + "Scale") : nullptr,
+                             lnOut ? Wopt(nextNorm + "Offset") : nullptr);
+  }
+  if (emittedLn) emit(0, pair, nextNorm, lnOut);
 }
 void triangle(float* pair, const Masks& m, int n, int C, const std::string& pre, bool outgoing, bool divide,
               const std::string& nextNorm) {
@@ -238,10 +260,9 @@ static void transitionT(T* x, size_t rows, int C, const std::string& pre, const 
   half* xn = scratch<half>(std::string(scratchPrefix) + "xn", std::max(chunk, rp) * C);
   half* g = scratch<half>(std::string(scratchPrefix) + "g", std::max(chunk, rp) * I);
   if (padSt) {
-    static const half* zeroedXn = nullptr; static size_t zeroedRows = 0;
-    if (xn != zeroedXn || rows != zeroedRows) {
+    if (xn != zeroedStXn || rows != zeroedStRows) {
       fill(xn + rows * C, 0, (rp - rows) * C * sizeof(half));
-      zeroedXn = xn; zeroedRows = rows;
+      zeroedStXn = xn; zeroedStRows = rows;
     }
   }
   const half* wp = swigluPairs(pre + ".transition1", C, I);
@@ -436,11 +457,10 @@ static void singleTrackT(float* single, const T* pair, const Masks& m, int n, in
   half* qkvg = scratch<half>("st.qkvg", np * 4 * Wd);
   half* o = scratch<half>("st.o", np * Wd);
   if (np > (size_t)n) {
-    static const half *zeroedNrm = nullptr, *zeroedO = nullptr; static int zeroedN = 0;
-    if (nrm != zeroedNrm || o != zeroedO || n != zeroedN) {
+    if (nrm != zeroedStNrm || o != zeroedStO || n != zeroedStN) {
       fill(nrm + (size_t)n * Cs, 0, (np - n) * Cs * sizeof(half));
       fill(o + (size_t)n * Wd, 0, (np - n) * Wd * sizeof(half));
-      zeroedNrm = nrm; zeroedO = o; zeroedN = n;
+      zeroedStNrm = nrm; zeroedStO = o; zeroedStN = n;
     }
   }
   const std::string tn = B + ".singleTransition.inputLayerNorm";

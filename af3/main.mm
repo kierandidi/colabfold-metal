@@ -24,7 +24,15 @@ extern const char* PORT_SOURCE;
 
 namespace {
 double ms(double since) { return (now() - since) * 1e3; }
-uint64_t sampleSeed(uint64_t seed, int k) { return seed + ((uint64_t)k << 32); }
+uint64_t mix64(uint64_t z) {
+  z += 0x9e3779b97f4a7c15ull;
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+  return z ^ (z >> 31);
+}
+uint64_t sampleSeed(uint64_t seed, int k) {
+  return k == 0 ? seed : mix64(seed ^ mix64(((uint64_t)(uint32_t)k << 32) | 0x9e3779b9ull));
+}
 
 // --frames=DIR: each sampler step's prediction - the denoised positions, the picture the page draws - written to
 // DIR/frame-SSSS.pdb through the input's template.pdb, superposed onto the first frame written (the prediction moves as
@@ -149,7 +157,19 @@ static const double AF3_MSA_BLOCK_BYTES = 11.0 * ((size_t)64 << 20) * 2;      //
 static const double OPENDDE_STRUCTURAL_FACTOR = 6;    // (OpenDDE: per byte of the structural f32 pair - foldInput)
 int foldInput(const std::string& dir, Options o) {
   double t0 = now();
-  struct InputGuard { ~InputGuard() { mt::sync(); releaseScratch(); M.unloadInput(); } } inputGuard;
+  resetPairtrackState();
+  resetDiffusionState();
+  resetAtomState();
+  struct InputGuard {
+    ~InputGuard() {
+      mt::sync();
+      resetPairtrackState();
+      resetDiffusionState();
+      resetAtomState();
+      releaseScratch();
+      M.unloadInput();
+    }
+  } inputGuard;
   M.loadInput(dir);
   setOutputInput(dir);
   int n = (int)M.meta("batch.tokens"), dense = metaI("batch.dense");

@@ -32,8 +32,8 @@ void templateEmbedding(float* pair, const float* pairMask, int L) {
   int nb = (int)dimW(IT + "pair_transition/transition1/weights", 0);
   for (int k = 0; k < T; ++k) {
     run("af2_template_pair", grid1d(pairs, 1), 64,
-        TmplPairArgs{tAatype + (size_t)k * L, tPos + (size_t)k * L * 37 * 3, tMask + (size_t)k * L * 37, w(0), w(1), w(2), w(3), w(4),
-                     w(5), w(6), w(7), bsum, act, (uint)L, (uint)C});
+        TmplPairArgs{tAatype + (size_t)k * L, tPos + (size_t)k * L * 37 * 3, tMask + (size_t)k * L * 37, Ii("asym_id"),
+                     w(0), w(1), w(2), w(3), w(4), w(5), w(6), w(7), bsum, act, (uint)L, (uint)C});
     // + the normalised query's term (template_pair_embedding_8, its bias already in bsum)
     { Gemm g{}; g.X = qn; g.tx = F16; g.W = PH(S + "template_pair_embedding_8/weights"); g.tw = F16; g.Y = act; g.beta = 1.f;
       g.rows = pairs; g.in = Cz; g.out = C; g.label = "template query term"; gemm(g); }

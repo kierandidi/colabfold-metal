@@ -9,7 +9,7 @@ static const int* Ib(const std::string& k) { return M.i(k); }
 static const float* Fb(const std::string& k) { return M.f(k); }
 static RelIdx relIdx() {
   return {Ib("batch.features.residueIndex"), Ib("batch.features.tokenIndex"), Ib("batch.features.asymId"),
-          Ib("batch.features.entityId"), Ib("batch.features.symId")};
+          Ib("batch.features.entityId"), Ib("batch.features.symId"), boltz2CyclicPeriod()};
 }
 
 Trunk makeTrunk(const float* targetFeat, int msaCap) {
@@ -830,6 +830,7 @@ static const int* contactBins(int n, int bins) {
   // AF3's distogram breaks, as float32 - and OpenDDE's (v1 and v2), which run from 2.25 to 25.75 A
   // (opendde 1.1.1 config/model_base.py:255; colabfold-cuda 6c99cc1): AF3's range put the 8 A cut near 9 there
   const bool dde = flag("trunk.dialect.structuralTokens");
+  const bool uniformContact = flag("trunk.dialect.protenixScores") || dde;
   const double first = dde ? 2.25 : 2.3125, last = dde ? 25.75 : 21.6875;
   std::vector<float> breaks(bins - 1);
   for (int i = 0; i < bins - 1; ++i) breaks[i] = (float)(first + (last - first) * i / (double)(bins - 2));
@@ -838,7 +839,7 @@ static const int* contactBins(int n, int bins) {
   std::vector<int> table(CLASSES * CLASSES);
   for (int a = 0; a < CLASSES; ++a)
     for (int b = 0; b < CLASSES; ++b) {
-      double angstroms = contactAngstroms(a, b);
+      double angstroms = uniformContact ? 8.0 : contactAngstroms(a, b);
       int count = 0;
       while (count <= bins - 1 && top(count) <= angstroms + 1e-3) ++count;
       table[a * CLASSES + b] = count;

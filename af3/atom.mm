@@ -3,10 +3,74 @@
 // reading). Atoms are attended in subsets: 32 queries against 128 keys each, biased per block by the atom pair.
 #include "af3.h"
 #include <cmath>
+#include <map>
+#include <set>
 
 int NS = 1;
 float* TARGET_FEAT_STRUCTURE = nullptr;
 bool ADA_RAW = false;
+
+static float* g_cyclicPeriodDev = nullptr;
+static bool g_cyclicPeriodReady = false;
+
+void resetAtomState() {
+  if (g_cyclicPeriodDev) { release(g_cyclicPeriodDev); g_cyclicPeriodDev = nullptr; }
+  g_cyclicPeriodReady = false;
+}
+
+const float* boltz2CyclicPeriod() {
+  if (!flag("trunk.dialect.targetFeatAtomOnly")) return nullptr;
+  if (g_cyclicPeriodReady) return g_cyclicPeriodDev;
+  g_cyclicPeriodReady = true;
+  int n = (int)M.meta("batch.tokens");
+  if (n <= 0) return nullptr;
+  std::vector<float> cyc((size_t)n, 0.f);
+  if (M.has("batch.cyclicPeriod")) {
+    const float* p = M.hostF("batch.cyclicPeriod");
+    for (int i = 0; i < n; ++i) cyc[i] = p[i];
+  } else if (M.has("batch.cyclic_period")) {
+    const float* p = M.hostF("batch.cyclic_period");
+    for (int i = 0; i < n; ++i) cyc[i] = p[i];
+  }
+  if (M.has("batch.bondMatrix") && M.has("batch.features.asymId") && M.has("batch.features.residueIndex")) {
+    const float* bonds = M.hostF("batch.bondMatrix");
+    const int* asym = M.hostI("batch.features.asymId");
+    const int* ri = M.hostI("batch.features.residueIndex");
+    const float* seq = M.has("batch.seqMask") ? M.hostF("batch.seqMask") : nullptr;
+    struct ChainSpan { int minRes = 1 << 30, maxRes = -(1 << 30); std::set<int> res; std::vector<int> toks; };
+    std::map<int, ChainSpan> chains;
+    for (int i = 0; i < n; ++i) {
+      if (seq && seq[i] <= 0.f) continue;
+      auto& cs = chains[asym[i]];
+      cs.minRes = std::min(cs.minRes, ri[i]);
+      cs.maxRes = std::max(cs.maxRes, ri[i]);
+      cs.res.insert(ri[i]);
+      cs.toks.push_back(i);
+    }
+    for (auto& [cid, cs] : chains) {
+      int period = (int)cs.res.size();
+      if (period <= 2) continue;
+      bool closed = false;
+      for (int u : cs.toks) {
+        if (ri[u] != cs.minRes) continue;
+        for (int v : cs.toks) {
+          if (ri[v] != cs.maxRes) continue;
+          if (bonds[(size_t)u * n + v] > 0.f || bonds[(size_t)v * n + u] > 0.f) { closed = true; break; }
+        }
+        if (closed) break;
+      }
+      if (closed)
+        for (int i : cs.toks)
+          if (cyc[i] <= 0.f) cyc[i] = (float)period;
+    }
+  }
+  bool any = false;
+  for (float v : cyc) if (v > 0.f) { any = true; break; }
+  if (!any) return nullptr;
+  g_cyclicPeriodDev = allocT<float>((size_t)n);
+  upload(g_cyclicPeriodDev, cyc.data(), (size_t)n * 4);
+  return g_cyclicPeriodDev;
+}
 
 Gather gatherOf(const std::string& name) {
   return {M.i(name + ".indices"), M.f(name + ".mask"), (int)M.len(name + ".indices")};
@@ -241,8 +305,9 @@ EncoderOut prepareEncoder(const std::string& E, const std::string& refPrefix, co
   float* cond = perAtomConditioning(refPrefix, (int)atoms);
   o.qCond = scratch<float>(E + ".qCond", qRows * C);
   convert(t2q, cond, o.qCond, C);
+  const float* liveMask = M.has("batch.predDenseAtomMask") ? M.f("batch.predDenseAtomMask") : M.f("batch.refMask");
   o.qMask = scratch<float>(E + ".qMask", qRows);
-  convert(t2q, M.f("batch.refMask"), o.qMask, 1);
+  convert(t2q, liveMask, o.qMask, 1);
   o.qStart = o.qCond;
   if (flag("trunk.dialect.preTrunkQuery") && (trunkSingle || chai)) {
     // the queries start from the per-atom features alone (rf3, boltz2); every adaptive LN reads the full conditioning
@@ -421,8 +486,10 @@ void encoderStep(const std::string& E, EncoderOut& o, const float* atomPositions
   const size_t tokRows = (size_t)sh.tokens * NS;
   o.tokenAct = scratch<float>(E + ".tokenAct", tokRows * o.perToken);
   const uint32_t sgs = tokRows <= 256 ? 2 : 8;
+  const float* aggrMask = atomMask ? atomMask
+                        : (M.has("batch.predDenseAtomMask") ? M.f("batch.predDenseAtomMask") : M.f("batch.refMask"));
   run("af3_aggregate", grid1d((tokRows + sgs - 1) / sgs, 1), sgs * 32,
-      AggregateArgs{projected, q2t.idx, q2t.mask, M.f("batch.refMask"), tokenBias, o.tokenAct,
+      AggregateArgs{projected, q2t.idx, q2t.mask, aggrMask, tokenBias, o.tokenAct,
                     txScale, txShift, txOut, txFfwScale, txFfwShift, txFfwOut,
                     (u64)tokRows, q1, (uint)sh.tokens, (uint)sh.dense, (uint)o.perToken,
                     (uint)(txLd ? txLd : o.perToken), ADA_RAW ? 0.1f : 1e-5f, (ADA_RAW || txPreSigmoid) ? 1u : 0u});
@@ -453,7 +520,7 @@ float* buildTargetFeat() {
     }
     lin(esm, P + "esmWeights", feat, tokens, E, C, 1.f);
     float* cat = scratch<float>("tf.cat", (size_t)tokens * (Cp + C));
-    run1d("af3_concat_pad", (size_t)tokens * (Cp + C), ConcatPadArgs{e.tokenAct, feat, cat, (uint)tokens, (uint)Cp, (uint)C, -1, -1, 0});
+    run1d("af3_concat_pad", (size_t)tokens * (Cp + C), ConcatPadArgs{e.tokenAct, feat, cat, (uint)tokens, (uint)Cp, (uint)C, -1, -1, 0, 0});
     int out = (int)(lenW(P + "singleProjInTrunk") / (Cp + C));
     float* tf = scratch<float>("targetFeat", (size_t)tokens * out);
     lin(cat, P + "singleProjInTrunk", tf, tokens, Cp + C, out);
@@ -472,16 +539,24 @@ float* buildTargetFeat() {
     tf = scratch<float>("targetFeat", (size_t)tokens * C);
     copy(tf, e.tokenAct, (size_t)tokens * C * 4);
     auto flagged = [](const char* k) -> const int* { return M.has(k) ? M.i(k) : nullptr; };
+    const float* cyc = boltz2CyclicPeriod();
     run1d("af3_target_feat_sum", (size_t)tokens * C,
           TargetFeatSumArgs{tf, M.i("batch.aatype"), M.f("batch.profile"), M.f("batch.deletionMean"), flagged("batch.isDna"),
-                            flagged("batch.isRna"), flagged("batch.isLigand"), flagged("batch.isModified"), W(S + "resType"),
-                            W(S + "msaProfile"), W(S + "molType"), W(S + "method"), W(S + "modified"),
+                            flagged("batch.isRna"), flagged("batch.isLigand"), flagged("batch.isModified"), cyc, W(S + "resType"),
+                            W(S + "msaProfile"), W(S + "molType"), hasW(S + "cyclic") ? W(S + "cyclic") : nullptr,
+                            W(S + "method"), W(S + "modified"),
                             hasW(S + "dnResType") ? W(S + "dnResType") : nullptr, hasW(S + "dnMsaProfile") ? W(S + "dnMsaProfile") : nullptr,
                             (uint)tokens, (uint)C});
   } else {
-    tf = scratch<float>("targetFeat", (size_t)tokens * 447);
-    run1d("af3_target_feat", (size_t)tokens * 447,
-          TargetFeatArgs{M.i("batch.aatype"), M.f("batch.profile"), M.f("batch.deletionMean"), e.tokenAct, tf, (uint)tokens, 0});
+    const bool dn = flag("trunk.dialect.targetDnClass") || (int)M.meta("trunk.embedder.targetFeatWidth", 447) == 449;
+    const int F = 447 + (dn ? 2 : 0);
+    if (M.has("trunk.embedder.targetFeatWidth") && (int)M.meta("trunk.embedder.targetFeatWidth") != F)
+      die("target_feat is %d columns and the trunk reads %d", F, (int)M.meta("trunk.embedder.targetFeatWidth"));
+    if (dn && !M.has("batch.isDna")) die("a 449-wide target_feat reads batch.isDna, which this input does not carry");
+    tf = scratch<float>("targetFeat", (size_t)tokens * F);
+    run1d("af3_target_feat", (size_t)tokens * F,
+          TargetFeatArgs{M.i("batch.aatype"), M.f("batch.profile"), M.f("batch.deletionMean"), e.tokenAct,
+                         dn ? M.i("batch.isDna") : nullptr, tf, (uint)tokens, dn ? 1u : 0u});
   }
   releaseScratch({"targetFeat.encoder.", "targetFeat.reference.", "ab.", "enc."});
   return tf;

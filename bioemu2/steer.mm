@@ -78,7 +78,10 @@ Tables steerTables() {
 }  // namespace
 
 std::vector<std::vector<float>> steeredFold(const Denoiser& d, const SamplerSettings& ss, const std::string& sampler,
-                                            const std::string& potentials, uint64_t seed, int n) {
+                                            const std::string& potentials, uint64_t seed, int n,
+                                            int resamplingGroupSize,
+                                            const std::vector<std::vector<float>>* companions,
+                                            bool centreEnd) {
   if (sampler == "edm_fkc")
     throw std::runtime_error("BioEmu2's edm_fkc takes the potentials' gradient back through the denoiser, which the Metal"
                              " port does not have (cuda/bioemu2's vjp.cuh): edm, edm_gd or edm_fk here");
@@ -116,17 +119,28 @@ std::vector<std::vector<float>> steeredFold(const Denoiser& d, const SamplerSett
   };
   // every particle through this port's denoiser, BATCH_SAMPLES at a time
   const size_t per = (size_t)N * 3;
+  Particles comp;
+  if (companions) {
+    comp.resize(n, std::vector<double>(per));
+    for (int p = 0; p < n; ++p)
+      for (size_t i = 0; i < per; ++i) comp[p][i] = (*companions)[p][i];
+  }
   const int batch = std::max(1, std::min(n, BATCH_SAMPLES));
   float* dx = allocT<float>(per * batch); float* dd = allocT<float>(per * batch);
+  float* dc = companions ? allocT<float>(per * batch) : nullptr;
   double denoiseMs = 0;
-  Denoise denoiser = [&](const Particles& xs, double sigma, const Particles*) {
+  Denoise denoiser = [&](const Particles& xs, double sigma, const Particles* c) {
     const double t0 = now();
     Particles out(xs.size(), std::vector<double>(per));
     for (size_t p0 = 0; p0 < xs.size(); p0 += batch) {
       const int b = (int)std::min<size_t>(batch, xs.size() - p0);
       float* hx = (float*)host(dx);
       for (int k = 0; k < b; ++k) for (size_t i = 0; i < per; ++i) hx[per * k + i] = (float)xs[p0 + k][i];
-      denoise(d, dx, (float)sigma, dd, nullptr, b);
+      if (c) {
+        float* hc = (float*)host(dc);
+        for (int k = 0; k < b; ++k) for (size_t i = 0; i < per; ++i) hc[per * k + i] = (float)(*c)[p0 + k][i];
+      }
+      denoise(d, dx, (float)sigma, dd, c ? dc : nullptr, b);
       mt::sync();
       const float* hd = (const float*)host(dd);
       for (int k = 0; k < b; ++k) for (size_t i = 0; i < per; ++i) out[p0 + k][i] = hd[per * k + i];
@@ -137,20 +151,23 @@ std::vector<std::vector<float>> steeredFold(const Denoiser& d, const SamplerSett
   SteerSettings so;
   so.steps = ss.steps; so.stepScale = ss.stepScale; so.noiseScale = ss.noiseScale; so.gamma0 = ss.gamma0; so.gammaMin = ss.gammaMin;
   so.resamplingInterval = sampler == "edm_fk" ? 3 : 0;
+  so.groupSize = resamplingGroupSize;
   const double t0 = now();
-  Particles x = steeredSample(denoiser, t, mask, n, draws, so, specs);
+  Particles x = steeredSample(denoiser, t, mask, n, draws, so, specs, companions ? &comp : nullptr);
   const double total = (now() - t0) * 1e3;
   printf("steered (%s, %zu potentials): the denoiser %.1f ms, the host %.1f ms (FK energies %.1f, guidance %.1f,"
          " realignment %.1f)\n", sampler.c_str(), specs.size(), denoiseMs, total - denoiseMs, STEER_TIMES.energies,
          STEER_TIMES.guidance, STEER_TIMES.align);
   STEER_TIMES = {};
-  release(dx); release(dd);
+  release(dx); release(dd); if (dc) release(dc);
   std::vector<float> fmask(mask.begin(), mask.end());
   std::vector<std::vector<float>> out;
+  out.reserve(x.size());
   for (auto& v : x) {
     std::vector<float> f(v.begin(), v.end());
-    centreMasked(f, fmask);
-    out.push_back(f);
+    if (centreEnd) centreMasked(f, fmask);
+    else for (int a = 0; a < N; ++a) if (!fmask[a]) f[a * 3] = f[a * 3 + 1] = f[a * 3 + 2] = 0.f;
+    out.push_back(std::move(f));
   }
   return out;
 }

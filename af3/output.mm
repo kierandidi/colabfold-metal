@@ -93,8 +93,9 @@ std::vector<size_t> writePdb(const std::string& path, const std::vector<float>& 
 // <stem>_confidences.json (atom pLDDTs in the structure's atom order, contact probabilities, PAE, the token layout)
 // and <stem>_summary_confidences.json (the scalar scores, per chain and per chain pair), as the page's archive writes
 void writeConfidences(const std::string& pdbPath, const std::vector<size_t>& order, int n, int dense, const std::vector<float>& plddt,
-                      const std::vector<float>& pae, const std::vector<float>& tmTerm, const std::vector<float>& contact, double ptm,
-                      double iptm, double ranking, double meanPlddt, bool hasClashed, double fractionDisorder) {
+                      const std::vector<float>& pae, const std::vector<float>& pde, const std::vector<float>& tmTerm,
+                      const std::vector<float>& contact, double ptm, double iptm, double ranking, double meanPlddt,
+                      bool hasClashed, double fractionDisorder) {
   std::string stem = pdbPath.size() > 4 && (pdbPath.substr(pdbPath.size() - 4) == ".pdb" || pdbPath.substr(pdbPath.size() - 4) == ".cif")
     ? pdbPath.substr(0, pdbPath.size() - 4) : pdbPath;
   // (the chains as written: rf3's batch.asymId holds its model units, a ligand-bonded residue in the ligand's - d58f7b9)
@@ -120,6 +121,7 @@ void writeConfidences(const std::string& pdbPath, const std::vector<size_t>& ord
   j += "],\n";
   if (!contact.empty()) { j += " \"contact_probs\": "; matrix(contact); j += ",\n"; }
   j += " \"pae\": "; matrix(pae);
+  if (protenixScores() && !pde.empty()) { j += ",\n \"token_pair_pde\": "; matrix(pde); }
   j += ",\n \"token_chain_ids\": [";
   for (int i = 0; i < n; ++i) { if (i) j += ", "; j += "\"" + chainId(asym[i]) + "\""; }
   j += "],\n \"token_res_ids\": [";
@@ -209,6 +211,46 @@ void writeConfidences(const std::string& pdbPath, const std::vector<size_t>& ord
     fprintf(f, "]");
   }
   fprintf(f, "],\n");
+  if (protenixScores() && !pde.empty() && !contact.empty()) {
+    const double eps = 1e-8;
+    double gNum = 0, gDen = 0;
+    std::vector<double> cNum((size_t)nc * nc, 0.0), cDen((size_t)nc * nc, 0.0);
+    for (int i = 0; i < n; ++i) {
+      if (seq[i] <= 0) continue;
+      int a = chainOf(asym[i]);
+      if (a >= nc) continue;
+      for (int k = 0; k < n; ++k) {
+        if (seq[k] <= 0) continue;
+        int b = chainOf(asym[k]);
+        if (b >= nc) continue;
+        double c = contact[(size_t)i * n + k], p = pde[(size_t)i * n + k];
+        gNum += p * c; gDen += c;
+        cNum[(size_t)a * nc + b] += p * c;
+        cDen[(size_t)a * nc + b] += c;
+      }
+    }
+    fprintf(f, "  \"gpde\": "); numOut(f, gNum / (gDen + eps)); fprintf(f, ",\n");
+    fprintf(f, "  \"chain_gpde\": [");
+    for (int a = 0; a < nc; ++a) {
+      if (a) fprintf(f, ", ");
+      numOut(f, cNum[(size_t)a * nc + a] / (cDen[(size_t)a * nc + a] + eps));
+    }
+    fprintf(f, "],\n");
+    fprintf(f, "  \"chain_pair_gpde\": [");
+    for (int a = 0; a < nc; ++a) {
+      fprintf(f, "%s[", a ? ", " : "");
+      for (int b = 0; b < nc; ++b) {
+        if (b) fprintf(f, ", ");
+        double v = (a == b)
+                 ? cNum[(size_t)a * nc + a] / (cDen[(size_t)a * nc + a] + eps)
+                 : (cNum[(size_t)a * nc + b] + cNum[(size_t)b * nc + a]) /
+                       (cDen[(size_t)a * nc + b] + cDen[(size_t)b * nc + a] + eps);
+        numOut(f, v);
+      }
+      fprintf(f, "]");
+    }
+    fprintf(f, "],\n");
+  }
   if (std::isfinite(iptm)) fprintf(f, "  \"iptm\": %.2f,\n", iptm);
   fprintf(f, "  \"ptm\": %.2f,\n  \"ranking_score\": %.2f,\n", ptm, ranking);
   fprintf(f, "  \"fraction_disordered\": %.2f,\n  \"has_clash\": %.1f,\n  \"mean_plddt\": %.2f\n}\n", fractionDisorder,
@@ -223,11 +265,12 @@ std::vector<size_t> writeStructure(const std::string& path, const std::vector<fl
 }
 void writeConfidenceFiles(const std::string& path, const std::vector<size_t>& order, int n, int dense, const ConfidenceOut& c,
                           const std::vector<float>& contact, double ranking, const Scores& s) {
-  af3out::writeConfidences(path, order, n, dense, c.plddt, c.pae, c.tmTerm, contact, c.ptm, c.iptm, ranking, c.meanPlddt, s.clash,
-                           s.disordered);
+  af3out::writeConfidences(path, order, n, dense, c.plddt, c.pae, c.pde, c.tmTerm, contact, c.ptm, c.iptm, ranking, c.meanPlddt,
+                           s.clash, s.disordered);
 }
 Scores structureScores(const std::vector<float>& x) {
-  af3out::foldAtoms();
+  const af3out::FoldAtoms& fa = af3out::foldAtoms();
+  if (af3out::protenixScores()) return {af3out::hasClashChainPairs(fa.atoms, fa.chains, x.data()), 0.0};
   af3out::StructureScores s = af3out::structureScores(x);
   return {s.clash, s.disordered};
 }

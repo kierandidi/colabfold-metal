@@ -47,10 +47,11 @@ static void blockWeights(const std::string& pre, bool foldParallel) {
   int C = (int)lenW(pre + ".triangleMultiplicationOutgoing.leftNormInputScale");
   for (const char* dir : {".triangleMultiplicationOutgoing", ".triangleMultiplicationIncoming"}) {
     std::string d = pre + dir;
-    const half* tw = triGateWeight(d, C);
+    int HW = (int)lenW(d + ".centerNormScale");
+    const half* tw = triGateWeight(d, C, HW);
     retire({d + ".projection", d + ".gate"});
     if (foldParallel) {
-      foldNorm("tg:" + d, tw, C, 4 * C, d + ".leftNormInput", nullptr, true);
+      foldNorm("tg:" + d, tw, C, 4 * HW, d + ".leftNormInput", nullptr, true);
       foldNorm("gl:" + d, Wh(d + ".gatingLinear"), C, C, d + ".leftNormInput", nullptr);
     }
   }

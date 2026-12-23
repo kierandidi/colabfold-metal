@@ -31,12 +31,26 @@ std::string lowerAscii(std::string s) {
   return s;
 }
 
-bool parseNormType(const lf::Json& val, const char* where, const std::string& path) {
+bool parseNormType(const lf::Json& val, const char* where, const std::string& path, bool fallback) {
+  if (val.isNull()) return fallback;
   if (!val.isString()) die("rfd4p: %s norm_type in %s must be a string", where, path.c_str());
   const std::string v = lowerAscii(val.s);
-  if (v == "rmsnorm" || v == "rms_norm" || v == "rms") return false;
-  if (v == "layernorm" || v == "layer_norm" || v == "ln") return true;
+  if (v.empty()) return fallback;
+  if (v == "rmsnorm" || v == "rms_norm" || v == "rms" || v.rfind("rmsnorm_", 0) == 0 || v.rfind("rms_norm_", 0) == 0)
+    return false;
+  if (v == "layernorm" || v == "layer_norm" || v == "ln" || v.rfind("layernorm_", 0) == 0 ||
+      v.rfind("layer_norm_", 0) == 0)
+    return true;
   die("rfd4p: unsupported %s norm_type '%s' in %s", where, val.s.c_str(), path.c_str());
+}
+
+int parseParamType(const lf::Json& val, const char* where, const std::string& path) {
+  if (val.isNull()) return 0;
+  if (!val.isString()) die("rfd4p: %s output_parameterization in %s must be a string", where, path.c_str());
+  const std::string v = lowerAscii(val.s);
+  if (v.empty() || v == "v" || v == "velocity") return 0;
+  if (v == "x_1" || v == "x1") return 1;
+  die("rfd4p: unsupported %s output_parameterization '%s' in %s", where, val.s.c_str(), path.c_str());
 }
 
 int parseConfigHeads(const lf::Json& obj, const char* where, const std::string& path) {
@@ -55,8 +69,12 @@ void parseAeConfig(const lf::Json* obj, AeDims& ad, const char* where, const std
   if (!obj->isObject()) die("rfd4p: %s config in %s must be a JSON object", where, path.c_str());
   ad.cfgHeads = parseConfigHeads(*obj, where, path);
   if (const lf::Json* nt = obj->get("norm_type")) {
-    ad.cfgNormSet = true;
-    ad.cfgLn = parseNormType(*nt, where, path);
+    const bool empty = nt->isNull() || (nt->isString() && nt->s.empty());
+    const bool parsed = parseNormType(*nt, where, path, true);
+    if (!empty) {
+      ad.cfgNormSet = true;
+      ad.cfgLn = parsed;
+    }
   }
 }
 
@@ -64,11 +82,14 @@ void parseOptionalConfig(const std::string& dir, const std::string& explicitConf
   CONFIG_HAS_NORM_TYPE = false;
   D_.ln = false;
   D_.triGate = 0;
-  D_.pairWriteMode = 0;
+  D_.pairWriteMode = 1;
   D_.cfgHeads = 0;
+  D_.cfgBbParam = 0;
+  D_.cfgLlParam = 0;
   DD_.cfgHeads = 0;
   DD_.cfgNormSet = false;
   DD_.cfgLn = true;
+  DD_.absCoors = true;
   ED_.cfgHeads = 0;
   ED_.cfgNormSet = false;
   ED_.cfgLn = true;
@@ -103,22 +124,36 @@ void parseOptionalConfig(const std::string& dir, const std::string& explicitConf
 
   D_.cfgHeads = parseConfigHeads(*nn, "trunk", path);
   if (const lf::Json* nt = nn->get("norm_type")) {
-    CONFIG_HAS_NORM_TYPE = true;
-    D_.ln = parseNormType(*nt, "trunk", path);
+    const bool empty = nt->isNull() || (nt->isString() && nt->s.empty());
+    const bool parsed = parseNormType(*nt, "trunk", path, true);
+    if (!empty) {
+      CONFIG_HAS_NORM_TYPE = true;
+      D_.ln = parsed;
+    }
   }
-  if (const lf::Json* tg = nn->get("tri_mult_gate")) {
+  if (const lf::Json* tg = nn->get("tri_mult_gate"); !lf::Json::absent(tg)) {
     if (!tg->isString()) die("rfd4p: trunk tri_mult_gate in %s must be a string", path.c_str());
     const std::string v = lowerAscii(tg->s);
     if (v == "sigmoid") D_.triGate = 0u;
     else if (v == "silu" || v == "swish") D_.triGate = 1u;
     else die("rfd4p: unsupported tri_mult_gate '%s' in %s", tg->s.c_str(), path.c_str());
   }
-  if (const lf::Json* pw = nn->get("pair_write")) {
+  if (const lf::Json* pw = nn->get("pair_write"); !lf::Json::absent(pw)) {
     if (!pw->isString()) die("rfd4p: trunk pair_write in %s must be a string", path.c_str());
     const std::string v = lowerAscii(pw->s);
     if (v == "hadamard" || v == "mul" || v == "product") D_.pairWriteMode = 0u;
     else if (v == "outer_sum" || v == "sum" || v == "add") D_.pairWriteMode = 1u;
     else die("rfd4p: unsupported pair_write '%s' in %s", pw->s.c_str(), path.c_str());
+  }
+  if (const lf::Json* op = nn->get("output_parameterization"); !lf::Json::absent(op)) {
+    if (op->isObject()) {
+      if (const lf::Json* bb = op->get("bb_ca")) D_.cfgBbParam = parseParamType(*bb, "trunk bb_ca", path);
+      if (const lf::Json* ll = op->get("local_latents")) D_.cfgLlParam = parseParamType(*ll, "trunk local_latents", path);
+    } else {
+      const int p = parseParamType(*op, "trunk", path);
+      D_.cfgBbParam = p;
+      D_.cfgLlParam = p;
+    }
   }
 
   // Canonical autoencoder schema: config.autoencoder_config.nn_ae.{decoder,encoder}, with fallbacks.
@@ -129,7 +164,14 @@ void parseOptionalConfig(const std::string& dir, const std::string& explicitConf
   if (!nnAe) nnAe = root.get("nn_ae");
   if (nnAe && !nnAe->isObject()) die("rfd4p: nn_ae in %s must be a JSON object", path.c_str());
   if (nnAe) {
-    parseAeConfig(nnAe->get("decoder"), DD_, "decoder", path);
+    const lf::Json* dec = nnAe->get("decoder");
+    parseAeConfig(dec, DD_, "decoder", path);
+    if (dec) {
+      if (const lf::Json* ac = dec->get("abs_coors"); !lf::Json::absent(ac)) {
+        if (ac->kind != lf::Json::Bool) die("rfd4p: decoder abs_coors in %s must be a boolean", path.c_str());
+        DD_.absCoors = ac->b;
+      }
+    }
     parseAeConfig(nnAe->get("encoder"), ED_, "encoder", path);
   }
 }
@@ -144,6 +186,7 @@ bool shouldLoadHalf(const std::string& name, size_t n) {
 }
 bool isAePairIndicator(const std::string& name) {
   return name.find("pair_repr_builder") != std::string::npos ||
+         name.find("pair_rep_factory") != std::string::npos ||
          name.find("pair_update") != std::string::npos ||
          name.find("to_bias") != std::string::npos ||
          name.find("pair_norm") != std::string::npos ||
@@ -183,9 +226,11 @@ void checkDims() {
   D_.seqDim = dim("nn.init_repr_factory.linear_out.weight", 1);
   D_.C = dim("nn.cond_factory.linear_out.weight", 0);
   D_.condDim = dim("nn.cond_factory.linear_out.weight", 1);
-  D_.P = dim("nn.pair_repr_builder.init_repr_factory.linear_out.weight", 0);
-  D_.pairDim = dim("nn.pair_repr_builder.init_repr_factory.linear_out.weight", 1);
-  D_.pairCondDim = dim("nn.pair_repr_builder.cond_factory.linear_out.weight", 1);
+  const bool hasPairTrack = M.has("w/nn.pair_repr_builder.init_repr_factory.linear_out.weight");
+  D_.P = hasPairTrack ? dim("nn.pair_repr_builder.init_repr_factory.linear_out.weight", 0) : 0;
+  D_.pairDim = hasPairTrack ? dim("nn.pair_repr_builder.init_repr_factory.linear_out.weight", 1) : 0;
+  D_.hasPairCond = hasPairTrack && M.has("w/nn.pair_repr_builder.cond_factory.linear_out.weight");
+  D_.pairCondDim = D_.hasPairCond ? dim("nn.pair_repr_builder.cond_factory.linear_out.weight", 1) : 0;
   D_.H = M.has("w/nn.transformer_layers.0.mhba.mha.to_bias.weight")
              ? dim("nn.transformer_layers.0.mhba.mha.to_bias.weight", 0)
              : D_.cfgHeads;
@@ -210,25 +255,32 @@ void checkDims() {
   D_.layers = layers;
   D_.hasPairUpdate.assign((size_t)std::max(layers, 0), 0);
   D_.T = 0;
+  D_.hasTriMult = false;
   for (int l = 0; l < layers; ++l) {
     const std::string q = "nn.pair_update_layers." + std::to_string(l) + ".";
     if (M.has("w/" + q + "linear_x.weight")) {
       D_.hasPairUpdate[(size_t)l] = 1;
-      if (D_.T == 0 && M.has("w/" + q + "tri_mult_out.linear_a_p.weight"))
-        D_.T = dim(q + "tri_mult_out.linear_a_p.weight", 0);
+      if (M.has("w/" + q + "tri_mult_out.linear_a_p.weight")) {
+        D_.hasTriMult = true;
+        if (D_.T == 0) D_.T = dim(q + "tri_mult_out.linear_a_p.weight", 0);
+      }
     }
   }
+  D_.hasRecycle = M.has("w/nn.s_cycle_norm.weight") && M.has("w/nn.s_cycle_proj.weight");
+  D_.useQkln = M.has("w/nn.transformer_layers.0.mhba.mha.q_layer_norm.weight") &&
+               M.has("w/nn.transformer_layers.0.mhba.mha.k_layer_norm.weight");
   const int trans2 = dim("nn.transformer_layers.0.transition.transition.swish_linear.0.weight", 0);
   const int cond2 = dim("nn.transition_c_1.swish_linear.0.weight", 0);
-  if (D_.D <= 0 || D_.H <= 0 || D_.D % D_.H != 0 || D_.C <= 0 || D_.P <= 0 || D_.layers <= 0 || D_.latent <= 0 ||
-      (D_.hasSeqReadout && D_.types <= 0) || trans2 <= 0 || trans2 % (2 * D_.D) != 0 || cond2 <= 0 ||
-      cond2 % (2 * D_.C) != 0)
+  if (D_.D <= 0 || D_.H <= 0 || D_.D % D_.H != 0 || D_.C <= 0 || D_.P < 0 || D_.layers <= 0 || D_.latent <= 0 ||
+      (D_.hasSeqReadout && D_.types <= 0) || trans2 <= 0 || trans2 % 2 != 0 || cond2 <= 0 || cond2 % 2 != 0)
     die("rfd4p: invalid trunk tensor dimensions D=%d P=%d C=%d H=%d layers=%d latent=%d types=%d",
         D_.D, D_.P, D_.C, D_.H, D_.layers, D_.latent, D_.types);
-  D_.transExp = trans2 / (2 * D_.D);
-  D_.condExp = cond2 / (2 * D_.C);
+  D_.transInner = trans2 / 2;
+  D_.condInner = cond2 / 2;
+  D_.transExp = D_.transInner / D_.D;
+  D_.condExp = D_.condInner / D_.C;
   if (!CONFIG_HAS_NORM_TYPE)
     D_.ln = M.has("w/nn.transformer_layers.0.mhba.mha.node_norm.bias");
   for (uint8_t u : D_.hasPairUpdate)
-    if (u && D_.T <= 0) die("rfd4p: pair update layer present with invalid tri_mult_c=%d", D_.T);
+    if (u && D_.hasTriMult && D_.T <= 0) die("rfd4p: pair update layer present with invalid tri_mult_c=%d", D_.T);
 }

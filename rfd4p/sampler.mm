@@ -107,6 +107,10 @@ Modality modalitySchedule(const char* tag, int nsteps) {
   m.ts = sch.ts;
   m.gt = sch.gt;
   m.mode = c.step.mode == "vf_tsr" ? 0 : (c.step.mode == "vf" ? 1 : 2);
+  const int cfgParam = std::strcmp(tag, "Bb") == 0 ? D_.cfgBbParam : D_.cfgLlParam;
+  m.outputParam = (int)M.meta(std::string("meta/samp") + tag + "Param", cfgParam);
+  if (m.outputParam != 0 && m.outputParam != 1)
+    die("rfd4p: invalid %s output parameterization %d (expected 0=v or 1=x_1)", tag, m.outputParam);
   m.tsrK = c.step.tsrK;
   m.tsrSigma = c.step.tsrSigma;
   m.scn = c.step.scScaleNoise;
@@ -300,14 +304,20 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   if (D_.latent <= 0 || DD_.latent <= 0 || D_.latent != DD_.latent)
     die("rfd4p: trunk latent dim (%d) != decoder latent dim (%d)", D_.latent, DD_.latent);
   const int latent = D_.latent;
-  if (3 + latent > D_.seqDim)
-    die("rfd4p: trunk seqDim (%d) too small for 3 + latent (%d) state columns", D_.seqDim, 3 + latent);
+  const int caOff = (int)M.meta("meta/caOff", 0);
+  const int latOff = (int)M.meta("meta/latOff", 3);
+  if (3 + latent > D_.seqDim || caOff < 0 || caOff + 3 > D_.seqDim || latOff < 0 || latOff + latent > D_.seqDim)
+    die("rfd4p: trunk seqDim (%d) out of bounds for caOff=%d (+3) and latOff=%d (+%d)",
+        D_.seqDim, caOff, latOff, latent);
   const size_t nn = (size_t)n * n;
   const int steps = (int)M.meta("meta/steps");
   if (steps <= 0) die("rfd4p: invalid sampler step count %d", steps);
-  const int distDim = (int)M.meta("meta/distDim", 30);
-  if (distDim < 0 || distDim > D_.pairDim)
-    die("rfd4p: meta/distDim (%d) exceeds trunk pairDim (%d)", distDim, D_.pairDim);
+  const int distDim = D_.P > 0 ? (int)M.meta("meta/distDim", 30) : 0;
+  const int distOff = D_.P > 0 ? (int)M.meta("meta/distOff", 0) : 0;
+  const float distMin = (float)M.meta("meta/distMin", 0.1);
+  const float distMax = (float)M.meta("meta/distMax", 3);
+  if (D_.P > 0 && (distDim < 0 || distOff < 0 || (distDim > 0 && distOff + distDim > D_.pairDim)))
+    die("rfd4p: meta/distOff (%d) + meta/distDim (%d) exceeds trunk pairDim (%d)", distOff, distDim, D_.pairDim);
   const bool partial = M.meta("meta/partial", 0) != 0;
   const bool inverse = M.meta("meta/inverseFolding", 0) != 0;
   if (inverse && !partial)
@@ -327,10 +337,10 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
     requireLen("in/tokenType", (size_t)n);
     requireLen("g/condSeq", (size_t)n);
   }
-  requireLen("g/pairNoDist", nn * (size_t)D_.pairDim);
+  if (D_.P > 0) requireLen("g/pairNoDist", nn * (size_t)D_.pairDim);
   requireLen("g/cond", (size_t)steps * (size_t)n * (size_t)D_.condDim);
   requireLen("g/cond1", (size_t)steps * (size_t)n * (size_t)D_.condDim);
-  requireLen("g/pairCond", (size_t)steps * (size_t)D_.pairCondDim);
+  if (D_.P > 0 && D_.hasPairCond) requireLen("g/pairCond", (size_t)steps * (size_t)D_.pairCondDim);
   requireLen("g/emitBb", (size_t)n);
   requireLen("g/emitLl", (size_t)n);
   requireLen("g/coordCond", (size_t)n);
@@ -469,18 +479,20 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   //     and large enough to say so rather than imply the residual is unavoidable.
   BufGuard outerBufs;
   float* seqF = outerBufs.track(allocT<float>((size_t)n * D_.seqDim));
-  float* pairF = outerBufs.track(allocT<float>(nn * D_.pairDim));
+  float* pairF = D_.P > 0 ? outerBufs.track(allocT<float>(nn * D_.pairDim)) : nullptr;
   float* sAct = outerBufs.track(allocT<float>((size_t)n * D_.D));
   Z zAct;
-  if (HALF) zAct.h = outerBufs.track(allocT<half>(nn * D_.P));
-  else zAct.f = outerBufs.track(allocT<float>(nn * D_.P));
+  if (D_.P > 0) {
+    if (HALF) zAct.h = outerBufs.track(allocT<half>(nn * D_.P));
+    else zAct.f = outerBufs.track(allocT<float>(nn * D_.P));
+  }
   float* vBb = outerBufs.track(allocT<float>((size_t)n * 3));
   float* vLl = outerBufs.track(allocT<float>((size_t)n * latent));
   float* logits = (D_.hasSeqReadout && D_.types > 0) ? outerBufs.track(allocT<float>((size_t)n * D_.types)) : nullptr;
   float* insertion = D_.hasInsertion ? outerBufs.track(allocT<float>(nn)) : nullptr;
   float* cond0Buf = outerBufs.track(allocT<float>((size_t)n * D_.condDim));
   float* cond1Buf = outerBufs.track(allocT<float>((size_t)n * D_.condDim));
-  float* pairCondBuf = outerBufs.track(allocT<float>((size_t)D_.pairCondDim));
+  float* pairCondBuf = (D_.P > 0 && D_.hasPairCond) ? outerBufs.track(allocT<float>((size_t)D_.pairCondDim)) : nullptr;
   float* xBb = outerBufs.track(allocT<float>((size_t)n * 3));
   float* xLl = outerBufs.track(allocT<float>((size_t)n * latent));
   float* x1Bb = outerBufs.track(allocT<float>((size_t)n * 3));
@@ -625,7 +637,7 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   // afresh each design into the buffers allocated before the loop, because the step loop MUTATES both
   const int seqDim = D_.seqDim, condDim = D_.condDim, pairDim = D_.pairDim;
   copy(seqF, M.f("in/seq"), (size_t)n * seqDim * 4);
-  copy(pairF, M.f("g/pairNoDist"), nn * pairDim * 4);
+  if (pairF) copy(pairF, M.f("g/pairNoDist"), nn * pairDim * 4);
 
   if (GATE_CHECK) {
     // 🔴 THE LOOP'S INPUT BEFORE ITS OUTPUT: the replayed noise against the draw the reference made, so that
@@ -703,9 +715,9 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   long trunkPasses = 0;
   for (int st = 0; st < steps; ++st) {
     if (st == profileStep) profileStart();
-    // the step's own noised state into the sequence features - three columns at 0 and thirty-two at 3
-    copy2d(seqF, (size_t)seqDim * 4, xBb, 3 * 4, 3 * 4, (size_t)n);
-    copy2d(seqF + 3, (size_t)seqDim * 4, xLl, (size_t)latent * 4, (size_t)latent * 4, (size_t)n);
+    // the step's own noised state into the sequence features at dynamic caOff and latOff
+    copy2d(seqF + caOff, (size_t)seqDim * 4, xBb, 3 * 4, 3 * 4, (size_t)n);
+    copy2d(seqF + latOff, (size_t)seqDim * 4, xLl, (size_t)latent * 4, (size_t)latent * 4, (size_t)n);
     // this step's coordinate-group labels, from the step's own row of the replayed permutation
     if (grpOff >= 0) {
       std::vector<float> rows((size_t)n * 37);
@@ -735,24 +747,26 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
       copy2d(seqF + chirOff, (size_t)seqDim * 4, chirDev, 18 * 4, 18 * 4, (size_t)n);
     }
     // and the pair track's distance bins from the same coordinates
-    RfdPairDistArgs pd{};
-    pd.caNm = xBb; pd.pair = pairF; pd.rows = nn; pd.n = (uint)n;
-    pd.dim = (uint)M.meta("meta/distDim", 30); pd.off = 0; pd.stride = (uint)pairDim;
-    pd.dmin = (float)M.meta("meta/distMin", 0.1); pd.dmax = (float)M.meta("meta/distMax", 3);
-    run1d("rfd4p_pair_dists", nn, pd);
+    if (pairF && distDim > 0) {
+      RfdPairDistArgs pd{};
+      pd.caNm = xBb; pd.pair = pairF; pd.rows = nn; pd.n = (uint)n;
+      pd.dim = (uint)distDim; pd.off = (uint)distOff; pd.stride = (uint)pairDim;
+      pd.dmin = distMin; pd.dmax = distMax;
+      run1d("rfd4p_pair_dists", nn, pd);
+    }
     // 🔴 AND NOT FOR A CORRUPTED MODE, BECAUSE THE REFERENCE BUILT THEM FOR A DIFFERENT START. See the note
     // at the initial-state rows: `gen/f0Seq` and `gen/f0Pair` are built from `sampleInitialNoise`'s x0, so on
     // a partial or inverse run they describe an unconditional first step this run never takes.
     if (GATE_CHECK && st == 0 && !partial) {
       GATE_CHECK("step 0 seq features", "gen/f0Seq", seqF, (size_t)n * seqDim, GATE_TRAJ_BOUND);
-      GATE_CHECK("step 0 pair features", "gen/f0Pair", pairF, nn * pairDim, GATE_TRAJ_BOUND);
+      if (pairF) GATE_CHECK("step 0 pair features", "gen/f0Pair", pairF, nn * pairDim, GATE_TRAJ_BOUND);
     }
 
     // 🔴 THE STATE GOES IN ZEROED EVERY STEP, which is the recycle's contract and not a reset for tidiness:
     // RMSNorm(0) is 0, so the first cycle's input is the init product. A step that inherited the step before
     // it would be a different network.
     fill(s, 0, (size_t)n * D_.D * 4);
-    fill(z.h ? (void*)z.h : (void*)z.f, 0, nn * D_.P * (z.h ? 2 : 4));
+    if (D_.P > 0 && z.any()) fill(z.h ? (void*)z.h : (void*)z.f, 0, nn * D_.P * (z.h ? 2 : 4));
     // 🔴 NO `sync()` HERE, AND THAT IS WORTH A THIRD OF A STEP'S WALL CLOCK. One was added while hunting a
     // nondeterminism that turned out to be a missing barrier in the attention; it made the host wait for the GPU
     // to drain sixty times a generation, so the GPU idled while the next step was prepared. `fill` is already
@@ -762,7 +776,7 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
     const size_t pairCondDim = (size_t)D_.pairCondDim;
     copy(cond0Buf, M.f("g/cond") + (size_t)st * n * condDim, (size_t)n * condDim * 4);
     copy(cond1Buf, M.f("g/cond1") + (size_t)st * n * condDim, (size_t)n * condDim * 4);
-    copy(pairCondBuf, M.f("g/pairCond") + (size_t)st * pairCondDim, pairCondDim * 4);
+    if (pairCondBuf) copy(pairCondBuf, M.f("g/pairCond") + (size_t)st * pairCondDim, pairCondDim * 4);
     trunkPasses += depths[st];
     trunkForward(seqF, cond0Buf, cond1Buf, pairF, pairCondBuf, depths[st], s, z, vBb, vLl, logits,
                  st == steps - 1 ? insertion : nullptr);
@@ -777,8 +791,8 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
       // r = (A + 1) / (A / k + 1), so 1 - r = A (1 - k) / k / (A / k + 1). At t = 1e-3 that is 1e-6-ish and
       // exact, where 1 - r computed from r is 1 minus a number that rounds to 1.
       const double A = (t * t) / ((1 - t) * (1 - t)) * m.tsrSigma * m.tsrSigma;
-      const double r = m.mode == 0 ? (A + 1) / (A / m.tsrK + 1) : 1.5;
-      const double oneMinusR = m.mode == 0 ? A * (1 - m.tsrK) / m.tsrK / (A / m.tsrK + 1) : 1 - 1.5;
+      const double r = m.mode == 0 ? (A + 1) / (A / m.tsrK + 1) : 1.0;
+      const double oneMinusR = m.mode == 0 ? A * (1 - m.tsrK) / m.tsrK / (A / m.tsrK + 1) : 0.0;
       const double vsCoef = t != 0 ? oneMinusR / t : 0.0;
       RfdStepArgs a{};
       a.x = dm == 0 ? xBb : xLl;
@@ -795,6 +809,7 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
       a.r = (float)r;
       a.vsCoef = (float)vsCoef;
       a.stochastic = stochastic ? 1u : 0u;
+      a.param = (uint)m.outputParam;
       if (stochastic) {
         // 🔴 A VIEW INTO THE WHOLE STREAM, UPLOADED ONCE - NOT AN UPLOAD A STEP. A per-step `uploadNew` was a
         // host-to-device copy issued while sixty steps of work were queued, and it made the fold

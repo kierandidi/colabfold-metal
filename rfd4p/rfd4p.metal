@@ -310,16 +310,17 @@ kernel void rfd4p_sim_step(LF_ARGS(RfdStepArgs)) {
   if (t >= a.n) return;
   const ulong token = t / a.dim;
   const float live = a.emit[token] != 0.f ? 1.f : 0.f;
-  const float x = a.x[t], v = a.v[t];
-  a.x1[t] = live != 0.f ? x + (1.f - a.t) * v : 0.f;
+  const float x = a.x[t], raw = a.v[t];
+  const float v = a.param != 0u ? (raw - x) / (1.f - a.t + 1e-5f) : raw;
+  a.x1[t] = live != 0.f ? (a.param != 0u ? raw : x + (1.f - a.t) * v) : 0.f;
   // `vf_tsr` at t = 0 leaves x where it is (the rescaled velocity is zero there)
   if (a.mode == 0u && a.t == 0.f) { if (live == 0.f) a.x[t] = 0.f; return; }
   float delta;
-  if (a.mode == 1u) {
+  if (a.mode == 1u || (a.mode == 2u && !a.stochastic)) {
     delta = v * a.dt;
   } else {
     const float score = (a.t * v - x) / (1.f - a.t);
-    if (a.mode == 2u && a.stochastic) {
+    if (a.mode == 2u) {
       delta = (v + a.gt * score) * a.dt + a.std * a.eps[t];
     } else {
       const float ss = score * a.r;

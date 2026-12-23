@@ -23,13 +23,20 @@ static bool flashAttnFits(int dimHead) {
 }
 
 void condC(const float* condFeats, float* c, size_t rows) {
-  const int C = D_.C, exp = D_.condExp, inner = exp * C;
+  const int C = D_.C;
+  const int inner1 = M.has("w/nn.transition_c_1.linear_out.weight")
+                         ? (int)M.dim("w/nn.transition_c_1.linear_out.weight", 1)
+                         : (D_.condInner > 0 ? D_.condInner : D_.condExp * C);
+  const int inner2 = M.has("w/nn.transition_c_2.linear_out.weight")
+                         ? (int)M.dim("w/nn.transition_c_2.linear_out.weight", 1)
+                         : inner1;
+  const int maxInner = std::max(inner1, inner2);
   float* tmp = scratch<float>("c.tmp", rows * C);
-  float* hid = scratch<float>("c.hid", rows * 2 * inner);
-  float* gated = scratch<float>("c.gated", rows * inner);
+  float* hid = scratch<float>("c.hid", rows * 2 * (size_t)maxInner);
+  float* gated = scratch<float>("c.gated", rows * (size_t)maxInner);
   lin(condFeats, "nn.cond_factory.linear_out.weight", c, rows, D_.condDim, C, opt("nn.cond_factory.linear_out.bias"));
-  transition(c, tmp, rows, C, exp, "nn.transition_c_1", hid, gated);
-  transition(tmp, c, rows, C, exp, "nn.transition_c_2", hid, gated);
+  transition(c, tmp, rows, C, inner1, "nn.transition_c_1", hid, gated);
+  transition(tmp, c, rows, C, inner2, "nn.transition_c_2", hid, gated);
 }
 
 void initSingle(const float* seqFeats, float* sInit) {
@@ -39,24 +46,36 @@ void initSingle(const float* seqFeats, float* sInit) {
 
 void initPair(const float* pairFeats, const float* pairCondFeats, Z zInit) {
   const int P = D_.P, C = D_.C;
+  if (P <= 0 || !zInit.any()) return;
   const bool ln = D_.ln;
   const size_t nn = (size_t)D_.n * D_.n;
   const std::string PB = "nn.pair_repr_builder.";
 
-  // the pair features projected, then its own norm (`ln_out`)
+  // the pair features projected, then its own optional norm (`ln_out`)
   float* raw = scratch<float>("z.raw", nn * P);
   lin(pairFeats, PB + "init_repr_factory.linear_out.weight", raw, nn, D_.pairDim, P,
       opt(PB + "init_repr_factory.linear_out.bias"));
-  float* normed = scratch<float>("z.normed", nn * P);
-  normRows(raw, normed, nn, P, M.f("w/" + PB + "init_repr_factory.ln_out.weight"),
-           opt(PB + "init_repr_factory.ln_out.bias"), ln);
+  float* normed = raw;
+  if (M.has("w/" + PB + "init_repr_factory.ln_out.weight")) {
+    normed = scratch<float>("z.normed", nn * P);
+    normRows(raw, normed, nn, P, M.f("w/" + PB + "init_repr_factory.ln_out.weight"),
+             opt(PB + "init_repr_factory.ln_out.bias"), ln);
+  }
+  if (!D_.hasPairCond) {
+    if (zInit.h) toHalf(normed, zInit.h, nn * P);
+    else copy(zInit.f, normed, nn * P * 4);
+    return;
+  }
 
   // the pair conditioning: ONE row, projected and normed, then its own norm inside the AdaLN
   float* zc = scratch<float>("z.cond", C);
   lin(pairCondFeats, PB + "cond_factory.linear_out.weight", zc, 1, D_.pairCondDim, C,
       opt(PB + "cond_factory.linear_out.bias"));
-  float* zcn = scratch<float>("z.condn", C);
-  normRows(zc, zcn, 1, C, M.f("w/" + PB + "cond_factory.ln_out.weight"), opt(PB + "cond_factory.ln_out.bias"), ln);
+  float* zcn = zc;
+  if (M.has("w/" + PB + "cond_factory.ln_out.weight")) {
+    zcn = scratch<float>("z.condn", C);
+    normRows(zc, zcn, 1, C, M.f("w/" + PB + "cond_factory.ln_out.weight"), opt(PB + "cond_factory.ln_out.bias"), ln);
+  }
   float* zcn2 = scratch<float>("z.condn2", C);
   normRows(zcn, zcn2, 1, C, M.f("w/" + PB + "adaln.norm_cond.weight"), opt(PB + "adaln.norm_cond.bias"), ln);
 
@@ -73,14 +92,16 @@ void initPair(const float* pairFeats, const float* pairCondFeats, Z zInit) {
 }
 
 void tokenLayer(int layer, float* s, Z z, const float* c, const half* cH, const float* gb) {
-  const int n = D_.n, D = D_.D, P = D_.P, H = D_.H, dimHead = D_.D / D_.H, exp = D_.transExp;
+  const int n = D_.n, D = D_.D, P = D_.P, H = D_.H, dimHead = D_.D / D_.H;
   const bool ln = D_.ln;
   const size_t nn = (size_t)n * n;
   const std::string L = "nn.transformer_layers." + std::to_string(layer) + ".";
   const std::string MHA = L + "mhba.mha.";
   if (n > LF_ATTN_MAX_N) die("rfd4p: %d tokens is past this port's float32 attention (%d)", n, LF_ATTN_MAX_N);
-  const bool fastHalfAttn = HALF && !ln && z.h != nullptr && flashAttnFits(dimHead) &&
-                            !M.has("w/" + MHA + "pair_norm.bias") && !M.has("w/" + MHA + "to_bias.bias");
+  const bool hasQkln = M.has("w/" + MHA + "q_layer_norm.weight") && M.has("w/" + MHA + "k_layer_norm.weight");
+  const bool hasPairBias = P > 0 && z.any() && M.has("w/" + MHA + "to_bias.weight");
+  const bool fastHalfAttn = HALF && !ln && (!hasPairBias || z.h != nullptr) && flashAttnFits(dimHead) &&
+                            (!hasPairBias || (!M.has("w/" + MHA + "pair_norm.bias") && !M.has("w/" + MHA + "to_bias.bias")));
 
   // ---- 1. the pair-biased gated attention, under its adaLN and output scale
   float* xa = scratch<float>("tl.xa", (size_t)n * D);
@@ -112,17 +133,22 @@ void tokenLayer(int layer, float* s, Z z, const float* c, const half* cH, const 
       g2.label = "to_qkv+to_g";
       gemm(g2);
     }
-    RfdRms2Args rqk{};
-    rqk.xh = qkvg; rqk.yh = qkvg;
-    rqk.w1 = M.f("w/" + MHA + "q_layer_norm.weight");
-    rqk.w2 = M.f("w/" + MHA + "k_layer_norm.weight");
-    rqk.rows = (size_t)n; rqk.C = (uint)D; rqk.ld = (uint)(4 * D); rqk.eps = 1e-5f; rqk.off2 = (size_t)D;
-    run("rfd4p_rms_norm2", grid1d((size_t)(2 * n + 7) / 8, 1), 256, rqk);
+    if (hasQkln) {
+      RfdRms2Args rqk{};
+      rqk.xh = qkvg; rqk.yh = qkvg;
+      rqk.w1 = M.f("w/" + MHA + "q_layer_norm.weight");
+      rqk.w2 = M.f("w/" + MHA + "k_layer_norm.weight");
+      rqk.rows = (size_t)n; rqk.C = (uint)D; rqk.ld = (uint)(4 * D); rqk.eps = 1e-5f; rqk.off2 = (size_t)D;
+      run("rfd4p_rms_norm2", grid1d((size_t)(2 * n + 7) / 8, 1), 256, rqk);
+    }
   } else {
     lin(nodeN, MHA + "to_qkv.weight", qkv, n, D, 3 * D, opt(MHA + "to_qkv.bias"));
     q = scratch<float>("tl.q", (size_t)n * D);
     k = scratch<float>("tl.k", (size_t)n * D);
-    if (ln) {
+    if (!hasQkln) {
+      copy2d(q, (size_t)D * 4, qkv, (size_t)3 * D * 4, (size_t)D * 4, (size_t)n);
+      copy2d(k, (size_t)D * 4, qkv + D, (size_t)3 * D * 4, (size_t)D * 4, (size_t)n);
+    } else if (ln) {
       layerNorm(qkv, q, n, D, M.f("w/" + MHA + "q_layer_norm.weight"), opt(MHA + "q_layer_norm.bias"), 1e-5f, 3 * D, D);
       layerNorm(qkv + D, k, n, D, M.f("w/" + MHA + "k_layer_norm.weight"), opt(MHA + "k_layer_norm.bias"), 1e-5f, 3 * D, D);
     } else {
@@ -136,9 +162,9 @@ void tokenLayer(int layer, float* s, Z z, const float* c, const half* cH, const 
     lin(nodeN, MHA + "to_g.weight", g, n, D, D, opt(MHA + "to_g.bias"));
   }
 
-  float* bias = fastHalfAttn ? nullptr : scratch<float>("tl.bias", nn * H);
-  half* biasH = fastHalfAttn ? scratch<half>("tl.biasH", (size_t)H * nn) : nullptr;
-  if (fastHalfAttn) {
+  float* bias = (hasPairBias && !fastHalfAttn) ? scratch<float>("tl.bias", nn * H) : nullptr;
+  half* biasH = (hasPairBias && fastHalfAttn) ? scratch<half>("tl.biasH", (size_t)H * nn) : nullptr;
+  if (hasPairBias && fastHalfAttn) {
     float* inv = scratch<float>("tl.rmsInv", nn);
     RfdRmsInvArgs ri{};
     ri.x = z.f; ri.xh = z.h; ri.inv = inv; ri.rows = nn; ri.C = (uint)P; ri.eps = 1e-5f;
@@ -155,7 +181,7 @@ void tokenLayer(int layer, float* s, Z z, const float* c, const half* cH, const 
     RfdBiasScaleArgs bs{};
     bs.bias = biasH; bs.inv = inv; bs.rows = nn; bs.heads = (uint)H;
     run1d("rfd4p_bias_scale", (size_t)H * nn, bs);
-  } else {
+  } else if (hasPairBias) {
     float* zn = scratch<float>("tl.zn", nn * P);
     const float* zf = z.f;
     if (!zf) {
@@ -173,7 +199,7 @@ void tokenLayer(int layer, float* s, Z z, const float* c, const half* cH, const 
     Attention A{};
     A.qkvg = qkvg; A.out = ctxH; A.n = n; A.heads = H; A.D = dimHead; A.rows = 1;
     A.scale = 1.f / sqrtf((float)dimHead);
-    A.bias = biasH; A.biasStride = n;
+    A.bias = biasH; A.biasStride = hasPairBias ? n : 0;
     attention(A);
   } else {
     RfdAttnArgs at{};
@@ -199,14 +225,18 @@ void tokenLayer(int layer, float* s, Z z, const float* c, const half* cH, const 
   }
 
   // ---- 2. the SwiGLU transition, under its own adaLN and output scale
+  const std::string TR = L + "transition.transition";
+  const int inner = M.has("w/" + TR + ".linear_out.weight")
+                        ? (int)M.dim("w/" + TR + ".linear_out.weight", 1)
+                        : (D_.transInner > 0 ? D_.transInner : D_.transExp * D);
   if (HALF) {
     half* xah = scratch<half>("tl.xah", (size_t)n * D);
     if (gb) adalnPre(s, gb, layer, 1, D_.layers, xa, n, D, xah, ln);
     else adalnRows(s, c, L + "transition.adaln", xa, n, D, 0, ln, xah);
-    half* hid = scratch<half>("tl.hidh", (size_t)n * 2 * exp * D);
-    half* gated = scratch<half>("tl.gatedh", (size_t)n * exp * D);
+    half* hid = scratch<half>("tl.hidh", (size_t)n * 2 * (size_t)inner);
+    half* gated = scratch<half>("tl.gatedh", (size_t)n * (size_t)inner);
     half* trh = scratch<half>("tl.trh", (size_t)n * D);
-    transitionH(xah, trh, n, D, exp, L + "transition.transition", hid, gated);
+    transitionH(xah, trh, n, D, inner, TR, hid, gated);
     if (cH && fusedGateFits(D)) {
       gemmGatedAdd(cH, weightT(L + "transition.scale_output.to_adaln_zero_gamma.0.weight"), trh, s, n, D_.C, D,
                    opt(L + "transition.scale_output.to_adaln_zero_gamma.0.bias"));
@@ -219,9 +249,9 @@ void tokenLayer(int layer, float* s, Z z, const float* c, const half* cH, const 
     float* tr = scratch<float>("tl.tr", (size_t)n * D);
     if (gb) adalnPre(s, gb, layer, 1, D_.layers, xa, n, D, nullptr, ln);
     else adalnRows(s, c, L + "transition.adaln", xa, n, D, 0, ln);
-    float* hid = scratch<float>("tl.hid", (size_t)n * 2 * exp * D);
-    float* gated = scratch<float>("tl.gated", (size_t)n * exp * D);
-    transition(xa, tr, n, D, exp, L + "transition.transition", hid, gated);
+    float* hid = scratch<float>("tl.hid", (size_t)n * 2 * (size_t)inner);
+    float* gated = scratch<float>("tl.gated", (size_t)n * (size_t)inner);
+    transition(xa, tr, n, D, inner, TR, hid, gated);
     scaleAdd(s, tr, c, L + "transition.scale_output", n, D);
   }
 }
@@ -378,7 +408,8 @@ static bool triangle(const std::string& prefix, Z z, bool outgoing, int n, int P
 }
 
 void pairUpdateAt(const std::string& prefix, int layer, const float* s, Z z, int n, int D, int P, int T,
-                  uint32_t pairWriteMode, uint32_t triGate) {
+                  uint32_t pairWriteMode, uint32_t triGate, bool hasTriMult) {
+  if (P <= 0 || !z.any()) return;
   const size_t nn = (size_t)n * n;
   const std::string Q = prefix + std::to_string(layer) + ".";
 
@@ -398,14 +429,17 @@ void pairUpdateAt(const std::string& prefix, int layer, const float* s, Z z, int
   }
 
   const std::string TRI_IN = Q + "tri_mult_in", TR_ = Q + "transition_out.";
-  half* znIn = HALF ? scratch<half>("pu.znInH", nn * P) : nullptr;
   half* tnBuf = HALF ? scratch<half>("pu.tnh", nn * P) : nullptr;
-  const bool haveZnIn = triangle(Q + "tri_mult_out", z, true, n, P, T, triGate, nullptr,
-                                 HALF ? M.f("w/" + TRI_IN + ".layer_norm_in.weight") : nullptr,
-                                 HALF ? opt(TRI_IN + ".layer_norm_in.bias") : nullptr, znIn);
-  const bool haveTn = triangle(TRI_IN, z, false, n, P, T, triGate, haveZnIn ? znIn : nullptr,
-                               HALF ? M.f("w/" + TR_ + "layer_norm.weight") : nullptr,
-                               HALF ? opt(TR_ + "layer_norm.bias") : nullptr, tnBuf);
+  bool haveTn = false;
+  if (hasTriMult && T > 0) {
+    half* znIn = HALF ? scratch<half>("pu.znInH", nn * P) : nullptr;
+    const bool haveZnIn = triangle(Q + "tri_mult_out", z, true, n, P, T, triGate, nullptr,
+                                   HALF ? M.f("w/" + TRI_IN + ".layer_norm_in.weight") : nullptr,
+                                   HALF ? opt(TRI_IN + ".layer_norm_in.bias") : nullptr, znIn);
+    haveTn = triangle(TRI_IN, z, false, n, P, T, triGate, haveZnIn ? znIn : nullptr,
+                      HALF ? M.f("w/" + TR_ + "layer_norm.weight") : nullptr,
+                      HALF ? opt(TR_ + "layer_norm.bias") : nullptr, tnBuf);
+  }
 
   // ---- the pair transition
   const std::string TR = Q + "transition_out.";
@@ -438,7 +472,8 @@ void pairUpdateAt(const std::string& prefix, int layer, const float* s, Z z, int
 }
 
 void pairUpdate(int layer, const float* s, Z z) {
-  pairUpdateAt("nn.pair_update_layers.", layer, s, z, D_.n, D_.D, D_.P, D_.T, D_.pairWriteMode, D_.triGate);
+  pairUpdateAt("nn.pair_update_layers.", layer, s, z, D_.n, D_.D, D_.P, D_.T, D_.pairWriteMode, D_.triGate,
+               D_.hasTriMult);
 }
 
 void heads(const float* s, float* bbCa, float* localLatents, float* logits, float* insertion) {
@@ -473,6 +508,7 @@ void recycleIn(const float* sInit, Z zInit, float* s, Z z) {
   copy(s, sInit, (size_t)n * D * 4);
   add(s, sd, (size_t)n * D);
 
+  if (P <= 0 || !z.any() || !M.has("w/nn.z_cycle_norm.weight")) return;
   if (z.h) {
     half* zn = scratch<half>("rc.znH", nn * P);
     if (D_.ln) {
@@ -503,30 +539,41 @@ void trunkForward(const float* seqF, const float* cond0, const float* cond1, con
                   float* logits, float* insertion) {
   const int n = D_.n;
   const size_t nn = (size_t)n * n;
+  const int cycles = D_.hasRecycle ? nRecycle : 1;
   float* c = scratch<float>("tf.c", (size_t)n * D_.C);
   float* c1 = scratch<float>("tf.c1", (size_t)n * D_.C);
   float* sInit = scratch<float>("tf.sInit", (size_t)n * D_.D);
   Z zInit;
-  if (z.h) zInit.h = scratch<half>("tf.zInitH", nn * D_.P);
-  else zInit.f = scratch<float>("tf.zInit", nn * D_.P);
+  if (D_.P > 0 && z.any()) {
+    if (z.h) zInit.h = scratch<half>("tf.zInitH", nn * D_.P);
+    else zInit.f = scratch<float>("tf.zInit", nn * D_.P);
+  }
   condC(cond0, c, n);
-  if (nRecycle > 1) condC(cond1, c1, n);
+  if (cycles > 1) condC(cond1, c1, n);
   initSingle(seqF, sInit);
-  initPair(pairF, pairCondF, zInit);
+  if (D_.P > 0 && zInit.any()) initPair(pairF, pairCondF, zInit);
   half* cH = HALF ? scratch<half>("tf.cH", (size_t)n * D_.C) : nullptr;
-  half* c1H = HALF && nRecycle > 1 ? scratch<half>("tf.c1H", (size_t)n * D_.C) : nullptr;
+  half* c1H = HALF && cycles > 1 ? scratch<half>("tf.c1H", (size_t)n * D_.C) : nullptr;
   if (cH) toHalf(c, cH, (size_t)n * D_.C);
   if (c1H) toHalf(c1, c1H, (size_t)n * D_.C);
   const float* gb = precomputeCond(c, n, D_.layers, D_.D, D_.C, "nn.transformer_layers.", D_.ln);
 
-  for (int cycle = 0; cycle < nRecycle; ++cycle) {
-    recycleIn(sInit, zInit, s, z);
+  for (int cycle = 0; cycle < cycles; ++cycle) {
+    if (D_.hasRecycle) {
+      recycleIn(sInit, zInit, s, z);
+    } else {
+      copy(s, sInit, (size_t)n * D_.D * 4);
+      if (D_.P > 0 && z.any()) {
+        if (z.h) copy(z.h, zInit.h, nn * D_.P * 2);
+        else copy(z.f, zInit.f, nn * D_.P * 4);
+      }
+    }
     const float* cc = cycle == 0 ? c : c1;
     const half* ccH = cycle == 0 ? cH : c1H;
     const float* ccGb = cycle == 0 ? gb : precomputeCond(c1, n, D_.layers, D_.D, D_.C, "nn.transformer_layers.", D_.ln);
     for (int i = 0; i < D_.layers; ++i) {
       tokenLayer(i, s, z, cc, ccH, ccGb);
-      if (i < (int)D_.hasPairUpdate.size() && D_.hasPairUpdate[(size_t)i]) pairUpdate(i, s, z);
+      if (D_.P > 0 && i < (int)D_.hasPairUpdate.size() && D_.hasPairUpdate[(size_t)i]) pairUpdate(i, s, z);
     }
   }
   heads(s, bbCa, latents, logits, insertion);

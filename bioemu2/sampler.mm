@@ -11,6 +11,7 @@
 // each centred on its own mean, and is the denoiser's coords_cond.
 #include "bioemu2.h"
 #include "json.h"
+#include "structure.h"
 #include "../cpp/af3/src/rigid.cuh"     // (host code: the realigning samplers' weighted Kabsch, shared to the bit)
 #include <cmath>
 #include <cstring>
@@ -148,6 +149,29 @@ std::vector<std::vector<std::vector<float>>> propagate(const Denoiser& d, const 
   return frames;
 }
 
+std::vector<std::vector<std::vector<float>>> propagateSteered(const Denoiser& d, const SamplerSettings& s,
+                                                              const std::string& sampler, const std::string& potentials,
+                                                              uint64_t seed, int n, int chain, const std::vector<float>& x0,
+                                                              int resamplingGroupSize) {
+  const int N = d.N;
+  const std::vector<float> mask = atomMask(N);
+  std::vector<std::vector<float>> prev(n, x0);
+  std::vector<std::vector<std::vector<float>>> frames(n);
+  for (int k = 0; k < chain; ++k) {
+    std::vector<std::vector<float>> comps = prev;
+    for (auto& c : comps) centreMasked(c, mask);
+    std::vector<std::vector<float>> end =
+        steeredFold(d, s, sampler, potentials, seed * 7919ull + (uint64_t)k, n, resamplingGroupSize, &comps, false);
+    for (int p = 0; p < n; ++p) {
+      rigidAlign(end[p], prev[p], mask, N);
+      for (int a = 0; a < N; ++a) if (!mask[a]) end[p][a * 3] = end[p][a * 3 + 1] = end[p][a * 3 + 2] = 0.f;
+      frames[p].push_back(end[p]);
+      prev[p] = std::move(end[p]);
+    }
+  }
+  return frames;
+}
+
 // the records of pdb.template (the featuriser's: an atom's index as x * 1000 + y) with these coordinates
 void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x) {
   std::ifstream in(templatePath);
@@ -168,9 +192,32 @@ void writePdb(const std::string& templatePath, const std::string& out, const std
   writeWhole(out, text.data(), text.size());
 }
 
-static std::string stemOf(const std::string& pdb) {
-  return pdb.size() > 4 && pdb.substr(pdb.size() - 4) == ".pdb" ? pdb.substr(0, pdb.size() - 4) : pdb;
+std::string structureStem(const std::string& path) {
+  return path.size() > 4 && (path.substr(path.size() - 4) == ".pdb" || cifPath(path)) ? path.substr(0, path.size() - 4) : path;
 }
+
+void writeStructure(const std::string& dir, const std::string& out, const std::vector<float>& x) {
+  if (!cifPath(out)) { writePdb(dir + "/pdb.template", out, x); return; }
+  std::ifstream in(dir + "/confidence.template.json");
+  if (!in) die("no %s/confidence.template.json (the featuriser writes it)", dir.c_str());
+  const Json j = Json::parse(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
+  if (!j.get("atoms")) die("Re-featurise this BioEmu2 input to write mmCIF");
+  std::vector<ScoreAtom> atoms;
+  for (auto& row : j.get("atoms")->arr) {
+    const auto& v = row.arr;
+    ScoreAtom a;
+    a.slot = (size_t)v[0].num; a.chain = v[1].str; a.seq = (int)v[2].num;
+    a.res = a.comp = v[3].str; a.name = v[4].str; a.element = v[5].str;
+    a.molecule = (int)v[6].num; a.het = v[7].num != 0; a.icode = ' ';
+    atoms.push_back(std::move(a));
+  }
+  std::vector<std::pair<size_t, size_t>> bonds;
+  if (auto* bp = j.get("bonds"))
+    for (auto& pair : bp->arr) bonds.push_back({(size_t)pair.arr[0].num, (size_t)pair.arr[1].num});
+  try { writeCif(out, x, nullptr, atoms, bonds); }
+  catch (const std::exception& e) { die("%s", e.what()); }
+}
+
 // <stem>_confidences.json and <stem>_summary_confidences.json in AlphaFold 3's layout: the contact probabilities and the
 // token ids in the job's token order - and NO pLDDT, PAE or pTM, which the checkpoint has no head for: null, not invented
 void writeConfidences(const std::string& dir, const std::string& pdb, int T, const std::vector<float>& contacts) {
@@ -196,7 +243,7 @@ void writeConfidences(const std::string& dir, const std::string& pdb, int T, con
   s += "],\n \"token_res_ids\": [";
   for (int i = 0; i < n; ++i) s += (i ? ", " : "") + std::to_string((int)res[i].num);
   s += "],\n \"note\": \"BioEmu2 has no confidence head: pLDDT, PAE and pTM are not predicted\"}\n";
-  const std::string stem = stemOf(pdb);
+  const std::string stem = structureStem(pdb);
   writeWhole(stem + "_confidences.json", s.data(), s.size());
   const std::string sum = "{\"ptm\": null, \"iptm\": null, \"mean_plddt\": null, \"ranking_score\": null,"
                           " \"note\": \"BioEmu2 has no confidence head\"}\n";

@@ -22,7 +22,7 @@ struct ScaleRowsHArgs { DP(half) x; DP(half) y; CP(float) mask; u64 rows; uint C
 struct CastArgs { CP(float) x; DP(half) y; u64 n; };
 
 // ---------------------------------------------------------------- the embedder
-struct RelIdx { CP(int) ri; CP(int) ti; CP(int) asym; CP(int) ent; CP(int) sym; };
+struct RelIdx { CP(int) ri; CP(int) ti; CP(int) asym; CP(int) ent; CP(int) sym; CP(float) cyc; };
 // pair[i][j] = left[i] + right[j] (+ add[ij] or add[0])
 // (dropOn: protenix's MC dropout on `add`, the recycled term - element (ij, c) kept where its hash of dropKey reaches
 // dropThreshold, scaled by dropScale: shared/af3/msa-draw.js mcDropoutKeep)
@@ -105,18 +105,18 @@ struct EncoderStartArgs { CP(float) qStart; CP(float) pos; CP(float) atomMask; C
 struct AggregateArgs { CP(float) projected; CP(int) idx; CP(float) gmask; CP(float) atomMask; CP(float) tokenBias; DP(float) out;
                        CP(float) scale; CP(float) shift; DP(half) xOut; CP(float) fScale; CP(float) fShift; DP(half) fOut;
                        u64 rows, q1; uint tokens, dense, Cp, ld; float eps; uint raw; };
-// target_feat: [aatype one-hot 31 | profile 31 | deletion mean | atom features 384]
-struct TargetFeatArgs { CP(int) aatype; CP(float) profile; CP(float) delMean; CP(float) atom; DP(float) out; uint tokens, pad; };
+// target_feat: [aatype one-hot 31 | profile 31 | deletion mean | atom features 384 (| DNA-unknown 2)]
+struct TargetFeatArgs { CP(int) aatype; CP(float) profile; CP(float) delMean; CP(float) atom; CP(int) isDna; DP(float) out; uint tokens, dn; };
 // boltz2's: the atom columns plus six bias-free projections
 struct TargetFeatSumArgs { DP(float) tf; CP(int) aatype; CP(float) profile; CP(float) delMean; CP(int) isDna; CP(int) isRna; CP(int) isLigand;
-                           CP(int) isModified; CP(float) wRes; CP(float) wProf; CP(float) wMol; CP(float) wMethod; CP(float) wMod;
-                           CP(float) dnRes; CP(float) dnProf; uint tokens, C; };   // (dn*: Boltz's DNA unknown, null before its rows)
+                           CP(int) isModified; CP(float) cyclicPeriod; CP(float) wRes; CP(float) wProf; CP(float) wMol; CP(float) wCyclic;
+                           CP(float) wMethod; CP(float) wMod; CP(float) dnRes; CP(float) dnProf; uint tokens, C; };   // (dn*: Boltz's DNA unknown, null before its rows)
 
 // ---------------------------------------------------------------- the diffusion module
 // rows [p0, p0 + rows) of [trunk pair (Czt) | the relative one-hot (139)]
 struct PairFeatArgs { CP(float) trunkPair; RelIdx r; DP(float) out; u64 p0, rows; uint n, Czt; };
-// out[r] = [a[r] | b[r]] with zero columns at p0 and p1 (-1: none)
-struct ConcatPadArgs { CP(float) a; CP(float) b; DP(float) out; uint rows, wa, wb; int p0, p1; uint pad; };
+// out[r] = [a[r] | b[r]] with columns inserted at p0 and p1 (-1: none): zero, or b's last `tail` (2) columns
+struct ConcatPadArgs { CP(float) a; CP(float) b; DP(float) out; uint rows, wa, wb; int p0, p1; uint tail, pad; };
 struct FourierArgs { CP(float) w; CP(float) b; DP(float) out; uint n, K; float levels[32]; };
 struct SingleBatchInitArgs { CP(float) base; CP(float) projs; DP(float) out; uint K, n, Cs, pad; };
 // the transformer conditioning's per-row norms + cast: cn = LN0(cond), ch = half(cond), padded rows [n, pn) zeroed

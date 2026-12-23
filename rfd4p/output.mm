@@ -89,8 +89,13 @@ rfd4p::GenOut decoderPostprocess(int n, const float* caNm, const int* seq, const
       if (!(legal && present)) continue;
       out.atomMask[(size_t)i * 37 + a] = 1;
       for (int k = 0; k < 3; ++k) {
-        const float rel = a == 1 ? 0.f : coorsFlat[(size_t)row * 111 + a * 3 + k];
-        out.coors[(size_t)i * 111 + a * 3 + k] = (float)((double)(rel + caNm[i * 3 + k]) * 10);
+        if (DD_.absCoors) {
+          const float coord = a == 1 ? caNm[i * 3 + k] : coorsFlat[(size_t)row * 111 + a * 3 + k];
+          out.coors[(size_t)i * 111 + a * 3 + k] = (float)((double)coord * 10);
+        } else {
+          const float rel = a == 1 ? 0.f : coorsFlat[(size_t)row * 111 + a * 3 + k];
+          out.coors[(size_t)i * 111 + a * 3 + k] = (float)((double)(rel + caNm[i * 3 + k]) * 10);
+        }
       }
     }
   }
