@@ -94,9 +94,10 @@ struct Device {
   Stats stats;
   // scratch
   std::map<std::string, std::pair<void*, size_t>> scratch;
+  std::map<uint64_t, std::pair<uint64_t, size_t>> zeroed;        // allocation base -> {ptr, bytes} zeroed by zeroOnce
   // SHARED SCRATCH (shareScratch): the large buffers of a port's named families alias slots no buffer of their own
   // family, or of one nested with it, holds
-  struct Slot { void* p = nullptr; size_t bytes = 0; std::set<std::string> holders; };
+  struct Slot { void* p = nullptr; size_t bytes = 0; std::set<std::string> holders; std::string last; };
   std::vector<Slot> slots;
   std::map<std::string, std::pair<int, size_t>> sharedName;     // a shared buffer's slot and the bytes it asked
   std::vector<std::pair<std::string, std::string>> families;     // prefix, family
@@ -189,6 +190,7 @@ struct Device {
     // total wrapped at the first burial, and every alloc() after it waited for the GPU: 256 waits in a 64-residue
     // ESMFold2 run, 39 without)
     if (!idle()) { graveyard.push_back({committedSeq + (cb ? 1 : 0), it->second.buf}); buried += it->second.buf.length; }   // (work issued may read it)
+    zeroed.erase(it->second.addr);
     allocs.erase(it);
     residentDirty = true;
   }
@@ -462,6 +464,7 @@ void* scratchBytes(const std::string& name, size_t bytes) {
       d.allocName = nullptr;
       slot.bytes = bytes;
     }
+    if (slot.last != name) { d.zeroed.erase((uint64_t)slot.p); slot.last = name; }
     sh->second.second = std::max(sh->second.second, bytes);
     return slot.p;
   }
@@ -498,6 +501,7 @@ void* scratchBytes(const std::string& name, size_t bytes) {
       slot.bytes = bytes;
     }
     slot.holders.insert(name);
+    if (slot.last != name) { d.zeroed.erase((uint64_t)slot.p); slot.last = name; }
     d.sharedName[name] = {pick, bytes};
     return slot.p;
   }
@@ -532,6 +536,7 @@ void releaseScratch(std::initializer_list<const char*> prefixes) {
     if (slot.holders.empty()) { d.release(slot.p); slot = Device::Slot{}; }
     it = d.sharedName.erase(it);
   }
+  d.zeroed.clear();
   d.stagePeak = d.held;
 }
 size_t scratchHeld() { size_t s = 0; for (auto& e : D().scratchEntries()) s += e.second; return s; }
@@ -575,6 +580,7 @@ void unmapFile(void* p) {
   auto it = d.allocs.find((uint64_t)p);
   if (it == d.allocs.end()) die("unmapFile of a pointer that is not a mapping");
   if (!d.idle()) { d.graveyard.push_back({d.committedSeq + (d.cb ? 1 : 0), it->second.buf}); d.buried += it->second.buf.length; }
+  d.zeroed.erase(it->second.addr);
   d.allocs.erase(it);
   d.residentDirty = true;
 }
@@ -591,6 +597,17 @@ void fill(void* p, int byte, size_t bytes) {
   if (d.idle()) { memset(d.host(p), byte, bytes); return; }
   FillArgs a{(uchar*)p, bytes, (uint)(byte & 255), 0};
   run1d("lf_fill", (((uint64_t)p & 15) == 0 ? std::max<size_t>(bytes / 16, 16) : bytes), a);
+}
+void zeroOnce(void* p, size_t bytes) {
+  if (!bytes) return;
+  Device& d = D();
+  std::lock_guard<std::recursive_mutex> l(d.mu);
+  d.host(p, bytes);
+  const uint64_t addr = (uint64_t)p, base = d.find(addr)->addr;
+  auto it = d.zeroed.find(base);
+  if (it != d.zeroed.end() && it->second.first == addr && it->second.second >= bytes) return;
+  fill(p, 0, bytes);
+  d.zeroed[base] = {addr, bytes};
 }
 void padZero(half* planes, size_t count, int n, int np) {
   if (np <= n || !count) return;

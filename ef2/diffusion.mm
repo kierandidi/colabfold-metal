@@ -330,11 +330,9 @@ static void tokenBlock(const Denoiser& d, const float* G, float* a, int b, const
   half* x = scratch<half>("tb.x", prows * C);
   half* qkvg = scratch<half>("tb.qkvg", prows * 4 * C);
   half* ctx = scratch<half>("tb.ctx", prows * C);
-  static const void* zeroed = nullptr; static size_t zeroedRows = 0;
-  if (prows != (size_t)T && (zeroed != x || zeroedRows != prows)) {
-    if (!skipFirstAda) fill(x, 0, prows * C * sizeof(half));
-    fill(ctx, 0, prows * C * sizeof(half));
-    zeroed = x; zeroedRows = prows;
+  if (prows != (size_t)T) {
+    zeroOnce(x + (size_t)T * C, (prows - (size_t)T) * C * sizeof(half));
+    zeroOnce(ctx + (size_t)T * C, (prows - (size_t)T) * C * sizeof(half));
   }
   if (!skipFirstAda) adaLN(d, G, a, x, 4 * b, B + "attention/adaln/", pendingY, pendingGate);
   pendingY = pendingGate = nullptr;
@@ -397,11 +395,7 @@ static void denoiseStep(const Denoiser& d, const float* xNoisy, float* xDenoised
   float* a = scratch<float>("dn.a", (size_t)T * Ct);
   size_t prows = ((size_t)T + 15) / 16 * 16;
   half* tbx = scratch<half>("tb.x", prows * Ct);
-  static const void* zeroedTbx = nullptr; static size_t zeroedTbxRows = 0;
-  if (prows > (size_t)T && (zeroedTbx != tbx || zeroedTbxRows != prows)) {
-    fill(tbx + (size_t)T * Ct, 0, (prows - (size_t)T) * Ct * sizeof(half));
-    zeroedTbx = tbx; zeroedTbxRows = prows;
-  }
+  if (prows > (size_t)T) zeroOnce(tbx + (size_t)T * Ct, (prows - (size_t)T) * Ct * sizeof(half));
   const bool fuseAda0 = d.tokenBlocks > 0 && Ct == 768 && ((d.entries * Ct) & 3) == 0;
   if (fuseAda0) {
     int sgs = T <= 256 ? 2 : 8;

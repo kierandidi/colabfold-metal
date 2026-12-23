@@ -237,13 +237,7 @@ static void transitionT(T* x, size_t rows, int C, const std::string& pre, const 
   size_t chunk = std::min(rows, std::max<size_t>(64, ((size_t)128 << 20) / (3 * (size_t)I)));
   half* xn = scratch<half>(std::string(scratchPrefix) + "xn", std::max(chunk, rp) * C);
   half* g = scratch<half>(std::string(scratchPrefix) + "g", std::max(chunk, rp) * I);
-  if (padSt) {
-    static const half* zeroedXn = nullptr; static size_t zeroedRows = 0;
-    if (xn != zeroedXn || rows != zeroedRows) {
-      fill(xn + rows * C, 0, (rp - rows) * C * sizeof(half));
-      zeroedXn = xn; zeroedRows = rows;
-    }
-  }
+  if (padSt) zeroOnce(xn + rows * C, (rp - rows) * C * sizeof(half));
   const half* wp = swigluPairs(pre + ".transition1", C, I);
   // the input norm the previous update emitted, whole, read a chunk at a time - and the next norms emitted a chunk at a
   // time, each chunk's rows of pr.x / pr.x2 written once the chunk's SwiGLU has read them (a long pair runs in chunks:
@@ -436,12 +430,8 @@ static void singleTrackT(float* single, const T* pair, const Masks& m, int n, in
   half* qkvg = scratch<half>("st.qkvg", np * 4 * Wd);
   half* o = scratch<half>("st.o", np * Wd);
   if (np > (size_t)n) {
-    static const half *zeroedNrm = nullptr, *zeroedO = nullptr; static int zeroedN = 0;
-    if (nrm != zeroedNrm || o != zeroedO || n != zeroedN) {
-      fill(nrm + (size_t)n * Cs, 0, (np - n) * Cs * sizeof(half));
-      fill(o + (size_t)n * Wd, 0, (np - n) * Wd * sizeof(half));
-      zeroedNrm = nrm; zeroedO = o; zeroedN = n;
-    }
+    zeroOnce(nrm + (size_t)n * Cs, (np - n) * Cs * sizeof(half));
+    zeroOnce(o + (size_t)n * Wd, (np - n) * Wd * sizeof(half));
   }
   const std::string tn = B + ".singleTransition.inputLayerNorm";
   if (half* b = takeEmitted(single, A + ".layerNorm")) {

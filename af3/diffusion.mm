@@ -353,12 +353,10 @@ static void transformer(float* act, const float* gNorm, const float* gRaw, bool 
   int I = C * factor;
   half* gated = scratch<half>("dt.gated", prows * I);
   float* proj = scratch<float>("dt.proj", prows * C);
-  static const void* zeroed = nullptr; static size_t zeroedRows = 0;
-  if (prows != rows && (zeroed != x || zeroedRows != prows)) {
-    fill(x + rows * C, 0, (prows - rows) * C * 2);
-    fill(o + rows * Wd, 0, (prows - rows) * Wd * 2);
-    fill(tn + rows * C, 0, (prows - rows) * C * 2);
-    zeroed = x; zeroedRows = prows;
+  if (prows != rows) {
+    zeroOnce(x + rows * C, (prows - rows) * C * 2);
+    zeroOnce(o + rows * Wd, (prows - rows) * Wd * 2);
+    zeroOnce(tn + rows * C, (prows - rows) * C * 2);
   }
   const float* pendY = nullptr; const float* pendGate = nullptr;
   for (int b = 0; b < D.nblocks; ++b) {
@@ -527,11 +525,7 @@ static float* denoise(const float* x, float level, float* eulerX = nullptr, floa
     single = singleConditioning(level);
     size_t pn = ((size_t)n + 15) / 16 * 16;
     half* sn = scratch<half>("dn.sn", pn * Cs);
-    static const half* zeroedSn = nullptr; static size_t zeroedSnRows = 0;
-    if (pn > (size_t)n && (sn != zeroedSn || pn != zeroedSnRows)) {
-      fill(sn + (size_t)n * Cs, 0, (pn - n) * Cs * sizeof(half));
-      zeroedSn = sn; zeroedSnRows = pn;
-    }
+    if (pn > (size_t)n) zeroOnce(sn + (size_t)n * Cs, (pn - n) * Cs * sizeof(half));
     if (hasW("diffusion.singleCondEmbeddingNormScale"))
       ln(single, sn, n, Cs, "diffusion.singleCondEmbeddingNormScale", "diffusion.singleCondEmbeddingNormOffset");
     else toHalf(single, sn, (size_t)n * Cs);

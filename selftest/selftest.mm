@@ -771,6 +771,55 @@ int main() {
     snprintf(l, sizeof l, "C %d -> f16", C);
     report(l, relRms(ref, std::vector<float>(h.begin(), h.end())), 1e-3);
   }
+  printf("zeroOnce\n");
+  {
+    auto checkBytes = [](const char* what, const uint8_t* p, size_t n, uint8_t want) {
+      auto got = download(p, n);
+      bool ok = true;
+      for (uint8_t v : got) if (v != want) { ok = false; break; }
+      if (!ok) ++failures;
+      printf("  %-58s %s\n", what, ok ? "ok" : "FAIL");
+    };
+    uint8_t* p = scratch<uint8_t>("zt.a", 256);
+    fill(p, 0x7f, 256);
+    zeroOnce(p + 128, 128);
+    checkBytes("initial tail zero preserves prefix", p, 128, 0x7f);
+    checkBytes("initial tail zero clears tail", p + 128, 128, 0);
+    fill(p + 128, 0x55, 128);
+    zeroOnce(p + 128, 128);
+    checkBytes("repeat call skips fill while cached", p + 128, 128, 0x55);
+    releaseScratch({"zt."});
+    uint8_t* p2 = scratch<uint8_t>("zt.a", 256);
+    fill(p2, 0x7f, 256);
+    zeroOnce(p2 + 128, 128);
+    checkBytes("releaseScratch invalidates zeroOnce", p2 + 128, 128, 0);
+    fill(p2 + 64, 0x33, 192);
+    zeroOnce(p2 + 64, 192);
+    checkBytes("new tail offset re-zeros", p2 + 64, 192, 0);
+    fill(p2 + 128, 0x44, 128);
+    zeroOnce(p2 + 128, 128);
+    checkBytes("returning to prior offset re-zeros", p2 + 128, 128, 0);
+    p2 = scratch<uint8_t>("zt.a", 512);
+    fill(p2, 0x66, 512);
+    zeroOnce(p2 + 128, 128);
+    checkBytes("scratch growth invalidates zeroOnce", p2 + 128, 128, 0);
+    fill(p2 + 128, 0x22, 256);
+    zeroOnce(p2 + 128, 256);
+    checkBytes("larger byte range at same offset re-zeros", p2 + 128, 256, 0);
+    releaseScratch({"zt."});
+    shareScratch({{"za.", "fa"}, {"zb.", "fb"}}, {});
+    const size_t big = 32u << 20;
+    uint8_t* a = scratch<uint8_t>("za.buf", big);
+    fill(a + big - 256, 0x7f, 256);
+    zeroOnce(a + big - 256, 256);
+    uint8_t* b = scratch<uint8_t>("zb.buf", big);
+    fill(b + big - 256, 0x5a, 256);
+    a = scratch<uint8_t>("za.buf", big);
+    zeroOnce(a + big - 256, 256);
+    checkBytes("shared scratch slot reuse invalidates zeroOnce", a + big - 256, 256, 0);
+    releaseScratch({"za.", "zb."});
+    shareScratch({}, {});
+  }
   printStats();
   printf("%s\n", failures ? "FAILED" : "all passed");
   return failures ? 1 : 0;
