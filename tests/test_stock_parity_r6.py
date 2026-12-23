@@ -129,13 +129,17 @@ def _read(rel: str) -> str:
                 "a.alphaX = (float)sc.alphaX;",
                 "a.alphaV = (float)sc.alphaV;",
                 "a.sigmaEps = (float)sc.sigmaEps;",
-                'M.meta(std::string("meta/samp") + tag + "Param", cfgParam)',
+                'exactIntMeta(std::string("meta/samp") + tag + "Param", cfgParam)',
+                'exactIntMeta("meta/chirOff", -1)',
+                'exactIntMetaRequired("meta/steps")',
                 "a.param = (uint)m.outputParam;",
             ],
         ),
         (
             "rfd4p/main.mm",
             [
+                '#include "spec_policy.h"',
+                "rfd4p_policy::validateJobSpecTsrParams(specText, exampleId)",
                 "if (D_.P > 0) check(\"z_init\", \"zInit\"",
                 "const int effCycles = D_.hasRecycle ? D_.nRecycle : 1;",
                 "if (D_.P > 0) loadZ(\"o/\" + zFrom);",
@@ -257,6 +261,13 @@ def test_stock_parity_static_markers(rel: str, required: list[str]) -> None:
         assert text.index("rfd4p_policy::validTsrParams(") < text.index("rfd4p::buildSchedule("), (
             "validTsrParams must guard vf_tsr parameters before buildSchedule"
         )
+        assert "(int)M.meta(" not in text and "(int)meta(" not in text, (
+            "rfd4p/sampler.mm must route every integer metadata read through exactIntMeta/exactIntMetaRequired"
+        )
+    if rel == "rfd4p/main.mm":
+        assert text.index("rfd4p_policy::validateJobSpecTsrParams(") < text.index("rfd4p::featurise::run("), (
+            "validateJobSpecTsrParams must guard --job specs before rfd4p::featurise::run"
+        )
 
 
 # ------------------------------------------------------------------ 2. Full clang++ C++17 syntax check
@@ -350,6 +361,7 @@ HOST_HARNESS_SRC = r"""
 #include "ef2/run_policy.h"
 #include "ef2/inference.h"
 #include "rfd4p/policy.h"
+#include "rfd4p/spec_policy.h"
 #include "cpp/structure.h"
 #include "cpp/featurise/ptm.h"
 #include "cpp/rfd4p/src/schedule.h"
@@ -585,14 +597,20 @@ static void test_rfd4p() {
         }
       }
     }
-    // sc mode endpoint guards: dt==0 with gt==NaN -> exact no-op; 1-t <= 1e-12 with dt>0 -> pure finite drift
+    // sc mode endpoint guards: dt==0 with gt==NaN -> exact no-op; 1-t > 0 -> exact finite stochastic step;
+    // 1-t <= 0 with dt>0 -> pure finite drift
     const auto scNoop = rfd4p_policy::computeSimStepCoefs(2, true, 1.0, 0.0, NAN, 1.0, 1.0, 1.0);
     assert(scNoop.alphaX == 1.0 && scNoop.alphaV == 0.0 && scNoop.sigmaEps == 0.0);
-    const auto scEnd = rfd4p_policy::computeSimStepCoefs(2, true, 1.0 - 1e-13, 1e-13, 1.0, 1.0, 1.0, 1.0);
-    assert(scEnd.alphaX == 1.0 && approx(scEnd.alphaV, 1e-13, 1e-20) && scEnd.sigmaEps == 0.0);
+    const double tNear = 1.0 - 1e-13;
+    const double dtNear = 1.0 - tNear;
+    const auto scNear = rfd4p_policy::computeSimStepCoefs(2, true, tNear, dtNear, 1.0, 1.0, 1.0, 1.0);
+    assert(approx(scNear.alphaX, 0.0, 1e-12) && approx(scNear.alphaV, 1.0, 1e-12) &&
+           approx(scNear.sigmaEps, std::sqrt(2.0 * dtNear), 1e-15));
+    const auto scAtOne = rfd4p_policy::computeSimStepCoefs(2, true, 1.0, 1e-13, 1.0, 1.0, 1.0, 1.0);
+    assert(scAtOne.alphaX == 1.0 && approx(scAtOne.alphaV, 1e-13, 1e-20) && scAtOne.sigmaEps == 0.0);
 
-    // v3 Finding 1 + v4 Findings 1 & 2: invalid tsr_k <= 0 rejected before buildSchedule, computeTsrCoefs
-    // never emits NaN for (tsr_k=0, tsr_sigma=1, t=0.5005), and tsr_sigma==0 preserves r==1 even near t->1
+    // v3 Finding 1 + v4/v5 Findings: invalid tsr_k <= 0 rejected before buildSchedule and before featurise::run,
+    // exact double-precision TSR/stochastic updates for every 1-t > 0 without arbitrary 1e-12 cutoff
     assert(!rfd4p_policy::validTsrParams(0.0, 1.0));
     assert(!rfd4p_policy::validTsrParams(-2.0, 1.0));
     assert(!rfd4p_policy::validTsrParams(1.0, -0.5));
@@ -608,28 +626,33 @@ static void test_rfd4p() {
       const auto cNeg = rfd4p_policy::computeSimStepCoefs(0, stochFlag, 0.5005, 0.05, 1.0, 1.0, -1.0, 1.0);
       assert(std::isfinite(cNeg.alphaX) && std::isfinite(cNeg.alphaV) && std::isfinite(cNeg.sigmaEps));
     }
-    // v4 Finding 2: p=14, k=1e12, sigma=0 near endpoint (1-t <= 1e-12) must stay r=1 (alphaV == dt, not k*dt)
+    // v5 Finding 1A: (sigma=1e-20, K=1e12, log p=14, 20 steps, step 18) -> r=1.0000000000000018, alphaV=2.00506e-13
     {
-      rfd4p::ModalityCfg cfg14 = rfd4p::defaultSampler().m[0];
-      cfg14.schedule = {"log", 14.0, 0, 1};
-      cfg14.step.tsrK = 1e12;
-      cfg14.step.tsrSigma = 0.0;
-      auto sch14 = rfd4p::buildSchedule(cfg14, 20);
-      bool checkedNearEnd = false;
-      for (int st = 0; st < 20; ++st) {
-        const double td = sch14.ts[(size_t)st];
-        const double dtD = sch14.ts[(size_t)st + 1] - td;
-        if (1.0 - td <= 1e-12 && dtD > 0.0) {
-          checkedNearEnd = true;
-          const auto tsr0 = rfd4p_policy::computeTsrCoefs(0, td, 1e12, 0.0);
-          assert(tsr0.r == 1.0 && tsr0.oneMinusR == 0.0 && tsr0.vsCoef == 0.0);
-          const auto step0 = rfd4p_policy::computeSimStepCoefs(0, false, td, dtD, 0.0, 1.0, 1e12, 0.0);
-          assert(step0.alphaX == 1.0 && approx(step0.alphaV, dtD, 1e-20) && step0.alphaV < 1e-10);
-        }
-      }
-      assert(checkedNearEnd);
+      rfd4p::ModalityCfg cfg14a = rfd4p::defaultSampler().m[0];
+      cfg14a.schedule = {"log", 14.0, 0, 1};
+      cfg14a.step.tsrK = 1e12;
+      cfg14a.step.tsrSigma = 1e-20;
+      auto sch14a = rfd4p::buildSchedule(cfg14a, 20);
+      const double td = sch14a.ts[18], dtD = sch14a.ts[19] - td;
+      const auto tsr18 = rfd4p_policy::computeTsrCoefs(0, td, 1e12, 1e-20);
+      assert(approx(tsr18.r, 1.0000000000000018, 1e-15));
+      const auto ode18 = rfd4p_policy::computeSimStepCoefs(0, false, td, dtD, 0.0, 1.0, 1e12, 1e-20);
+      assert(approx(ode18.alphaV, 2.005063e-13, 1e-17));
     }
-    // v4 Finding 3: non-integer / non-finite metadata floats (e.g. -0.5) rejected before int truncation
+    // v5 Finding 1B: (sigma=0, tLimOde=1, log p=14, 20 steps, step 18) stochastic -> alphaX=0.174071, sigmaEps=6.30116e-7
+    {
+      rfd4p::ModalityCfg cfg14b = rfd4p::defaultSampler().m[0];
+      cfg14b.schedule = {"log", 14.0, 0, 1};
+      cfg14b.step.tsrK = 16.0;
+      cfg14b.step.tsrSigma = 0.0;
+      cfg14b.step.tLimOde = 1.0;
+      auto sch14b = rfd4p::buildSchedule(cfg14b, 20);
+      const double td = sch14b.ts[18], dtD = sch14b.ts[19] - td, gtD = sch14b.gt[18];
+      const auto sde18 = rfd4p_policy::computeSimStepCoefs(0, true, td, dtD, gtD, 1.0, 16.0, 0.0);
+      assert(approx(sde18.alphaX, 0.174071, 1e-5));
+      assert(approx(sde18.sigmaEps, 6.30116e-7, 1e-11));
+    }
+    // v4/v5 Finding 2: non-integer / non-finite metadata floats (e.g. -0.5 on chirOff/distOff) rejected before int cast
     {
       int parsed = 99;
       assert(!rfd4p_policy::parseExactIntMeta(-0.5, parsed));
@@ -640,6 +663,34 @@ static void test_rfd4p() {
       assert(rfd4p_policy::parseExactIntMeta(0.0, parsed) && parsed == 0);
       assert(rfd4p_policy::parseExactIntMeta(-1.0, parsed) && parsed == -1);
       assert(rfd4p_policy::parseExactIntMeta(30.0, parsed) && parsed == 30);
+    }
+    // v5 Finding 3: --job spec pre-validation rejects vf_tsr tsr_k <= 0 / tsr_sigma < 0 before featurise::run
+    {
+      const std::string badJson =
+          "{\"contig\":\"50\",\"sampling\":{\"bb_ca\":{\"simulation_step_params\":"
+          "{\"sampling_mode\":\"vf_tsr\",\"tsr_k\":0,\"tsr_sigma\":1}}}}";
+      assert(!rfd4p_policy::validateJobSpecTsrParams(badJson).empty());
+
+      const std::string badYaml =
+          "contig: \"50\"\n"
+          "sampling:\n"
+          "  local_latents:\n"
+          "    step:\n"
+          "      tsr_k: -2\n";
+      assert(!rfd4p_policy::validateJobSpecTsrParams(badYaml).empty());
+
+      const std::string badNegSigma =
+          "{\"contig\":\"50\",\"sampling\":{\"bb_ca\":{\"step\":{\"tsr_sigma\":-0.1}}}}";
+      assert(!rfd4p_policy::validateJobSpecTsrParams(badNegSigma).empty());
+
+      const std::string goodJson =
+          "{\"contig\":\"50\",\"sampling\":{\"bb_ca\":{\"simulation_step_params\":"
+          "{\"sampling_mode\":\"vf_tsr\",\"tsr_k\":16,\"tsr_sigma\":3}}}}";
+      assert(rfd4p_policy::validateJobSpecTsrParams(goodJson).empty());
+
+      const std::string vfModeZeroK =
+          "{\"contig\":\"50\",\"sampling\":{\"bb_ca\":{\"step\":{\"sampling_mode\":\"vf\",\"tsr_k\":0}}}}";
+      assert(rfd4p_policy::validateJobSpecTsrParams(vfModeZeroK).empty());
     }
   }
 

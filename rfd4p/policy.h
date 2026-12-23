@@ -299,32 +299,40 @@ struct TsrStepCoefs {
   double vsCoef = 0.0;
 };
 
-// Compute vf_tsr coefficients in double precision without Inf/NaN near t -> 1 or tsrK -> 0.
-// Writing r = tsrK * (A + 1) / (A + tsrK) and 1 - r = A * (1 - tsrK) / (A + tsrK) avoids
-// dividing by tsrK and preserves the exact finite limit r = 0, 1 - r = 1 at tsrK = 0, A > 0.
-// When tsrSigma == 0, A == 0 identically for every t < 1, so r = 1, oneMinusR = 0, vsCoef = 0.
+// Compute vf_tsr coefficients in double precision for every t < 1 without arbitrary near-1
+// cutoffs or intermediate overflow: ratio = (t * tsrSigma) / (1 - t), A = ratio * ratio.
+// Normalizing by max(A, tsrK) avoids dividing by tsrK == 0 and avoids A * tsrK overflow while
+// keeping full 53-bit precision across tiny A and large tsrK.
 inline TsrStepCoefs computeTsrCoefs(int mode, double t, double tsrK, double tsrSigma) {
   if (mode != 0) return {};
   if (!std::isfinite(t) || !std::isfinite(tsrK) || !std::isfinite(tsrSigma) || tsrK < 0.0 || tsrSigma < 0.0)
     return {};
   if (tsrSigma == 0.0) return {};
   const double oneMinusT = 1.0 - t;
-  if (oneMinusT <= 1e-12) {
+  if (oneMinusT <= 0.0) {
     const double r = tsrK;
     const double oneMinusR = 1.0 - tsrK;
     return {r, oneMinusR, t != 0.0 ? oneMinusR / t : 0.0};
   }
-  const double ratio = t / oneMinusT;
-  const double A = ratio * ratio * tsrSigma * tsrSigma;
+  const double ratio = (t * tsrSigma) / oneMinusT;
+  const double A = ratio * ratio;
   double r, oneMinusR;
-  if (!std::isfinite(A) || A > 1e150) {
+  if (!std::isfinite(A)) {
     r = tsrK;
     oneMinusR = 1.0 - tsrK;
+  } else if (A == 0.0) {
+    r = 1.0;
+    oneMinusR = 0.0;
+  } else if (A <= tsrK) {
+    const double a = A / tsrK;
+    const double denom = a + 1.0;
+    r = (A + 1.0) / denom;
+    oneMinusR = a * (1.0 - tsrK) / denom;
   } else {
-    const double denom = A + tsrK;
-    if (!(denom > 0.0) || !std::isfinite(denom)) return {};
-    r = tsrK * (A + 1.0) / denom;
-    oneMinusR = A * (1.0 - tsrK) / denom;
+    const double u = tsrK / A;
+    const double denom = 1.0 + u;
+    r = (tsrK + u) / denom;
+    oneMinusR = (1.0 - tsrK) / denom;
   }
   const double vsCoef = t != 0.0 ? oneMinusR / t : 0.0;
   if (!std::isfinite(r) || !std::isfinite(oneMinusR) || !std::isfinite(vsCoef)) return {};
@@ -341,8 +349,8 @@ struct SimStepCoefs {
 //   x_next = alphaX * x + alphaV * v + sigmaEps * eps
 // mode: 0 = vf_tsr, 1 = vf, 2 = sc.
 // Short-circuits dt <= 0 to an exact no-op, preserves the 1.5 endpoint score scale on the
-// sc ODE tail, avoids float32 truncation of (1 - t) near t -> 1, and guards 1 - t <= 1e-12
-// or non-finite gt to clean finite endpoint drift.
+// sc ODE tail, preserves exact double-precision stochastic updates for every 1 - t > 0, and
+// falls back to clean finite drift only when 1 - t <= 0 or gt/scn is non-finite.
 inline SimStepCoefs computeSimStepCoefs(int mode, bool stochastic, double t, double dt,
                                         double gt, double scn, double tsrK, double tsrSigma) {
   if (!std::isfinite(t) || !std::isfinite(dt) || dt <= 0.0) return {1.0, 0.0, 0.0};
@@ -358,7 +366,7 @@ inline SimStepCoefs computeSimStepCoefs(int mode, bool stochastic, double t, dou
       const double vsCoef = t != 0.0 ? -0.5 / t : 0.0;
       return {1.0 + vsCoef * dt, 1.5 * dt, 0.0};
     }
-    if (oneMinusT <= 1e-12 || !validNoise) return {1.0, dt, 0.0};
+    if (oneMinusT <= 0.0 || !validNoise) return {1.0, dt, 0.0};
     const double gtScale = (gt * dt) / oneMinusT;
     const double alphaX = 1.0 - gtScale;
     const double alphaV = dt + t * gtScale;
@@ -373,7 +381,7 @@ inline SimStepCoefs computeSimStepCoefs(int mode, bool stochastic, double t, dou
   const double odeAlphaX = 1.0 + tsr.vsCoef * dt;
   const double odeAlphaV = tsr.r * dt;
   if (!std::isfinite(odeAlphaX) || !std::isfinite(odeAlphaV)) return {1.0, dt, 0.0};
-  if (!stochastic || oneMinusT <= 1e-12 || !validNoise) return {odeAlphaX, odeAlphaV, 0.0};
+  if (!stochastic || oneMinusT <= 0.0 || !validNoise) return {odeAlphaX, odeAlphaV, 0.0};
   const double gtScale = (gt * dt) / oneMinusT;
   const double alphaX = odeAlphaX - tsr.r * gtScale;
   const double alphaV = tsr.r * (dt + t * gtScale);

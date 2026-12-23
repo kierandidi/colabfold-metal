@@ -514,6 +514,7 @@
 //   * the whole trunk and the decoder CHAINED, reported at 2e-6 and 1e-4;
 //   * the sampler against the reference's own per-step trajectory at 1e-4.
 #include "rfd4p.h"
+#include "spec_policy.h"
 #include "fetch.h"       // (cpp/featurise: a --job naming no weights fetches af3-any-model's)
 #include "weights_dir.h"   // --weights=, and its old names rewritten
 #include <cmath>
@@ -605,7 +606,7 @@ int parseStrictInt(const char* flag, const char* s, int minVal, int maxVal = INT
 
 int main(int argc, char** argv) {
   lf::canonicalWeightsArgs(argc, argv);   // (--bundle=, --int8=, --fold-bundle=, ...: the old names, cpp/featurise/weights_dir.h)
-  std::string input, bundle, oracle, encDir, genDir, outPath, job, workDir, seed, metricsPath, dumpSample, weightsDir, configPath;
+  std::string input, bundle, oracle, encDir, genDir, outPath, job, workDir, seed, metricsPath, dumpSample, weightsDir, configPath, exampleId;
   std::vector<std::string> featuriserArgs;
   int recycles = 0, repeat = 0;
   std::string refold;
@@ -643,8 +644,10 @@ int main(int argc, char** argv) {
       configPath = a + 9;
       featuriserArgs.push_back(a);
     }
-    else if (!strncmp(a, "--example=", 10))                                     // (--example: which example of a
-      featuriserArgs.push_back(a);                                                // spec holding several)
+    else if (!strncmp(a, "--example=", 10)) {                                   // (--example: which example of a
+      exampleId = a + 10;                                                         // spec holding several)
+      featuriserArgs.push_back(a);
+    }
     // the precision: half storage and float accumulation by default (--fast, and --f16, its older name), float32
     // throughout under --exact (and --f32, its older name)
     else if (!strcmp(a, "--f16") || !strcmp(a, "--fast")) { HALF = true; fast = true; }
@@ -694,6 +697,17 @@ int main(int argc, char** argv) {
         const int fd = open((workDir + "/lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0666);   // (held until exit)
         if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) == 0 || errno != EWOULDBLOCK) break;
         close(fd);
+      }
+    }
+    if (!job.empty()) {
+      std::ifstream sf(job, std::ios::binary);
+      if (sf) {
+        const std::string specText((std::istreambuf_iterator<char>(sf)), std::istreambuf_iterator<char>());
+        const std::string tsrErr = rfd4p_policy::validateJobSpecTsrParams(specText, exampleId);
+        if (!tsrErr.empty()) {
+          fprintf(stderr, "rfd4p: %s\n", tsrErr.c_str());
+          return 1;
+        }
       }
     }
     std::vector<std::string> fargs = {"rfd4p-featurise", workDir, "--spec=" + job, "--generate", "--weights=" + bundle};

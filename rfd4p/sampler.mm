@@ -75,20 +75,40 @@ bool stochasticStep(double t, const Modality& m) {
   return rfd4p::isStochastic(t, c);
 }
 
+static int exactIntMeta(const std::string& key, int fallback) {
+  if (!M.has(key)) return fallback;
+  const double raw = M.meta(key);
+  int parsed = 0;
+  if (!rfd4p_policy::parseExactIntMeta(raw, parsed))
+    die("rfd4p: metadata %s must be a finite exact integer, got %g", key.c_str(), raw);
+  return parsed;
+}
+
+static int exactIntMetaRequired(const std::string& key) {
+  const double raw = M.meta(key);
+  int parsed = 0;
+  if (!rfd4p_policy::parseExactIntMeta(raw, parsed))
+    die("rfd4p: metadata %s must be a finite exact integer, got %g", key.c_str(), raw);
+  return parsed;
+}
+
 // the exported sampling metadata (`samplingMeta`'s fields) as cuda/rfd4p's own config struct
 rfd4p::ModalityCfg modalityCfg(const char* tag) {
   auto meta = [&](const char* field, double fallback) {
     return M.meta(std::string("meta/samp") + tag + field, fallback);
   };
+  auto metaInt = [&](const char* field, int fallback) {
+    return exactIntMeta(std::string("meta/samp") + tag + field, fallback);
+  };
   static const char* SCHED[] = {"uniform", "power", "log"};
   static const char* GT[] = {"1/t", "1-t/t", "tan", "ode"};
   static const char* MODE[] = {"vf_tsr", "vf", "sc"};
-  const int sched = (int)meta("Sched", 2), gt = (int)meta("Gt", 0), mode = (int)meta("Mode", 0);
+  const int sched = metaInt("Sched", 2), gt = metaInt("Gt", 0), mode = metaInt("Mode", 0);
   if (sched < 0 || sched > 2 || gt < 0 || gt > 3 || mode < 0 || mode > 2)
     die("rfd4p: this job's %s sampler is schedule %d, gt %d, mode %d - one of them is not a value this port "
         "knows", tag, sched, gt, mode);
   rfd4p::ModalityCfg c;
-  c.schedule = {SCHED[sched], meta("P", 2), (int)meta("Tail", 0), (int)meta("TailMult", 1)};
+  c.schedule = {SCHED[sched], meta("P", 2), metaInt("Tail", 0), metaInt("TailMult", 1)};
   c.gt = {GT[gt], meta("GtP", 1), meta("HasClamp", 0) != 0, meta("Clamp", 0)};
   c.step.mode = MODE[mode];
   c.step.scScaleNoise = meta("Noise", 1);
@@ -113,7 +133,7 @@ Modality modalitySchedule(const char* tag, int nsteps) {
   for (double& g : m.gt) if (!std::isfinite(g) || g < 0.0) g = 0.0;
   m.mode = mode;
   const int cfgParam = std::strcmp(tag, "Bb") == 0 ? D_.cfgBbParam : D_.cfgLlParam;
-  m.outputParam = (int)M.meta(std::string("meta/samp") + tag + "Param", cfgParam);
+  m.outputParam = exactIntMeta(std::string("meta/samp") + tag + "Param", cfgParam);
   if (m.outputParam != 0 && m.outputParam != 1)
     die("rfd4p: invalid %s output parameterization %d (expected 0=v or 1=x_1)", tag, m.outputParam);
   m.tsrK = c.step.tsrK;
@@ -309,14 +329,6 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   if (D_.latent <= 0 || DD_.latent <= 0 || D_.latent != DD_.latent)
     die("rfd4p: trunk latent dim (%d) != decoder latent dim (%d)", D_.latent, DD_.latent);
   const int latent = D_.latent;
-  auto exactIntMeta = [&](const char* key, int fallback) {
-    if (!M.has(key)) return fallback;
-    const double raw = M.meta(key);
-    int parsed = 0;
-    if (!rfd4p_policy::parseExactIntMeta(raw, parsed))
-      die("rfd4p: metadata %s must be a finite exact integer, got %g", key, raw);
-    return parsed;
-  };
   const rfd4p_policy::SeqLayout seqLay = rfd4p_policy::resolveSeqLayout(
       D_.cfgOffsets, M.has("meta/caOff"), exactIntMeta("meta/caOff", 0),
       M.has("meta/latOff"), exactIntMeta("meta/latOff", 3));
@@ -327,7 +339,7 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
     die("rfd4p: invalid or overlapping seq feature spans (seqDim=%d, caOff=%d +3, latOff=%d +%d)",
         D_.seqDim, caOff, latOff, latent);
   const size_t nn = (size_t)n * n;
-  const int steps = (int)M.meta("meta/steps");
+  const int steps = exactIntMetaRequired("meta/steps");
   if (steps <= 0) die("rfd4p: invalid sampler step count %d", steps);
   int distDim = 0;
   int distOff = -1;
@@ -352,9 +364,9 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   if (inverse && !partial)
     die("rfd4p: inconsistent metadata (meta/inverseFolding requires meta/partial)");
   const double ptBb = M.meta("meta/partialTBb", 0), ptLl = M.meta("meta/partialTLl", 0);
-  const int fullNsteps = (int)M.meta("meta/fullNsteps", 0);
+  const int fullNsteps = exactIntMeta("meta/fullNsteps", 0);
   // the molecule instances that take a stochastic offset: how many 3-normal draws the stream holds for them
-  const int nGroups = (int)M.meta("meta/nGroups", 0);
+  const int nGroups = exactIntMeta("meta/nGroups", 0);
   auto requireLen = [](const char* key, size_t expected) {
     if (!M.has(key)) die("rfd4p: missing required sampler tensor %s", key);
     if (M.len(key) != expected)
@@ -407,8 +419,8 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   // is a plausible structure generated from a feature the model was supposed to see move - so a job that needs
   // one stops here by name instead.
   const bool chiral = M.meta("meta/alignChirality", 0) != 0;
-  const int chirOff = (int)M.meta("meta/chirOff", -1);
-  const int frameWidth = (int)M.meta("meta/chiralFrameWidth", 0);
+  const int chirOff = exactIntMeta("meta/chirOff", -1);
+  const int frameWidth = exactIntMeta("meta/chiralFrameWidth", 0);
   if (chiral && (chirOff < 0 || chirOff + 18 > D_.seqDim || frameWidth <= 2 ||
                  (size_t)frameWidth > SIZE_MAX / ((size_t)n * 6) || !M.has("g/chir") ||
                  !M.has("g/chiralFrames") || !M.has("g/chiralOwners") || M.len("g/chir") < (size_t)n * 18 ||
@@ -420,7 +432,7 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   // freezes them silently, which is a note for upstream rather than a thing to copy). One group makes the
   // permutation the identity; two or more make it the difference between the feature the model was trained on
   // and a constant.
-  const int nCrdGroups = (int)M.meta("meta/nCrdGroups", 0);
+  const int nCrdGroups = exactIntMeta("meta/nCrdGroups", 0);
   int grpOff = -1;
   std::vector<int> crdUniq, crdPerm;
   if (nCrdGroups > 0) {
