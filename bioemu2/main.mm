@@ -251,11 +251,11 @@ int foldInput(const Opts& given) {
 int flagInto(const std::string& f, Opts& o) {
   if (!f.compare(0, 6, "--out=")) o.out = f.substr(6);
   else if (!f.compare(0, 7, "--seed=")) { if (!parseStrictU64("--seed", f.c_str() + 7, o.seed)) return -1; o.seedGiven = true; }
-  else if (!f.compare(0, 8, "--steps=")) { if (!parseStrictInt("--steps", f.c_str() + 8, 2, INT_MAX, o.steps)) return -1; }
-  else if (!f.compare(0, 10, "--samples=")) { if (!parseStrictInt("--samples", f.c_str() + 10, 0, INT_MAX, o.samples)) return -1; o.samplesGiven = true; }
+  else if (!f.compare(0, 8, "--steps=")) { if (!parseStrictInt("--steps", f.c_str() + 8, 2, 100000, o.steps)) return -1; }
+  else if (!f.compare(0, 10, "--samples=")) { if (!parseStrictInt("--samples", f.c_str() + 10, 0, 10000, o.samples)) return -1; o.samplesGiven = true; }
   else if (f == "--defaults") o.defaults = true;    // the vendor's `bioemu2` CLI where unset (samplerRefused)
   else if (!f.compare(0, 13, "--step-scale=")) { if (!parseStrictDouble("--step-scale", f.c_str() + 13, 0.0, false, o.stepScale)) return -1; }
-  else if (!f.compare(0, 9, "--passes=")) { if (!parseStrictInt("--passes", f.c_str() + 9, 1, INT_MAX, o.passes)) return -1; }
+  else if (!f.compare(0, 9, "--passes=")) { if (!parseStrictInt("--passes", f.c_str() + 9, 1, 1000, o.passes)) return -1; }
   else if (!f.compare(0, 10, "--sampler=")) o.sampler = f.substr(10);
   else if (!f.compare(0, 13, "--potentials=")) o.potentials = f.substr(13);
   else if (!f.compare(0, 9, "--frames=")) o.frames = f.substr(9);

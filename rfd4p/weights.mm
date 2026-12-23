@@ -5,7 +5,10 @@
 // `cpu/rfd4p/reference.js` can still be read as the spec directly. int8 by default (cpp/featurise/fetch.h), decoded on
 // the device like every other model's blob.
 #include "rfd4p.h"
-#include "json.h"
+#include "featurise/json.h"
+#include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <fstream>
 #include <sstream>
 #include <unistd.h>
@@ -23,29 +26,107 @@ namespace {
 std::string WEIGHTS_DIR_;
 bool CONFIG_HAS_NORM_TYPE = false;
 
+std::string lowerAscii(std::string s) {
+  std::transform(s.begin(), s.end(), s.begin(), [](unsigned char ch) { return (char)std::tolower(ch); });
+  return s;
+}
+
+bool parseNormType(const lf::Json& val, const char* where, const std::string& path) {
+  if (!val.isString()) die("rfd4p: %s norm_type in %s must be a string", where, path.c_str());
+  const std::string v = lowerAscii(val.s);
+  if (v == "rmsnorm" || v == "rms_norm" || v == "rms") return false;
+  if (v == "layernorm" || v == "layer_norm" || v == "ln") return true;
+  die("rfd4p: unsupported %s norm_type '%s' in %s", where, val.s.c_str(), path.c_str());
+}
+
+int parseConfigHeads(const lf::Json& obj, const char* where, const std::string& path) {
+  const lf::Json* nh = obj.get("nheads");
+  if (!nh) return 0;
+  if (!nh->isNumber() || !std::isfinite(nh->n) || nh->n < 1.0 || nh->n > 1024.0 || std::floor(nh->n) != nh->n)
+    die("rfd4p: invalid %s nheads in %s", where, path.c_str());
+  return (int)nh->n;
+}
+
+void parseAeConfig(const lf::Json* obj, AeDims& ad, const char* where, const std::string& path) {
+  ad.cfgHeads = 0;
+  ad.cfgNormSet = false;
+  ad.cfgLn = true;
+  if (!obj) return;
+  if (!obj->isObject()) die("rfd4p: %s config in %s must be a JSON object", where, path.c_str());
+  ad.cfgHeads = parseConfigHeads(*obj, where, path);
+  if (const lf::Json* nt = obj->get("norm_type")) {
+    ad.cfgNormSet = true;
+    ad.cfgLn = parseNormType(*nt, where, path);
+  }
+}
+
 void parseOptionalConfig(const std::string& dir) {
   CONFIG_HAS_NORM_TYPE = false;
   D_.ln = false;
   D_.triGate = 0;
   D_.pairWriteMode = 0;
-  std::ifstream in(dir + "/config.json");
-  if (!in) return;
+  D_.cfgHeads = 0;
+  DD_.cfgHeads = 0;
+  DD_.cfgNormSet = false;
+  DD_.cfgLn = true;
+  ED_.cfgHeads = 0;
+  ED_.cfgNormSet = false;
+  ED_.cfgLn = true;
+  const std::string path = dir + "/config.json";
+  if (access(path.c_str(), F_OK) != 0) return;
+  std::ifstream in(path);
+  if (!in) die("rfd4p: failed to open %s", path.c_str());
   std::ostringstream ss;
   ss << in.rdbuf();
+  if (in.bad()) die("rfd4p: failed to read %s", path.c_str());
+  lf::Json root;
   try {
-    const lf::Json cfg = lf::parseJson(ss.str());
-    const lf::Json* nn = cfg.get("nn");
-    if (!nn || !nn->isObject()) nn = cfg.get("model");
-    if (!nn || !nn->isObject()) nn = &cfg;
-    if (const lf::Json* nt = nn->get("norm_type"); nt && nt->isString()) {
-      CONFIG_HAS_NORM_TYPE = true;
-      D_.ln = nt->s.find("layer") != std::string::npos;
-    }
-    if (const lf::Json* tg = nn->get("tri_mult_gate"); tg && tg->isString())
-      D_.triGate = (tg->s == "silu" || tg->s == "swish") ? 1u : 0u;
-    if (const lf::Json* pw = nn->get("pair_write"); pw && pw->isString())
-      D_.pairWriteMode = (pw->s == "outer_sum" || pw->s == "sum" || pw->s == "add") ? 1u : 0u;
-  } catch (...) {
+    root = lf::parseJson(ss.str());
+  } catch (const std::exception& e) {
+    die("rfd4p: malformed JSON in %s: %s", path.c_str(), e.what());
+  }
+  if (!root.isObject()) die("rfd4p: %s root must be a JSON object", path.c_str());
+
+  const lf::Json* cfg = root.get("config");
+  if (cfg && !cfg->isObject()) die("rfd4p: config in %s must be a JSON object", path.c_str());
+
+  // Canonical schema (cpp/rfd4p/featurise/featurise.cpp): config.nn, with fallbacks nn / model / root.
+  const lf::Json* nn = (cfg ? cfg->get("nn") : nullptr);
+  if (!nn) nn = root.get("nn");
+  if (!nn) nn = root.get("model");
+  if (!nn) nn = &root;
+  if (!nn->isObject()) die("rfd4p: nn config in %s must be a JSON object", path.c_str());
+
+  D_.cfgHeads = parseConfigHeads(*nn, "trunk", path);
+  if (const lf::Json* nt = nn->get("norm_type")) {
+    CONFIG_HAS_NORM_TYPE = true;
+    D_.ln = parseNormType(*nt, "trunk", path);
+  }
+  if (const lf::Json* tg = nn->get("tri_mult_gate")) {
+    if (!tg->isString()) die("rfd4p: trunk tri_mult_gate in %s must be a string", path.c_str());
+    const std::string v = lowerAscii(tg->s);
+    if (v == "sigmoid") D_.triGate = 0u;
+    else if (v == "silu" || v == "swish") D_.triGate = 1u;
+    else die("rfd4p: unsupported tri_mult_gate '%s' in %s", tg->s.c_str(), path.c_str());
+  }
+  if (const lf::Json* pw = nn->get("pair_write")) {
+    if (!pw->isString()) die("rfd4p: trunk pair_write in %s must be a string", path.c_str());
+    const std::string v = lowerAscii(pw->s);
+    if (v == "hadamard" || v == "mul" || v == "product") D_.pairWriteMode = 0u;
+    else if (v == "outer_sum" || v == "sum" || v == "add") D_.pairWriteMode = 1u;
+    else die("rfd4p: unsupported pair_write '%s' in %s", pw->s.c_str(), path.c_str());
+  }
+
+  // Canonical autoencoder schema: config.autoencoder_config.nn_ae.{decoder,encoder}, with fallbacks.
+  const lf::Json* ae = cfg ? cfg->get("autoencoder_config") : nullptr;
+  if (!ae) ae = root.get("autoencoder_config");
+  if (ae && !ae->isObject()) die("rfd4p: autoencoder_config in %s must be a JSON object", path.c_str());
+  const lf::Json* nnAe = ae ? ae->get("nn_ae") : nullptr;
+  if (!nnAe) nnAe = root.get("nn_ae");
+  if (nnAe && !nnAe->isObject()) die("rfd4p: nn_ae in %s must be a JSON object", path.c_str());
+  if (nnAe) {
+    parseAeConfig(nnAe->get("decoder"), DD_, "decoder", path);
+    parseAeConfig(nnAe->get("encoder"), ED_, "encoder", path);
   }
 }
 
@@ -87,9 +168,15 @@ void checkDims() {
   D_.P = dim("nn.pair_repr_builder.init_repr_factory.linear_out.weight", 0);
   D_.pairDim = dim("nn.pair_repr_builder.init_repr_factory.linear_out.weight", 1);
   D_.pairCondDim = dim("nn.pair_repr_builder.cond_factory.linear_out.weight", 1);
-  D_.H = dim("nn.transformer_layers.0.mhba.mha.to_bias.weight", 0);
+  D_.H = M.has("w/nn.transformer_layers.0.mhba.mha.to_bias.weight")
+             ? dim("nn.transformer_layers.0.mhba.mha.to_bias.weight", 0)
+             : D_.cfgHeads;
+  if (D_.cfgHeads > 0 && D_.H > 0 && D_.H != D_.cfgHeads)
+    die("rfd4p: trunk head count mismatch (weights=%d, config.json=%d)", D_.H, D_.cfgHeads);
   D_.latent = dim("nn.local_latents_linear.1.weight", 0);
-  D_.types = dim("nn.sequence_readout.1.weight", 0);
+  D_.hasSeqReadout = M.has("w/nn.sequence_readout.1.weight");
+  D_.types = D_.hasSeqReadout ? dim("nn.sequence_readout.1.weight", 0) : 0;
+  D_.hasInsertion = M.has("w/nn.insertion_q_proj.weight") && M.has("w/nn.insertion_k_proj.weight");
   int layers = 0;
   while (M.has("w/nn.transformer_layers." + std::to_string(layers) + ".mhba.mha.to_qkv.weight")) layers += 1;
   D_.layers = layers;
@@ -106,7 +193,8 @@ void checkDims() {
   const int trans2 = dim("nn.transformer_layers.0.transition.transition.swish_linear.0.weight", 0);
   const int cond2 = dim("nn.transition_c_1.swish_linear.0.weight", 0);
   if (D_.D <= 0 || D_.H <= 0 || D_.D % D_.H != 0 || D_.C <= 0 || D_.P <= 0 || D_.layers <= 0 || D_.latent <= 0 ||
-      D_.types <= 0 || trans2 <= 0 || trans2 % (2 * D_.D) != 0 || cond2 <= 0 || cond2 % (2 * D_.C) != 0)
+      (D_.hasSeqReadout && D_.types <= 0) || trans2 <= 0 || trans2 % (2 * D_.D) != 0 || cond2 <= 0 ||
+      cond2 % (2 * D_.C) != 0)
     die("rfd4p: invalid trunk tensor dimensions D=%d P=%d C=%d H=%d layers=%d latent=%d types=%d",
         D_.D, D_.P, D_.C, D_.H, D_.layers, D_.latent, D_.types);
   D_.transExp = trans2 / (2 * D_.D);

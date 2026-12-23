@@ -321,7 +321,7 @@ void refuseExact() {
 constexpr int RUN_DEFAULT_PASSES = 21;
 // --passes=N: the trunk's passes (N >= 1: anything else would have been the checkpoint's in silence)
 bool passesFlag(const char* a, int& passes) {
-  return parseStrictInt("--passes", a + 9, 1, INT_MAX, passes);
+  return parseStrictInt("--passes", a + 9, 1, 1000, passes);
 }
 // --samples=N, 1 <= N <= 64 (cuda/ef2's)
 bool samplesFlag(const char* v, int& n) {
@@ -338,7 +338,7 @@ int foldMain(int argc, char** argv) {
     else if (!strncmp(a, "--esmc-weights=", 15)) esmcBundle = a + 15;    // ...and its ESM-C tower
     else if (!strncmp(a, "--out=", 6)) o.out = a + 6;
     else if (!strncmp(a, "--seed=", 7)) { if (!parseStrictU64("--seed", a + 7, o.seed)) return 1; o.seedGiven = true; }
-    else if (!strncmp(a, "--steps=", 8)) { if (!parseStrictInt("--steps", a + 8, 1, INT_MAX, o.sampler.steps)) return 1; o.stepsGiven = true; }
+    else if (!strncmp(a, "--steps=", 8)) { if (!parseStrictInt("--steps", a + 8, 1, 100000, o.sampler.steps)) return 1; o.stepsGiven = true; }
     else if (!strncmp(a, "--samples=", 10)) { if (!samplesFlag(a + 10, o.samples)) return 1; }
     else if (samplerFlag(a, o.sampler)) {}                       // --schedule=, --update=, --no-churn (diffusion.mm)
     else if (!strncmp(a, "--frames=", 9)) o.frames = a + 9;
@@ -427,7 +427,7 @@ int foldMain(int argc, char** argv) {
         if (!f.compare(0, 6, "--out=")) j.out = f.substr(6);
         else if (f == "--defaults") jobDefaults = true;
         else if (!f.compare(0, 7, "--seed=")) { if (!parseStrictU64("--seed", f.c_str() + 7, j.seed)) return 1; j.seedGiven = true; }
-        else if (!f.compare(0, 8, "--steps=")) { if (!parseStrictInt("--steps", f.c_str() + 8, 1, INT_MAX, j.sampler.steps)) return 1; j.stepsGiven = true; }
+        else if (!f.compare(0, 8, "--steps=")) { if (!parseStrictInt("--steps", f.c_str() + 8, 1, 100000, j.sampler.steps)) return 1; j.stepsGiven = true; }
         else if (!f.compare(0, 10, "--samples=")) { if (!samplesFlag(f.c_str() + 10, j.samples)) return 1; }
         else if (!f.compare(0, 9, "--passes=")) { jobPasses = true; if (!passesFlag(f.c_str(), j.passes)) return 1; }
         else if (samplerFlag(f.c_str(), j.sampler, &badFlag)) {}

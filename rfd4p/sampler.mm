@@ -272,6 +272,16 @@ Stream drawStream(uint64_t seed, int n, int latent, int steps, int groups, int c
   return out;
 }
 
+struct BufGuard {
+  std::vector<const void*> ptrs;
+  template <class T> T* track(T* p) { ptrs.push_back(p); return p; }
+  void clear() {
+    for (const void* p : ptrs) release(p);
+    ptrs.clear();
+  }
+  ~BufGuard() { clear(); }
+};
+
 }  // namespace
 
 double (*GATE_CHECK)(const char*, const std::string&, const float*, size_t, double) = nullptr;
@@ -282,7 +292,10 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
              const std::string& metricsPath, const std::string& dumpSample,
              const std::string& refold) {
   (void)genDir;
-  const int n = D_.n, latent = DD_.latent;
+  const int n = D_.n;
+  if (D_.latent <= 0 || DD_.latent <= 0 || D_.latent != DD_.latent)
+    die("rfd4p: trunk latent dim (%d) != decoder latent dim (%d)", D_.latent, DD_.latent);
+  const int latent = D_.latent;
   const size_t nn = (size_t)n * n;
   const int steps = (int)M.meta("meta/steps");
   const bool partial = M.meta("meta/partial", 0) != 0;
@@ -371,15 +384,6 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   //     O(n^2), which is why the measured growth is ~0.5 MB a design at n = 100 against the 30 MB the
   //     features cost before the hoist - small enough that it has not been worth a second bit-identity run,
   //     and large enough to say so rather than imply the residual is unavoidable.
-  struct BufGuard {
-    std::vector<const void*> ptrs;
-    template <class T> T* track(T* p) { ptrs.push_back(p); return p; }
-    void clear() {
-      for (const void* p : ptrs) release(p);
-      ptrs.clear();
-    }
-    ~BufGuard() { clear(); }
-  };
   BufGuard outerBufs;
   float* seqF = outerBufs.track(allocT<float>((size_t)n * D_.seqDim));
   float* pairF = outerBufs.track(allocT<float>(nn * D_.pairDim));
@@ -389,8 +393,8 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   else zAct.f = outerBufs.track(allocT<float>(nn * D_.P));
   float* vBb = outerBufs.track(allocT<float>((size_t)n * 3));
   float* vLl = outerBufs.track(allocT<float>((size_t)n * latent));
-  float* logits = outerBufs.track(allocT<float>((size_t)n * D_.types));
-  float* insertion = outerBufs.track(allocT<float>(nn));
+  float* logits = (D_.hasSeqReadout && D_.types > 0) ? outerBufs.track(allocT<float>((size_t)n * D_.types)) : nullptr;
+  float* insertion = D_.hasInsertion ? outerBufs.track(allocT<float>(nn)) : nullptr;
   float* cond0Buf = outerBufs.track(allocT<float>((size_t)n * D_.condDim));
   float* cond1Buf = outerBufs.track(allocT<float>((size_t)n * D_.condDim));
   float* pairCondBuf = outerBufs.track(allocT<float>((size_t)M.len("g/pairCond") / std::max(steps, 1)));
@@ -428,6 +432,8 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
     if (!M.has("e/feats") && !M.has("e/coorsNm"))
       die("rfd4p: this job is partial diffusion and needs its encoder input (--encoder=<work>-enc)");
     checkEncoderDims();
+    if (ED_.latent != latent)
+      die("rfd4p: encoder latent dim (%d) != trunk/decoder latent dim (%d)", ED_.latent, latent);
     // the clean latents: the encoder's mean and log scale, reparameterised with this run's own eps
     std::vector<int> attn, emitIdx, within;
     const float* pad = M.hostF("in/mask");
@@ -796,7 +802,7 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
     const int* tokenType = M.hostI("in/tokenType");
     const int* condSeq = M.hostI("g/condSeq");
     std::vector<int> seq((size_t)n);
-    const int filled = sequenceForDecoder(n, (const float*)host(logits), condSeq, tokenType, emitLl, seq.data());
+    const int filled = sequenceForDecoder(n, logits ? (const float*)host(logits) : nullptr, condSeq, tokenType, emitLl, seq.data());
 
     std::vector<int> attn;
     const float* pad = M.hostF("in/mask");
@@ -838,7 +844,7 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
       raw("atomMask.u8", g.atomMask.data(), g.atomMask.size());
       raw("residueType.i32", g.residueType.data(), g.residueType.size() * 4);
       raw("pad.f32", M.hostF("in/mask"), (size_t)n * 4);
-      raw("insertion.f32", host(insertion), (size_t)n * n * 4);
+      if (insertion) raw("insertion.f32", host(insertion), (size_t)n * n * 4);
     }
     OutInput oi;
     oi.n = n;

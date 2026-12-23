@@ -13,6 +13,7 @@
 // between is float16.
 #include "ef2.h"
 #include <algorithm>
+#include <cstring>
 #include <random>
 #include <type_traits>
 

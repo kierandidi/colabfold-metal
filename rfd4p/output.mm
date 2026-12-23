@@ -27,7 +27,7 @@ int sequenceForDecoder(int n, const float* logits, const int* condSeq, const int
     seq[i] = condSeq[i];
     // 🔴 ONLY AN EMITTED TOKEN WITH NO CONDITIONED RESIDUE TAKES THE ARGMAX, and the argmax is over the token
     // TYPE's allowed residues - a protein token cannot come out a nucleotide because its logit happened to win.
-    if (emit[i] == 0 || seq[i] != 0) continue;
+    if (!logits || emit[i] == 0 || seq[i] != 0) continue;
     const int tt = std::max(0, std::min(rfd4p::tables::N_TOKEN_TYPES - 2, tokenType[i]));
     int best = 0;
     float bestV = -INFINITY;

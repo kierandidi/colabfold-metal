@@ -590,13 +590,14 @@ void memReport(const char* at) {
   printf("  memory %-22s %6.2f GB held (scratch %.2f, weights %.2f)\n", at, allocated() / 1e9, scratchHeld() / 1e9, M.weightBytes() / 1e9);
 }
 
-int parseStrictInt(const char* flag, const char* s, int minVal) {
-  if (!s || !*s || s[0] == '+' || s[0] == ' ' || s[0] == '\t') die("%s=%s: expected integer >= %d", flag, s ? s : "", minVal);
+int parseStrictInt(const char* flag, const char* s, int minVal, int maxVal = INT_MAX) {
+  if (!s || !*s || s[0] == '+' || s[0] == ' ' || s[0] == '\t')
+    die("%s=%s: expected integer in [%d, %d]", flag, s ? s : "", minVal, maxVal);
   errno = 0;
   char* end = nullptr;
   const long v = strtol(s, &end, 10);
-  if (errno == ERANGE || end == s || *end != '\0' || v < minVal || v > INT_MAX)
-    die("%s=%s: expected integer >= %d", flag, s, minVal);
+  if (errno == ERANGE || end == s || *end != '\0' || v < minVal || v > maxVal)
+    die("%s=%s: expected integer in [%d, %d]", flag, s, minVal, maxVal);
   return (int)v;
 }
 
@@ -624,13 +625,13 @@ int main(int argc, char** argv) {
       parseStrictInt("--seed", a + 7, 0);
       seed = a + 7;
     }
-    else if (!strncmp(a, "--designs=", 10)) designs = parseStrictInt("--designs", a + 10, 1);
+    else if (!strncmp(a, "--designs=", 10)) designs = parseStrictInt("--designs", a + 10, 1, 100000);
     else if (!strncmp(a, "--metrics=", 10)) metricsPath = a + 10;
     else if (!strncmp(a, "--dump-sample=", 14)) dumpSample = a + 14;
     else if (!strcmp(a, "--refold")) refold = "af3";
     else if (!strncmp(a, "--refold=", 9)) refold = a + 9;
-    else if (!strncmp(a, "--recycles=", 11)) recycles = parseStrictInt("--recycles", a + 11, 1);
-    else if (!strncmp(a, "--repeat=", 9)) repeat = parseStrictInt("--repeat", a + 9, 0);
+    else if (!strncmp(a, "--recycles=", 11)) recycles = parseStrictInt("--recycles", a + 11, 1, 1000);
+    else if (!strncmp(a, "--repeat=", 9)) repeat = parseStrictInt("--repeat", a + 9, 0, 100000);
     else if (!strcmp(a, "--no-insertion")) NO_INSERTION = true;
     // 🔴 ...AND THE FEATURISER'S OWN, FORWARDED RATHER THAN REFUSED. `--config=` and `--example=` are read by
     // the featuriser and by nothing in this port, which is why cuda/rfd4p keeps a FEATURISER_ONLY list: a flag
@@ -916,8 +917,8 @@ int main(int argc, char** argv) {
       heads(s, bbCaS, latentsS, logitsS, insertionS);
       check("stage bb_ca", "bbCa", bbCaS, (size_t)n * 3, bound);
       check("stage local_latents", "localLatents", latentsS, (size_t)n * D_.latent, bound);
-      check("stage logits", "logits", logitsS, (size_t)n * D_.types, bound);
-      check("stage insertion", "insertion", insertionS, nn, bound);
+      if (logitsS) check("stage logits", "logits", logitsS, (size_t)n * D_.types, bound);
+      if (insertionS) check("stage insertion", "insertion", insertionS, nn, bound);
     }
 
     // ---- arm 2: the whole trunk, chained -------------------------------------------------------------------
@@ -944,19 +945,19 @@ int main(int argc, char** argv) {
     }
     float* bbCa = allocT<float>((size_t)n * 3);
     float* latents = allocT<float>((size_t)n * D_.latent);
-    float* logits = allocT<float>((size_t)n * D_.types);
-    float* insertion = allocT<float>(nn);
+    float* logits = (D_.hasSeqReadout && D_.types > 0) ? allocT<float>((size_t)n * D_.types) : nullptr;
+    float* insertion = D_.hasInsertion ? allocT<float>(nn) : nullptr;
     heads(s, bbCa, latents, logits, insertion);
     check("chained bb_ca", "bbCa", bbCa, (size_t)n * 3, chainedBound);
     check("chained local_latents", "localLatents", latents, (size_t)n * D_.latent, chainedBound);
-    check("chained logits", "logits", logits, (size_t)n * D_.types, chainedBound);
+    if (logits) check("chained logits", "logits", logits, (size_t)n * D_.types, chainedBound);
     // 🔴 REPORTED, NOT GATED, AND THE ARM BELOW IS WHAT GATES IT. Measured: fed the reference's own single
     // track this head reads 4.8e-7, and fed ours it reads 1.5e-6 - a dot product over 768 channels of a track
     // carrying 6.3e-7, with the cancellation a difference of large sums brings, so it amplifies its input about
     // 2.4x. Holding the end-to-end number to the per-stage bound would be asking this kernel to be more exact
     // than its input, and widening the bound for every stage to let it through would hide the stages that
     // SHOULD hold. So the amplification is stated and the head is gated where it answers for itself.
-    check("chained insertion", "insertion", insertion, nn, 0);
+    if (insertion) check("chained insertion", "insertion", insertion, nn, 0);
     check("chained s", "s", s, (size_t)n * D_.D, chainedBound);
     check("chained z", "z", asFloat(z), nn * D_.P, chainedBound);
     // ---- the autoencoder's decoder ------------------------------------------------------------------------

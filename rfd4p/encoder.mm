@@ -25,9 +25,19 @@ void checkEncoderDims() {
   ED_.feat = dim("init_repr_factory.linear_out.weight", 1);
   ED_.latent = dim("latent_decoder_mean_n_log_scale.1.weight", 0) / 2;
   ED_.C = dim("transformer_layers.0.mhba.adaln.to_gamma.0.weight", 1);
-  ED_.H = M.has("w/autoencoder.encoder.transformer_layers.0.mhba.mha.to_bias.weight")
-              ? dim("transformer_layers.0.mhba.mha.to_bias.weight", 0)
-              : (ED_.D % 64 == 0 ? ED_.D / 64 : 12);
+  const int metaH = M.has("meta/encHeads") ? (int)M.meta("meta/encHeads", 0) : 0;
+  if (M.has("w/autoencoder.encoder.transformer_layers.0.mhba.mha.to_bias.weight"))
+    ED_.H = dim("transformer_layers.0.mhba.mha.to_bias.weight", 0);
+  else if (ED_.cfgHeads > 0)
+    ED_.H = ED_.cfgHeads;
+  else if (metaH > 0)
+    ED_.H = metaH;
+  else
+    die("rfd4p encoder: head count could not be determined from weights, config.json, or meta/encHeads");
+  if (ED_.cfgHeads > 0 && ED_.H != ED_.cfgHeads)
+    die("rfd4p encoder: head count mismatch (resolved=%d, config.json=%d)", ED_.H, ED_.cfgHeads);
+  if (metaH > 0 && ED_.H != metaH)
+    die("rfd4p encoder: head count mismatch (resolved=%d, meta/encHeads=%d)", ED_.H, metaH);
   int layers = 0;
   while (M.has("w/autoencoder.encoder.transformer_layers." + std::to_string(layers) + ".mhba.mha.to_qkv.weight"))
     layers += 1;
@@ -38,27 +48,16 @@ void checkEncoderDims() {
     die("rfd4p encoder: invalid tensor dimensions D=%d C=%d H=%d feat=%d latent=%d layers=%d",
         ED_.D, ED_.C, ED_.H, ED_.feat, ED_.latent, ED_.layers);
   ED_.transExp = trans2 / (2 * ED_.D);
-  ED_.ln = M.has("w/autoencoder.encoder.transformer_layers.0.mhba.mha.node_norm.bias") ||
-           M.has("w/autoencoder.encoder.latent_decoder_mean_n_log_scale.0.bias");
-  ED_.hasPair = M.has("w/autoencoder.encoder.pair_repr_builder.init_repr_factory.linear_out.weight");
+  ED_.ln = ED_.cfgNormSet ? ED_.cfgLn
+                          : (M.has("w/autoencoder.encoder.transformer_layers.0.mhba.mha.node_norm.bias") ||
+                             M.has("w/autoencoder.encoder.latent_decoder_mean_n_log_scale.0.bias"));
+  ED_.hasPair = M.has("w/autoencoder.encoder.pair_repr_builder.init_repr_factory.linear_out.weight") ||
+                M.has("w/autoencoder.encoder.pair_update_layers.0.linear_x.weight");
   ED_.hasPairUpdate.assign((size_t)layers, 0);
   ED_.P = 0;
   ED_.T = 0;
-  if (ED_.hasPair) {
-    ED_.P = dim("pair_repr_builder.init_repr_factory.linear_out.weight", 0);
-    ED_.pairFeat = dim("pair_repr_builder.init_repr_factory.linear_out.weight", 1);
-    ED_.pairCond = M.has("w/autoencoder.encoder.pair_repr_builder.cond_factory.linear_out.weight")
-                       ? dim("pair_repr_builder.cond_factory.linear_out.weight", 1)
-                       : 0;
-    for (int l = 0; l < layers; ++l) {
-      const std::string q = "pair_update_layers." + std::to_string(l) + ".";
-      if (M.has("w/autoencoder.encoder." + q + "linear_x.weight")) {
-        ED_.hasPairUpdate[(size_t)l] = 1;
-        if (ED_.T == 0 && M.has("w/autoencoder.encoder." + q + "tri_mult_out.linear_a_p.weight"))
-          ED_.T = dim(q + "tri_mult_out.linear_a_p.weight", 0);
-      }
-    }
-  }
+  if (ED_.hasPair)
+    die("rfd4p encoder: autoencoder pair-track checkpoints are not supported on Metal");
 }
 
 void encoderFeatures(int n, const float* coorsNm, const float* atomMask, const float* chainIid,
@@ -128,12 +127,9 @@ void encode(const float* feats, const int* attnIdx, int na, float* mean, float* 
   float* c = scratch<float>("enc.c", (size_t)na * C);
   fill(c, 0, (size_t)na * C * 4);
 
+  if (ED_.hasPair)
+    die("rfd4p encoder: autoencoder pair-track checkpoints are not supported on Metal");
   Z z{};
-  if (ED_.hasPair && ED_.P > 0) {
-    const size_t nn = (size_t)na * na;
-    z.f = scratch<float>("enc.z", nn * ED_.P);
-    fill(z.f, 0, nn * ED_.P * 4);
-  }
 
   float* s = scratch<float>("enc.s", (size_t)na * D);
   lin(fg, P + "init_repr_factory.linear_out.weight", s, na, fdim, D, opt(P + "init_repr_factory.linear_out.bias"));

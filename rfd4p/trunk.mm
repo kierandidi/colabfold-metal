@@ -288,7 +288,7 @@ static bool triangle(const std::string& prefix, Z z, bool outgoing, int n, int P
       ab.aP = aP; ab.aG = aG; ab.bP = bP; ab.bG = bG; ab.aT = aT; ab.bT = bT;
       ab.rows = nn; ab.T = (uint)T; ab.gate = triGate;
       ab.baP = baP; ab.baG = baG; ab.bbP = bbP; ab.bbG = bbG;
-      run1d(anyBias ? "rfd4p_tri_ab_hmb" : "rfd4p_tri_ab_hm", nn * T, ab);
+      run1d((anyBias || triGate != 0u) ? "rfd4p_tri_ab_hmb" : "rfd4p_tri_ab_hm", nn * T, ab);
     }
 
     half* x = scratch<half>("tri.xH", nn * T);
@@ -446,12 +446,13 @@ void heads(const float* s, float* bbCa, float* localLatents, float* logits, floa
   float* sn = scratch<float>("hd.sn", (size_t)n * D);
   struct Head { const char* prefix; float* out; int width; };
   const Head hs[] = {{"nn.ca_linear", bbCa, 3}, {"nn.local_latents_linear", localLatents, D_.latent},
-                     {"nn.sequence_readout", logits, D_.types}};
+                     {"nn.sequence_readout", (D_.hasSeqReadout && D_.types > 0) ? logits : nullptr, D_.types}};
   for (const Head& h : hs) {
+    if (!h.out || h.width <= 0) continue;
     normRows(s, sn, n, D, M.f(std::string("w/") + h.prefix + ".0.weight"), opt(std::string(h.prefix) + ".0.bias"), D_.ln);
     lin(sn, std::string(h.prefix) + ".1.weight", h.out, n, D, h.width, opt(std::string(h.prefix) + ".1.bias"));
   }
-  if (!insertion) return;
+  if (!insertion || !D_.hasInsertion) return;
   float* q = scratch<float>("hd.q", (size_t)n * D);
   float* k = scratch<float>("hd.k", (size_t)n * D);
   lin(s, "nn.insertion_q_proj.weight", q, n, D, D, opt("nn.insertion_q_proj.bias"));

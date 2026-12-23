@@ -4,6 +4,7 @@
 #include "af3.h"
 #include "constraint_tables.h"
 #include <cmath>
+#include <cstring>
 #include <algorithm>
 #include <map>
 #include <random>

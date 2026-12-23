@@ -70,13 +70,21 @@ bool parseScheduleSplit(const char* s, double& splitAt, int& splitAbove) {
     return false;
   }
   std::string aStr(s, (size_t)(colon - s));
+  const char* kStr = colon + 1;
+  if (aStr[0] == '+' || aStr[0] == ' ' || aStr[0] == '\t' ||
+      kStr[0] == '+' || kStr[0] == ' ' || kStr[0] == '\t') {
+    fprintf(stderr, "--schedule-split=<A>:<steps above>, not %s\n", s);
+    return false;
+  }
   double a = 0; int k = 0;
   char* endA = nullptr; errno = 0;
   a = strtod(aStr.c_str(), &endA);
-  char* endK = nullptr;
-  const long kl = strtol(colon + 1, &endK, 10);
-  if (errno == ERANGE || endA == aStr.c_str() || *endA != '\0' || !std::isfinite(a) || a <= 0.0 ||
-      endK == colon + 1 || *endK != '\0' || kl < 1 || kl > INT_MAX) {
+  const bool aRange = (errno == ERANGE);
+  char* endK = nullptr; errno = 0;
+  const long kl = strtol(kStr, &endK, 10);
+  const bool kRange = (errno == ERANGE);
+  if (aRange || kRange || endA == aStr.c_str() || *endA != '\0' || !std::isfinite(a) || a <= 0.0 ||
+      endK == kStr || *endK != '\0' || kl < 1 || kl > 100000) {
     fprintf(stderr, "--schedule-split=<A>:<steps above>, not %s\n", s);
     return false;
   }

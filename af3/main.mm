@@ -149,8 +149,8 @@ static const double AF3_MSA_BLOCK_BYTES = 11.0 * ((size_t)64 << 20) * 2;      //
 static const double OPENDDE_STRUCTURAL_FACTOR = 6;    // (OpenDDE: per byte of the structural f32 pair - foldInput)
 int foldInput(const std::string& dir, Options o) {
   double t0 = now();
+  struct InputGuard { ~InputGuard() { mt::sync(); releaseScratch(); M.unloadInput(); } } inputGuard;
   M.loadInput(dir);
-  struct InputGuard { ~InputGuard() { releaseScratch(); M.unloadInput(); } } inputGuard;
   setOutputInput(dir);
   int n = (int)M.meta("batch.tokens"), dense = metaI("batch.dense");
   // a family's own rows a pass where its dialect says (msaDepth: OpenDDE 1,280, Boltz-2 16,384), else AF3's 1,024 -
@@ -194,7 +194,7 @@ int foldInput(const std::string& dir, Options o) {
       // (and the residue pair, kept through the diffusion for the confidence head)
       peak = std::max(peak, (double)allocated() + (OPENDDE_STRUCTURAL_FACTOR * ns * ns + (double)n * n) * metaI("trunk.embedder.pairChannels") * 4);
     }
-    if (!foldFits("af3", peak)) { M.unloadInput(); return 1; }
+    if (!foldFits("af3", peak)) return 1;
   }
   ADA_RAW = flag("trunk.dialect.chaiAtomStack");
   // the seeds: --seeds, else the job's modelSeeds, else the one seed
@@ -334,7 +334,17 @@ int foldInput(const std::string& dir, Options o) {
   // structural batch swapped in for them, and back out for the files)
   st = Structural{};
   int nD = n;
-  if (structural) { st = expandStructural(t); M.swapPrefix("batch.", "sbatch."); nD = st.n; }
+  struct SwapPrefixGuard {
+    bool swapped = false;
+    void engage() {
+      if (!swapped) { M.swapPrefix("batch.", "sbatch."); swapped = true; }
+    }
+    void restore() {
+      if (swapped) { M.swapPrefix("batch.", "sbatch."); swapped = false; }
+    }
+    ~SwapPrefixGuard() { restore(); }
+  } prefixGuard;
+  if (structural) { st = expandStructural(t); prefixGuard.engage(); nD = st.n; }
   // the diffusion: every (seed, sample) through the denoiser together, up to ten a batch
   double d0 = now();
   DIFF_EXTRA_BIAS = structural ? st.bias : nullptr;
@@ -355,11 +365,11 @@ int foldInput(const std::string& dir, Options o) {
     for (size_t k = 0; k < cn; ++k) batch.push_back(sampleSeed(runs[c0 + k].first, runs[c0 + k].second));
     double s0 = now();
     if (profiling()) profileStart();
-    if (structural && c0 > 0) M.swapPrefix("batch.", "sbatch.");      // (the structural tokens again, for this batch)
+    if (structural) prefixGuard.engage();      // (the structural tokens again, for this batch)
     FrameWriter frames;
     if (!o.frames.empty() && c0 == 0 && gi == 0) frames.start(dir, o.frames, o.steps, structural ? M.hostI("structural.residueAtomGather") : nullptr);     // (the first batch's first sample)
     std::vector<float> xs = sample(o.steps, batch, mask, [&](const float* d, int step, int) { frames.offer(d, step); });
-    if (structural) M.swapPrefix("batch.", "sbatch.");                 // (back to the residues, for the files)
+    if (structural) prefixGuard.restore();     // (back to the residues, for the files)
     if (profiling()) profileReport("diffusion", 30);
     reportStages();
     diffMs += ms(s0);
@@ -435,8 +445,6 @@ int foldInput(const std::string& dir, Options o) {
     for (size_t k = 0; k < v.size() && k < 16; ++k) printf(" %s %.0f", v[k].first.c_str(), v[k].second / 1e6);
     printf("\n");
   }
-  releaseScratch();
-  M.unloadInput();
   return 0;
 }
 }  // namespace
@@ -479,9 +487,9 @@ int foldMain(int argc, char** argv) {
     else if (!strncmp(a, "--family=", 9)) family = a + 9;
     else if (!strncmp(a, "--esm-weights=", 14)) esmBundle = a + 14;     // chai-1's ESM2 3B (af3-any-model's lm/esm2.bin.zst)
     else if (!strncmp(a, "--out=", 6)) o.out = a + 6;
-    else if (!strncmp(a, "--steps=", 8)) { if (!parseStrictInt("--steps", a + 8, 1, INT_MAX, o.steps)) return 1; setSteps = true; }
-    else if (!strncmp(a, "--recycles=", 11)) { if (!parseStrictInt("--recycles", a + 11, 0, INT_MAX, o.recycles)) return 1; setR = true; }
-    else if (!strncmp(a, "--samples=", 10)) { if (!parseStrictInt("--samples", a + 10, 1, INT_MAX, o.samples)) return 1; setS = true; }
+    else if (!strncmp(a, "--steps=", 8)) { if (!parseStrictInt("--steps", a + 8, 1, 100000, o.steps)) return 1; setSteps = true; }
+    else if (!strncmp(a, "--recycles=", 11)) { if (!parseStrictInt("--recycles", a + 11, 0, 1000, o.recycles)) return 1; setR = true; }
+    else if (!strncmp(a, "--samples=", 10)) { if (!parseStrictInt("--samples", a + 10, 1, 10000, o.samples)) return 1; setS = true; }
     else if (!strncmp(a, "--msa=", 6)) { if (!parseStrictInt("--msa", a + 6, 1, INT_MAX, o.msaCap)) return 1; o.msaGiven = true; }
     else if (!strncmp(a, "--msa-draw=", 11)) {     // which rows a pass reads: pass (AF3's), once, prefix
       MSA_DRAW = a + 11;
@@ -566,15 +574,15 @@ int foldMain(int argc, char** argv) {
       for (auto& f : flags) {
         const char* a = f.c_str();
         if (!strncmp(a, "--out=", 6)) j.out = a + 6;
-        else if (!strncmp(a, "--samples=", 10)) { if (!parseStrictInt("--samples", a + 10, 1, INT_MAX, j.samples)) return 1; jS = true; }
-        else if (!strncmp(a, "--steps=", 8)) { if (!parseStrictInt("--steps", a + 8, 1, INT_MAX, j.steps)) return 1; jSteps = true; }
+        else if (!strncmp(a, "--samples=", 10)) { if (!parseStrictInt("--samples", a + 10, 1, 10000, j.samples)) return 1; jS = true; }
+        else if (!strncmp(a, "--steps=", 8)) { if (!parseStrictInt("--steps", a + 8, 1, 100000, j.steps)) return 1; jSteps = true; }
         else if (!strcmp(a, "--af3-defaults")) jAf3 = true;
         else if (!strcmp(a, "--defaults")) jModel = true;
         else if (!strcmp(a, "--flow")) { fprintf(stderr, "--flow: Flow was removed (docs/AF3.md, \"Flow removed\")\n"); return 1; }
         else if (samplerFlag(a, SAMPLER, &badFlag)) {}
         else if (!strncmp(a, "--sigma-max=", 12)) { if (!parseStrictDouble("--sigma-max", a + 12, 0.0, false, SAMPLER.sigmaMax)) return 1; }
         else if (!strncmp(a, "--frames=", 9)) j.frames = a + 9;
-        else if (!strncmp(a, "--recycles=", 11)) { if (!parseStrictInt("--recycles", a + 11, 0, INT_MAX, j.recycles)) return 1; jR = true; }
+        else if (!strncmp(a, "--recycles=", 11)) { if (!parseStrictInt("--recycles", a + 11, 0, 1000, j.recycles)) return 1; jR = true; }
         else if (!strncmp(a, "--recycle-tolerance=", 20)) { if (!parseStrictDouble("--recycle-tolerance", a + 20, 0.0, true, j.recycleTolerance)) return 1; }
         else if (!strncmp(a, "--seed=", 7)) { if (!parseStrictU64("--seed", a + 7, j.seed)) return 1; j.seedGiven = true; }
         else if (!strncmp(a, "--seeds=", 8)) j.seedsArg = a + 8;

@@ -31,11 +31,14 @@ struct Dims {
   int layers = 14;
   int latent = 32;      // local_latents_linear out
   int types = 147;      // sequence_readout out
+  bool hasSeqReadout = true;
+  bool hasInsertion = true;
   int transExp = 4;     // token transition SwiGLU expansion
   int condExp = 2;      // cond transition SwiGLU expansion
   bool ln = false;      // false: RMSNorm, true: LayerNorm
   uint32_t triGate = 0; // 0: sigmoid, 1: silu
   uint32_t pairWriteMode = 0; // 0: hadamard, 1: outer sum
+  int cfgHeads = 0;     // optional trunk nheads from config.json
   std::vector<uint8_t> hasPairUpdate;
   int seqDim = 0;       // the sequence features' width (897 at this checkpoint)
   int condDim = 0;      // 609
@@ -124,10 +127,14 @@ struct Z {
   float* f = nullptr;
   half* h = nullptr;
   bool half_() const { return h != nullptr; }
+  bool any() const { return f != nullptr || h != nullptr; }
 };
 struct AeDims {
   int layers = 12, D = 768, C = 128, H = 12, feat = 0, types = 147, latent = 32, transExp = 4;
   bool ln = true;
+  int cfgHeads = 0;     // optional nheads from config.json
+  bool cfgNormSet = false;
+  bool cfgLn = true;
   bool hasPair = false;
   int P = 0, T = 0, pairFeat = 0, pairCond = 0;
   std::vector<uint8_t> hasPairUpdate;
