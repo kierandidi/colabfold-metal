@@ -61,37 +61,38 @@ inline std::string validateJobSpecTsrParams(const std::string& specText, const s
     const char* name = dm == 0 ? "bb_ca" : "local_latents";
     const lf::Json* mj = sj->get(name);
     if (!mj || !mj->isObject()) continue;
-    const lf::Json* st = mj->get("simulation_step_params");
-    if (!st) st = mj->get("step");
-    if (!st || !st->isObject()) continue;
-    double tsrK = dm == 0 ? 16.0 : 4.0;
-    double tsrSigma = dm == 0 ? 3.0 : 12.0;
-    auto readTsrField = [&](const char* key, double& out, std::string& err) -> bool {
-      const lf::Json* v = st->get(key);
-      if (!v) return true;
-      if (v->isNumber()) {
-        out = v->n;
-        return true;
-      }
-      if (v->isString()) {
-        err = std::string("invalid ") + name + " vf_tsr parameter " + key + " in job spec (got string \"" + v->s +
-              "\"; a plain numeric literal such as 0.001 is required)";
+    for (const char* stepKey : {"simulation_step_params", "step"}) {
+      const lf::Json* st = mj->get(stepKey);
+      if (!st || !st->isObject()) continue;
+      double tsrK = dm == 0 ? 16.0 : 4.0;
+      double tsrSigma = dm == 0 ? 3.0 : 12.0;
+      auto readTsrField = [&](const char* key, double& out, std::string& err) -> bool {
+        const lf::Json* v = st->get(key);
+        if (!v) return true;
+        if (v->isNumber()) {
+          out = v->n;
+          return true;
+        }
+        if (v->isString()) {
+          err = std::string("invalid ") + name + " vf_tsr parameter " + key + " in job spec (got string \"" + v->s +
+                "\"; a plain numeric literal such as 0.001 is required)";
+          return false;
+        }
+        err = std::string("invalid ") + name + " vf_tsr parameter " + key +
+              " in job spec (a plain numeric literal such as 0.001 is required)";
         return false;
+      };
+      std::string parseErr;
+      if (!readTsrField("tsr_k", tsrK, parseErr)) return parseErr;
+      if (!readTsrField("tsr_sigma", tsrSigma, parseErr)) return parseErr;
+      if (!validTsrParams(tsrK, tsrSigma)) {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "invalid %s vf_tsr parameters in job spec (tsr_k=%g, tsr_sigma=%g; "
+                      "require tsr_k > 0 and tsr_sigma >= 0)",
+                      name, tsrK, tsrSigma);
+        return buf;
       }
-      err = std::string("invalid ") + name + " vf_tsr parameter " + key +
-            " in job spec (a plain numeric literal such as 0.001 is required)";
-      return false;
-    };
-    std::string parseErr;
-    if (!readTsrField("tsr_k", tsrK, parseErr)) return parseErr;
-    if (!readTsrField("tsr_sigma", tsrSigma, parseErr)) return parseErr;
-    if (!validTsrParams(tsrK, tsrSigma)) {
-      char buf[256];
-      std::snprintf(buf, sizeof(buf),
-                    "invalid %s vf_tsr parameters in job spec (tsr_k=%g, tsr_sigma=%g; "
-                    "require tsr_k > 0 and tsr_sigma >= 0)",
-                    name, tsrK, tsrSigma);
-      return buf;
     }
   }
   return "";

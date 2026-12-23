@@ -858,6 +858,20 @@ static void test_rfd4p() {
           "{\"contig\":\"50\",\"sampling\":{\"bb_ca\":{\"step\":{\"tsr_sigma\":-0.1}}}}";
       assert(!rfd4p_policy::validateJobSpecTsrParams(badNegSigma).empty());
 
+      // v9 Finding 1: validate both simulation_step_params and step when both keys exist
+      const std::string shadowedStepNull =
+          "{\"contig\":\"50\",\"sampling\":{\"bb_ca\":{\"simulation_step_params\":{},\"step\":{\"tsr_k\":null}}}}";
+      assert(!rfd4p_policy::validateJobSpecTsrParams(shadowedStepNull).empty());
+
+      // v9 Finding 2: reject negative zero (e.g. -1.0e-400 underflowing to -0.0) in both vf and vf_tsr
+      assert(!rfd4p_policy::validTsrParams(16.0, -0.0));
+      const std::string negZeroTsr =
+          "{\"contig\":\"50\",\"sampling\":{\"bb_ca\":{\"step\":{\"sampling_mode\":\"vf_tsr\",\"tsr_sigma\":-1.0e-400}}}}";
+      assert(!rfd4p_policy::validateJobSpecTsrParams(negZeroTsr).empty());
+      const std::string negZeroVf =
+          "{\"contig\":\"50\",\"sampling\":{\"bb_ca\":{\"step\":{\"sampling_mode\":\"vf\",\"tsr_sigma\":-1.0e-400}}}}";
+      assert(!rfd4p_policy::validateJobSpecTsrParams(negZeroVf).empty());
+
       const std::string goodJson =
           "{\"contig\":\"50\",\"sampling\":{\"bb_ca\":{\"simulation_step_params\":"
           "{\"sampling_mode\":\"vf_tsr\",\"tsr_k\":16,\"tsr_sigma\":3}}}}";

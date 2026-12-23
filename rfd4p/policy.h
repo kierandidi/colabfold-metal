@@ -379,7 +379,7 @@ inline bool parseExactIntMetaString(const std::string& raw, int& out) {
 }
 
 inline bool validTsrParams(double tsrK, double tsrSigma) {
-  return std::isfinite(tsrK) && tsrK > 0.0 && std::isfinite(tsrSigma) && tsrSigma >= 0.0;
+  return std::isfinite(tsrK) && tsrK > 0.0 && std::isfinite(tsrSigma) && tsrSigma >= 0.0 && !std::signbit(tsrSigma);
 }
 
 struct TsrStepCoefs {
