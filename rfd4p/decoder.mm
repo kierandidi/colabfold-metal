@@ -23,21 +23,44 @@ DecDims DD_;
 float* DEC_TAP_ADA = nullptr;
 float* DEC_TAP_ATTN = nullptr;
 
+bool hasAePairTrack(const std::string& prefix, int layers) {
+  const std::string W = "w/" + prefix;
+  if (M.has(W + "pair_repr_builder.init_repr_factory.linear_out.weight") ||
+      M.has(W + "pair_repr_builder.cond_factory.linear_out.weight") ||
+      M.has(W + "pair_to_single.weight"))
+    return true;
+  for (int l = 0; l < layers; ++l) {
+    const std::string ls = std::to_string(l);
+    if (M.has(W + "transformer_layers." + ls + ".mhba.mha.to_bias.weight") ||
+        M.has(W + "transformer_layers." + ls + ".mhba.mha.pair_norm.weight") ||
+        M.has(W + "transformer_layers." + ls + ".mhba.mha.pair_to_single.weight") ||
+        M.has(W + "transformer_layers." + ls + ".pair_to_single.weight") ||
+        M.has(W + "pair_update_layers." + ls + ".linear_x.weight") ||
+        M.has(W + "pair_update_layers." + ls + ".tri_mult_out.linear_a_p.weight"))
+      return true;
+  }
+  return false;
+}
+
 void checkDecoderDims() {
   auto dim = [](const std::string& name, int k) { return (int)M.dim("w/autoencoder.decoder." + name, k); };
+  int layers = 0;
+  while (M.has("w/autoencoder.decoder.transformer_layers." + std::to_string(layers) + ".mhba.mha.to_qkv.weight"))
+    layers += 1;
+  DD_.hasPair = DD_.hasPair || hasAePairTrack("autoencoder.decoder.", layers);
+  if (DD_.hasPair)
+    die("rfd4p decoder: autoencoder pair-track checkpoints are not supported on Metal");
   DD_.D = dim("init_repr_factory.linear_out.weight", 0);
   DD_.feat = dim("init_repr_factory.linear_out.weight", 1);
   DD_.types = dim("logit_linear.1.weight", 0);
   DD_.C = dim("transformer_layers.0.mhba.adaln.to_gamma.0.weight", 1);
   const int metaH = M.has("meta/decHeads") ? (int)M.meta("meta/decHeads", 0) : 0;
-  if (M.has("w/autoencoder.decoder.transformer_layers.0.mhba.mha.to_bias.weight"))
-    DD_.H = dim("transformer_layers.0.mhba.mha.to_bias.weight", 0);
-  else if (DD_.cfgHeads > 0)
+  if (DD_.cfgHeads > 0)
     DD_.H = DD_.cfgHeads;
   else if (metaH > 0)
     DD_.H = metaH;
   else
-    die("rfd4p decoder: head count could not be determined from weights, config.json, or meta/decHeads");
+    die("rfd4p decoder: head count could not be determined from config.json or meta/decHeads");
   if (DD_.cfgHeads > 0 && DD_.H != DD_.cfgHeads)
     die("rfd4p decoder: head count mismatch (resolved=%d, config.json=%d)", DD_.H, DD_.cfgHeads);
   if (metaH > 0 && DD_.H != metaH)
@@ -50,9 +73,6 @@ void checkDecoderDims() {
     const int rem = DD_.feat - 3 - ttDim - seqDim;
     if (rem > 0) DD_.latent = rem;
   }
-  int layers = 0;
-  while (M.has("w/autoencoder.decoder.transformer_layers." + std::to_string(layers) + ".mhba.mha.to_qkv.weight"))
-    layers += 1;
   DD_.layers = layers;
   const int trans2 = dim("transformer_layers.0.transition.transition.swish_linear.0.weight", 0);
   if (DD_.D <= 0 || DD_.H <= 0 || DD_.D % DD_.H != 0 || DD_.C <= 0 || DD_.feat <= 0 || DD_.types <= 0 ||
@@ -63,13 +83,6 @@ void checkDecoderDims() {
   DD_.ln = DD_.cfgNormSet ? DD_.cfgLn
                           : (M.has("w/autoencoder.decoder.transformer_layers.0.mhba.mha.node_norm.bias") ||
                              M.has("w/autoencoder.decoder.logit_linear.0.bias"));
-  DD_.hasPair = M.has("w/autoencoder.decoder.pair_repr_builder.init_repr_factory.linear_out.weight") ||
-                M.has("w/autoencoder.decoder.pair_update_layers.0.linear_x.weight");
-  DD_.hasPairUpdate.assign((size_t)layers, 0);
-  DD_.P = 0;
-  DD_.T = 0;
-  if (DD_.hasPair)
-    die("rfd4p decoder: autoencoder pair-track checkpoints are not supported on Metal");
 }
 
 void decoderFeatures(const float* caNm, const float* zLatent, const int* tokenType, const int* seq, const float* pad,
@@ -104,7 +117,7 @@ void decoderFeatures(const float* caNm, const float* zLatent, const int* tokenTy
   upload(feats, buf.data(), buf.size() * 4);
 }
 
-void aeLayer(const std::string& prefix, const AeDims& ad, int layer, float* s, const float* c, size_t rows, Z z) {
+void aeLayer(const std::string& prefix, const AeDims& ad, int layer, float* s, const float* c, size_t rows) {
   const int D = ad.D, H = ad.H, dimHead = ad.D / ad.H, C = ad.C, exp = ad.transExp;
   const bool ln = ad.ln;
   const std::string L = prefix + "transformer_layers." + std::to_string(layer) + ".";
@@ -136,24 +149,9 @@ void aeLayer(const std::string& prefix, const AeDims& ad, int layer, float* s, c
   float* g = scratch<float>("dl.g", rows * D);
   lin(nodeN, MHA + "to_g.weight", g, rows, D, D, opt(MHA + "to_g.bias"));
 
-  float* bias = nullptr;
-  if ((z.f || z.h) && ad.P > 0 && M.has("w/" + MHA + "to_bias.weight")) {
-    const size_t nn = rows * rows;
-    float* zn = scratch<float>("dl.zn", nn * ad.P);
-    const float* zf = z.f;
-    if (!zf) {
-      float* ztmp = scratch<float>("dl.zf", nn * ad.P);
-      toFloat(z.h, ztmp, nn * ad.P);
-      zf = ztmp;
-    }
-    normRows(zf, zn, nn, ad.P, M.f("w/" + MHA + "pair_norm.weight"), opt(MHA + "pair_norm.bias"), ln);
-    bias = scratch<float>("dl.bias", nn * H);
-    lin(zn, MHA + "to_bias.weight", bias, nn, ad.P, H, opt(MHA + "to_bias.bias"));
-  }
-
   float* ctx = scratch<float>("dl.ctx", rows * D);
   RfdAttnArgs at{};
-  at.q = q; at.k = k; at.v = qkv; at.bias = bias; at.g = g; at.out = ctx;
+  at.q = q; at.k = k; at.v = qkv; at.bias = nullptr; at.g = g; at.out = ctx;
   at.n = (uint)rows; at.heads = (uint)H; at.dimHead = (uint)dimHead; at.ldv = (uint)(3 * D); at.vOff = 2 * D;
   at.scale = 1.f / sqrtf((float)dimHead);
   dispatch("rfd4p_attention", &at, sizeof at, Grid{(uint32_t)rows, (uint32_t)H, 1}, 256, rows * 4, "dec_attn");
@@ -175,22 +173,18 @@ void decode(const float* feats, const int* attnIdx, int na, float* sOut, float* 
             float* sInitOut, float* perLayer) {
   const int D = DD_.D, C = DD_.C, fdim = DD_.feat;
   const std::string P = "autoencoder.decoder.";
+  if (DD_.hasPair)
+    die("rfd4p decoder: autoencoder pair-track checkpoints are not supported on Metal");
   float* fg = scratch<float>("dec.fg", (size_t)na * fdim);
   gatherRows(feats, fg, attnIdx, na, fdim);
   float* c = scratch<float>("dec.c", (size_t)na * C);
   fill(c, 0, (size_t)na * C * 4);
 
-  if (DD_.hasPair)
-    die("rfd4p decoder: autoencoder pair-track checkpoints are not supported on Metal");
-  Z z{};
-
   float* s = sOut;
   lin(fg, P + "init_repr_factory.linear_out.weight", s, na, fdim, D, opt(P + "init_repr_factory.linear_out.bias"));
   if (sInitOut) copy(sInitOut, s, (size_t)na * D * 4);
   for (int l = 0; l < DD_.layers; ++l) {
-    aeLayer(P, DD_, l, s, c, na, z);
-    if (z.f && l < (int)DD_.hasPairUpdate.size() && DD_.hasPairUpdate[(size_t)l] && DD_.T > 0)
-      pairUpdateAt(P + "pair_update_layers.", l, s, z, na, D, DD_.P, DD_.T, D_.pairWriteMode, D_.triGate);
+    aeLayer(P, DD_, l, s, c, na);
     if (perLayer) copy(perLayer + (size_t)l * na * D, s, (size_t)na * D * 4);
   }
 

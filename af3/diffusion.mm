@@ -696,6 +696,26 @@ static const float* inpaintMotif(const float* d, int ns, size_t atoms) {
   return g;
 }
 static bool motifAt(double tHat) { return !SAMPLER.motifSlots.empty() && tHat > SAMPLER.motifUntil; }
+namespace {
+struct DeviceBufGuard {
+  const void* p = nullptr;
+  explicit DeviceBufGuard(const void* ptr = nullptr) : p(ptr) {}
+  DeviceBufGuard(const DeviceBufGuard&) = delete;
+  DeviceBufGuard& operator=(const DeviceBufGuard&) = delete;
+  ~DeviceBufGuard() { if (p) release(p); }
+};
+struct SampleScopeGuard {
+  std::vector<const void*> ptrs;
+  template <class T> T* track(T* p) { ptrs.push_back(p); return p; }
+  ~SampleScopeGuard() {
+    for (const void* p : ptrs) if (p) release(p);
+    D.plan.clear();
+    D.planAt = 0;
+    D.held.clear();
+    NS = 1;
+  }
+};
+}  // namespace
 static void sampleChai(int steps, int ns, size_t atoms, float* dX, const uint64_t* dSeeds, const float* dMask,
                        const std::vector<uint64_t>& seeds, const std::function<void(const float*, int, int)>& onStep) {
   int N = steps, T = N - 1;
@@ -711,6 +731,7 @@ static void sampleChai(int steps, int ns, size_t atoms, float* dX, const uint64_
   const double churn = SAMPLER.churn ? std::min(80.0 / N, std::sqrt(2.0) - 1.0) : 0.0;
   std::vector<float> rot = rotations(T, seeds);
   float* dRot = uploadNew(rot.data(), rot.size());
+  DeviceBufGuard rotGuard(dRot);
   float* dIn = scratch<float>("sample.noisy", all3);
   float* dG = scratch<float>("sample.grad", all3); float* dNoisy = scratch<float>("sample.noisyKeep", all3);
   run1d("af3_initial_noise", all3, InitNoiseArgs{dX, dSeeds, atoms * 3, all3, (float)levels[0], 0});
@@ -758,7 +779,6 @@ static void sampleChai(int steps, int ns, size_t atoms, float* dX, const uint64_
     const float* d2 = den(dIn, level);
     run1d("af3_chai_correct", all3, ChaiCorrectArgs{dX, d2, dG, all3, (float)level, (float)dt});
   }
-  release(dRot);
 }
 // every sample's positions, sample-major [ns][atoms][3]. AF3's sampler: each step centres the real atoms, rotates by a
 // random rotation, translates by a unit normal, injects noise and takes the Euler step - the per-atom Gaussians a
@@ -767,6 +787,7 @@ std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, const s
                           const std::function<void(const float*, int, int)>& onStep) {
   int ns = (int)seeds.size();
   size_t atoms = mask.size(), n3 = atoms * 3, all3 = n3 * ns;
+  SampleScopeGuard sampleGuard;
   NS = ns;
   double gamma0 = 0.8, gammaMin = 1.0, noiseScale = 1.003, stepScale = 1.5, sigmaMin = 0.0004, sigmaMax = 160, rho = 7;
   const std::string S = "trunk.dialect.sampler.";
@@ -774,9 +795,9 @@ std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, const s
     gamma0 = M.meta(S + "gamma0"); gammaMin = M.meta(S + "gammaMin"); noiseScale = M.meta(S + "noiseScale");
     stepScale = M.meta(S + "stepScale"); rho = M.meta(S + "rho"); sigmaMin = M.meta(S + "sigmaMin"); sigmaMax = M.meta(S + "sigmaMax");
   }
-  float* dX = allocT<float>(all3);
-  uint64_t* dSeeds = uploadNew(seeds.data(), ns);
-  float* dMask = uploadNew(mask.data(), atoms);
+  float* dX = sampleGuard.track(allocT<float>(all3));
+  uint64_t* dSeeds = sampleGuard.track(uploadNew(seeds.data(), ns));
+  float* dMask = sampleGuard.track(uploadNew(mask.data(), atoms));
   std::vector<double> levels(steps + 1);
   if (flag("trunk.dialect.chaiSampler")) {
     if (SAMPLER.multistep || SAMPLER.splitAt > 0)
@@ -813,7 +834,7 @@ std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, const s
     const bool realign = flag("trunk.dialect.realignSampler");
     if (!SAMPLER.churn) gamma0 = 0;
     std::vector<float> rot = rotations(steps, seeds);
-    float* dRot = uploadNew(rot.data(), rot.size());
+    float* dRot = sampleGuard.track(uploadNew(rot.data(), rot.size()));
     float* dNoisy = scratch<float>("sample.noisy", all3);
     run1d("af3_initial_noise", all3, InitNoiseArgs{dX, dSeeds, n3, all3, (float)levels[0], 0});
     D.plan.clear(); D.planAt = 0;      // (the levels the denoiser will see, for conditioningAhead)
@@ -870,15 +891,11 @@ std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, const s
         run("af3_rigid_align", Grid{(uint32_t)ns, 1, 1}, 1024, RigidAlignArgs{dNoisy, d, dMask, dX, atoms, (float)coef, 0});
       }
     }
-    release(dRot);
   }
-  std::vector<float> out = download(dX, all3);
-  release(dX); release(dSeeds); release(dMask);
-  D.plan.clear(); D.planAt = 0; D.held.clear();
-  NS = 1;
-  return out;
+  return download(dX, all3);
 }
 void freeDiffusion() {
   releaseScratch({"dt.", "dc.", "dn.", "dec.", "diffusion.", "atomReference.", "sample.", "ab.", "enc."});
   D = Diffusion{};
+  NS = 1;
 }

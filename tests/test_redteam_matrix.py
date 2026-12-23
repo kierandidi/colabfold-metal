@@ -28,9 +28,27 @@ def _read(rel: str) -> str:
     ("rel", "required"),
     [
         ("core/core.h", ["struct JobFailure", "dieFatal"]),
-        ("core/core.mm", ["throw JobFailure", "dieFatal"]),
+        (
+            "core/core.mm",
+            [
+                "throw JobFailure",
+                "dieFatal",
+                "struct AllocNameGuard",
+                "slot.p = nullptr;",
+                "if (slot.p) d.release(slot.p);",
+            ],
+        ),
         ("core/host.h", ["parseStrictInt", "parseStrictU64", "parseStrictDouble", "parseScheduleSplit"]),
-        ("core/host.cpp", ["catch (const JobFailure&", "catch (const std::exception&", "parseScheduleSplit"]),
+        (
+            "core/host.cpp",
+            [
+                "catch (const JobFailure&",
+                "catch (const std::exception&",
+                "parseScheduleSplit",
+                "fatal: failed to publish",
+                "_exit(1);",
+            ],
+        ),
         (
             "af3/main.mm",
             [
@@ -51,6 +69,9 @@ def _read(rel: str) -> str:
                 'parseStrictDouble("--motif-until"',
                 'parseStrictDouble("--multistep-below"',
                 "parseScheduleSplit",
+                "struct DeviceBufGuard",
+                "struct SampleScopeGuard",
+                "SampleScopeGuard sampleGuard;",
             ],
         ),
         ("af3/output.mm", ["slotSigned < 0 || (size_t)slotSigned >= atomSlots"]),
@@ -76,7 +97,7 @@ def _read(rel: str) -> str:
             ],
         ),
         ("bioemu2/sampler.mm", ["out of range"]),
-        ("rfd4p/rfd4p.h", ["bool any() const", "hasSeqReadout", "hasInsertion", "cfgHeads"]),
+        ("rfd4p/rfd4p.h", ["bool any() const", "hasSeqReadout", "hasInsertion", "cfgHeads", "hasAePairTrack"]),
         (
             "rfd4p/weights.mm",
             [
@@ -88,6 +109,11 @@ def _read(rel: str) -> str:
                 "nn_ae",
                 "D_.hasSeqReadout",
                 "D_.hasInsertion",
+                "incomplete sequence_readout head weights",
+                "incomplete insertion head weights",
+                "isAePairIndicator",
+                "pair_to_single",
+                "--config=%s not found",
             ],
         ),
         (
@@ -96,6 +122,9 @@ def _read(rel: str) -> str:
                 "struct BufGuard",
                 "D_.latent != DD_.latent",
                 "ED_.latent != latent",
+                "3 + latent > D_.seqDim",
+                'M.len("g/noise") != needNoise',
+                "noise stream exhausted",
                 "D_.hasSeqReadout",
                 "D_.hasInsertion",
             ],
@@ -115,6 +144,7 @@ def _read(rel: str) -> str:
             [
                 "meta/decHeads",
                 "DD_.cfgHeads",
+                "hasAePairTrack",
                 "autoencoder pair-track checkpoints are not supported on Metal",
             ],
         ),
@@ -123,6 +153,7 @@ def _read(rel: str) -> str:
             [
                 "meta/encHeads",
                 "ED_.cfgHeads",
+                "hasAePairTrack",
                 "autoencoder pair-track checkpoints are not supported on Metal",
             ],
         ),
@@ -135,6 +166,12 @@ def _read(rel: str) -> str:
                 'parseStrictInt("--designs"',
                 'parseStrictInt("--recycles"',
                 'parseStrictInt("--repeat"',
+                "configPath = a + 9;",
+                "loadWeights(bundle, configPath);",
+                'requireInput("in/pair"',
+                'requireInput("in/pairCond"',
+                "D_.hasSeqReadout != oracleHasSeqReadout",
+                "D_.hasInsertion != oracleHasInsertion",
                 "if (logitsS) check(",
                 "if (insertionS) check(",
                 "if (logits) check(",
@@ -159,6 +196,8 @@ def test_static_hardening_and_generality_markers(rel: str, required: list[str]) 
         ("rfd4p/weights.mm", r'#include\s+"json\.h"'),
         ("rfd4p/decoder.mm", r"DD_\.D\s*%\s*64\s*==\s*0\s*\?\s*DD_\.D\s*/\s*64\s*:\s*12"),
         ("rfd4p/encoder.mm", r"ED_\.D\s*%\s*64\s*==\s*0\s*\?\s*ED_\.D\s*/\s*64\s*:\s*12"),
+        ("rfd4p/decoder.mm", r"pairUpdateAt\("),
+        ("rfd4p/encoder.mm", r"pairUpdateAt\("),
         ("af2/main.mm", r'parseStrictInt\("--recycles",\s*[^,]+,\s*0,\s*INT_MAX'),
         ("af3/main.mm", r'parseStrictInt\("--recycles",\s*[^,]+,\s*0,\s*INT_MAX'),
         ("af3/main.mm", r'parseStrictInt\("--steps",\s*[^,]+,\s*1,\s*INT_MAX'),
@@ -174,6 +213,25 @@ def test_rfd4p_bufguard_at_namespace_scope() -> None:
     bufguard_pos = text.index("struct BufGuard")
     generate_pos = text.index("int generate(")
     assert bufguard_pos < generate_pos, "BufGuard must be declared at namespace scope before generate()"
+    body = text[generate_pos:]
+    outer_pos = body.index("BufGuard outerBufs;")
+    for check_token in (
+        "3 + latent > D_.seqDim",
+        "checkEncoderDims();",
+        "ED_.latent != latent",
+        'M.len("g/noise") != needNoise',
+    ):
+        assert body.index(check_token) < outer_pos, f"{check_token} must run before outerBufs allocations"
+
+
+def test_af3_sample_guard_restores_ns_and_releases_buffers() -> None:
+    text = _read("af3/diffusion.mm")
+    sample_start = text.index("std::vector<float> sample(")
+    sample_end = text.index("void freeDiffusion()", sample_start)
+    body = text[sample_start:sample_end]
+    assert body.index("SampleScopeGuard sampleGuard;") < body.index("NS = ns;")
+    assert "sampleGuard.track(allocT<float>(all3))" in body
+    assert "sampleGuard.track(uploadNew(rot.data(), rot.size()))" in body
 
 
 def test_af3_input_and_prefix_guards_clean() -> None:
@@ -322,7 +380,18 @@ CLI_VALID_CONTROL_CASES: list[tuple[str, list[str], list[str]]] = [
     ("cf-af2", ["nonexistent_input_dir", "--recycles=3", "--tolerance=0.5"], ["--recycles=", "--tolerance="]),
     ("cf-ef2", ["nonexistent_input_dir", "--steps=20", "--passes=5", "--samples=2"], ["--steps=", "--passes=", "--samples="]),
     ("cf-bioemu2", ["nonexistent_input_dir", "--steps=20", "--passes=2", "--step-scale=1.0"], ["--steps=", "--passes=", "--step-scale="]),
-    ("cf-rfd4p", ["--designs=2", "--recycles=2", "--seed=42", "--repeat=0"], ["--designs=", "--recycles=", "--seed=", "--repeat="]),
+    (
+        "cf-rfd4p",
+        [
+            "nonexistent_input_dir",
+            "--weights=nonexistent_weights_dir",
+            "--designs=2",
+            "--recycles=2",
+            "--seed=42",
+            "--repeat=0",
+        ],
+        ["--designs=", "--recycles=", "--seed=", "--repeat="],
+    ),
 ]
 
 
@@ -370,6 +439,7 @@ def test_metal_cli_valid_flags_pass_parsing(
         text=True,
         timeout=30,
     )
+    assert "usage:" not in proc.stderr, f"{binary} {args} fell back to usage text:\n{proc.stderr}"
     for token in disallowed_flag_errors:
         assert token not in proc.stderr, (
             f"{binary} {args} unexpectedly rejected valid flag {token!r}:\n{proc.stderr}"

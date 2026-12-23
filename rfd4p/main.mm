@@ -605,7 +605,7 @@ int parseStrictInt(const char* flag, const char* s, int minVal, int maxVal = INT
 
 int main(int argc, char** argv) {
   lf::canonicalWeightsArgs(argc, argv);   // (--bundle=, --int8=, --fold-bundle=, ...: the old names, cpp/featurise/weights_dir.h)
-  std::string input, bundle, oracle, encDir, genDir, outPath, job, workDir, seed, metricsPath, dumpSample, weightsDir;
+  std::string input, bundle, oracle, encDir, genDir, outPath, job, workDir, seed, metricsPath, dumpSample, weightsDir, configPath;
   std::vector<std::string> featuriserArgs;
   int recycles = 0, repeat = 0;
   std::string refold;
@@ -638,7 +638,12 @@ int main(int argc, char** argv) {
     // this parser rejects is a job that cannot be expressed here at all, and a flag it silently swallows is
     // worse. (`--length=`, `--step=` and `--spec=` are rfd4p-featurise's own - a bare segment, a single-forward
     // export's step - and not this binary's: the job names the design, so they are refused as any unknown flag.)
-    else if (!strncmp(a, "--config=", 9) || !strncmp(a, "--example=", 10))      // (--example: which example of a
+    else if (!strncmp(a, "--config=", 9)) {
+      if (!a[9]) die("rfd4p: --config= requires a file path");
+      configPath = a + 9;
+      featuriserArgs.push_back(a);
+    }
+    else if (!strncmp(a, "--example=", 10))                                     // (--example: which example of a
       featuriserArgs.push_back(a);                                                // spec holding several)
     // the precision: half storage and float accumulation by default (--fast, and --f16, its older name), float32
     // throughout under --exact (and --f32, its older name)
@@ -727,7 +732,7 @@ int main(int argc, char** argv) {
 
   setSource("rfd4p", PORT_SOURCE);
   const double t0 = now();
-  loadWeights(bundle);
+  loadWeights(bundle, configPath);
   checkDims();
   M.loadInput(input);
   if (!oracle.empty()) M.loadInput(oracle);
@@ -765,10 +770,22 @@ int main(int argc, char** argv) {
 
   // 🔴 THE FEATURES ARE THE ORACLE'S OWN, which is what makes a residual this port's. The featuriser is
   // `shared/rfd4p/features.js` through the input directory; nothing about a molecule is decided here yet.
-  const float* seqF = M.f("in/seq");
-  const float* cond0 = M.f("in/cond0");
-  const float* pairF = (D_.P > 0 && M.has("in/pair")) ? M.f("in/pair") : nullptr;
-  const float* pairCondF = (D_.P > 0 && M.has("in/pairCond")) ? M.f("in/pairCond") : nullptr;
+  if (n <= 0) die("rfd4p: invalid token count %d", n);
+  auto requireInput = [](const char* key, size_t expected) -> const float* {
+    if (!M.has(key)) die("rfd4p: missing required input tensor %s", key);
+    if (M.len(key) != expected)
+      die("rfd4p: input tensor %s has %zu elements, expected %zu", key, M.len(key), expected);
+    return M.f(key);
+  };
+  const float* seqF = requireInput("in/seq", (size_t)n * (size_t)D_.seqDim);
+  const float* cond0 = requireInput("in/cond0", (size_t)n * (size_t)D_.condDim);
+  const float* cond1 = M.has("in/cond1") ? requireInput("in/cond1", (size_t)n * (size_t)D_.condDim) : nullptr;
+  const float* pairF = nullptr;
+  const float* pairCondF = nullptr;
+  if (D_.P > 0) {
+    pairF = requireInput("in/pair", nn * (size_t)D_.pairDim);
+    pairCondF = requireInput("in/pairCond", (size_t)D_.pairCondDim);
+  }
 
   // the attended tokens, as indices: `attn = padding_mask & ~is_in_context_conditioning`, which the input dir
   // carries ready-made. The autoencoder runs over these rows and nothing else.
@@ -806,12 +823,13 @@ int main(int argc, char** argv) {
 
   condC(cond0, c, n);
   initSingle(seqF, sInit);
-  if (D_.P > 0 && pairF) initPair(pairF, pairCondF, zInit);
+  if (D_.P > 0) initPair(pairF, pairCondF, zInit);
 
   // 🔴 `--repeat=N`: THE TRUNK ON A CLOCK, as cuda/rfd4p's own arm is - it compares nothing and gates nothing,
   // it prices a pass. The state is re-zeroed every time because the first cycle's input IS the init product
   // (trunk.mm says why), so a pass that inherited the last one's `s` would be timing a different computation.
   if (repeat > 0) {
+    if (D_.nRecycle > 1 && !cond1) die("a %d-recycle input with no in/cond1", D_.nRecycle);
     float* rs = allocT<float>((size_t)n * D_.D);
     Z rz;
     if (D_.P > 0) {
@@ -826,7 +844,7 @@ int main(int argc, char** argv) {
       if (D_.P > 0 && rz.any()) fill(rz.h ? (void*)rz.h : (void*)rz.f, 0, nn * D_.P * (rz.h ? 2 : 4));
       mt::sync();
       const double t0 = now();
-      trunkForward(seqF, cond0, M.has("in/cond1") ? M.f("in/cond1") : cond0, pairF, pairCondF, D_.nRecycle,
+      trunkForward(seqF, cond0, cond1 ? cond1 : cond0, pairF, pairCondF, D_.nRecycle,
                    rs, rz, rbb, rll, rlg, nullptr);
       mt::sync();
       ms += (now() - t0) * 1e3;
@@ -838,6 +856,14 @@ int main(int argc, char** argv) {
   float* s = allocT<float>((size_t)n * D_.D);
 
   if (!oracle.empty()) {
+    const bool oracleHasSeqReadout = M.has("o/logits");
+    const bool oracleHasInsertion = M.has("o/insertion");
+    if (D_.hasSeqReadout != oracleHasSeqReadout)
+      die("rfd4p: sequence_readout head presence mismatch (model=%d, oracle=%d)",
+          (int)D_.hasSeqReadout, (int)oracleHasSeqReadout);
+    if (D_.hasInsertion != oracleHasInsertion)
+      die("rfd4p: insertion head presence mismatch (model=%d, oracle=%d)",
+          (int)D_.hasInsertion, (int)oracleHasInsertion);
     printf("held to %s (cpu/rfd4p/reference.js over these same weights):\n", oracle.c_str());
     // 🔴 1e-6 FOR A FLOAT32 ARM, WHICH IS A REORDERING BOUND AND NOT A TOLERANCE ANYBODY PICKED: the reference
     // sums a row in source order on the host and the GEMM sums it in tiles, so the two differ by float

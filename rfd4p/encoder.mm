@@ -21,26 +21,27 @@ EncDims ED_;
 
 void checkEncoderDims() {
   auto dim = [](const std::string& name, int k) { return (int)M.dim("w/autoencoder.encoder." + name, k); };
+  int layers = 0;
+  while (M.has("w/autoencoder.encoder.transformer_layers." + std::to_string(layers) + ".mhba.mha.to_qkv.weight"))
+    layers += 1;
+  ED_.hasPair = ED_.hasPair || hasAePairTrack("autoencoder.encoder.", layers);
+  if (ED_.hasPair)
+    die("rfd4p encoder: autoencoder pair-track checkpoints are not supported on Metal");
   ED_.D = dim("init_repr_factory.linear_out.weight", 0);
   ED_.feat = dim("init_repr_factory.linear_out.weight", 1);
   ED_.latent = dim("latent_decoder_mean_n_log_scale.1.weight", 0) / 2;
   ED_.C = dim("transformer_layers.0.mhba.adaln.to_gamma.0.weight", 1);
   const int metaH = M.has("meta/encHeads") ? (int)M.meta("meta/encHeads", 0) : 0;
-  if (M.has("w/autoencoder.encoder.transformer_layers.0.mhba.mha.to_bias.weight"))
-    ED_.H = dim("transformer_layers.0.mhba.mha.to_bias.weight", 0);
-  else if (ED_.cfgHeads > 0)
+  if (ED_.cfgHeads > 0)
     ED_.H = ED_.cfgHeads;
   else if (metaH > 0)
     ED_.H = metaH;
   else
-    die("rfd4p encoder: head count could not be determined from weights, config.json, or meta/encHeads");
+    die("rfd4p encoder: head count could not be determined from config.json or meta/encHeads");
   if (ED_.cfgHeads > 0 && ED_.H != ED_.cfgHeads)
     die("rfd4p encoder: head count mismatch (resolved=%d, config.json=%d)", ED_.H, ED_.cfgHeads);
   if (metaH > 0 && ED_.H != metaH)
     die("rfd4p encoder: head count mismatch (resolved=%d, meta/encHeads=%d)", ED_.H, metaH);
-  int layers = 0;
-  while (M.has("w/autoencoder.encoder.transformer_layers." + std::to_string(layers) + ".mhba.mha.to_qkv.weight"))
-    layers += 1;
   ED_.layers = layers;
   const int trans2 = dim("transformer_layers.0.transition.transition.swish_linear.0.weight", 0);
   if (ED_.D <= 0 || ED_.H <= 0 || ED_.D % ED_.H != 0 || ED_.C <= 0 || ED_.feat <= 0 || ED_.latent <= 0 ||
@@ -51,13 +52,6 @@ void checkEncoderDims() {
   ED_.ln = ED_.cfgNormSet ? ED_.cfgLn
                           : (M.has("w/autoencoder.encoder.transformer_layers.0.mhba.mha.node_norm.bias") ||
                              M.has("w/autoencoder.encoder.latent_decoder_mean_n_log_scale.0.bias"));
-  ED_.hasPair = M.has("w/autoencoder.encoder.pair_repr_builder.init_repr_factory.linear_out.weight") ||
-                M.has("w/autoencoder.encoder.pair_update_layers.0.linear_x.weight");
-  ED_.hasPairUpdate.assign((size_t)layers, 0);
-  ED_.P = 0;
-  ED_.T = 0;
-  if (ED_.hasPair)
-    die("rfd4p encoder: autoencoder pair-track checkpoints are not supported on Metal");
 }
 
 void encoderFeatures(int n, const float* coorsNm, const float* atomMask, const float* chainIid,
@@ -122,22 +116,17 @@ void encoderFeatures(int n, const float* coorsNm, const float* atomMask, const f
 void encode(const float* feats, const int* attnIdx, int na, float* mean, float* logScale) {
   const int D = ED_.D, C = ED_.C, fdim = ED_.feat, L = ED_.latent;
   const std::string P = "autoencoder.encoder.";
+  if (ED_.hasPair)
+    die("rfd4p encoder: autoencoder pair-track checkpoints are not supported on Metal");
   float* fg = scratch<float>("enc.fg", (size_t)na * fdim);
   gatherRows(feats, fg, attnIdx, na, fdim);
   float* c = scratch<float>("enc.c", (size_t)na * C);
   fill(c, 0, (size_t)na * C * 4);
 
-  if (ED_.hasPair)
-    die("rfd4p encoder: autoencoder pair-track checkpoints are not supported on Metal");
-  Z z{};
-
   float* s = scratch<float>("enc.s", (size_t)na * D);
   lin(fg, P + "init_repr_factory.linear_out.weight", s, na, fdim, D, opt(P + "init_repr_factory.linear_out.bias"));
-  for (int l = 0; l < ED_.layers; ++l) {
-    aeLayer(P, ED_, l, s, c, na, z);
-    if (z.f && l < (int)ED_.hasPairUpdate.size() && ED_.hasPairUpdate[(size_t)l] && ED_.T > 0)
-      pairUpdateAt(P + "pair_update_layers.", l, s, z, na, D, ED_.P, ED_.T, D_.pairWriteMode, D_.triGate);
-  }
+  for (int l = 0; l < ED_.layers; ++l)
+    aeLayer(P, ED_, l, s, c, na);
 
   float* hn = scratch<float>("enc.hn", (size_t)na * D);
   normRows(s, hn, na, D, M.f("w/" + P + "latent_decoder_mean_n_log_scale.0.weight"),

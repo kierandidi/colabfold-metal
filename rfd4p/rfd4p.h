@@ -49,7 +49,7 @@ extern Dims D_;
 
 // ---------------------------------------------------------------- weights.mm
 // the checkpoint under "w/", every tensor float32 (float16 where `--f16` asks and a GEMM can take it)
-void loadWeights(const std::string& dir);
+void loadWeights(const std::string& dir, const std::string& configPath = {});
 void checkDims();
 extern bool HALF;
 // `--no-insertion`: the unindexed motif is NOT grafted onto the token the head names, as
@@ -136,11 +136,10 @@ struct AeDims {
   bool cfgNormSet = false;
   bool cfgLn = true;
   bool hasPair = false;
-  int P = 0, T = 0, pairFeat = 0, pairCond = 0;
-  std::vector<uint8_t> hasPairUpdate;
 };
 struct DecDims : AeDims { DecDims() { feat = 214; } };
 extern DecDims DD_;
+bool hasAePairTrack(const std::string& prefix, int layers);
 void checkDecoderDims();
 // the decoder's input features [n][DD_.feat] (ca_coors_nm, z_latent_seq, the token-type embedding, the C_SEQ
 // embedding), built on the host as every other port builds them
@@ -157,7 +156,7 @@ extern float* DEC_TAP_ATTN;
 // one decoder layer in place on `rows` gathered rows - the gate's per-stage arm drives it directly
 void decoderLayerOne(int layer, float* s, const float* c, size_t rows);
 // one layer of either half of the autoencoder ("autoencoder.decoder." / "autoencoder.encoder.")
-void aeLayer(const std::string& prefix, const AeDims& ad, int layer, float* s, const float* c, size_t rows, Z z = {});
+void aeLayer(const std::string& prefix, const AeDims& ad, int layer, float* s, const float* c, size_t rows);
 
 // ---------------------------------------------------------------- encoder.mm
 // The autoencoder's encoder: all-atom coordinates in, a token's local latents out - what a partial-diffusion

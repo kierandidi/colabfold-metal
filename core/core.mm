@@ -458,15 +458,23 @@ void shareScratch(std::initializer_list<std::pair<const char*, const char*>> fam
 void* scratchBytes(const std::string& name, size_t bytes) {
   Device& d = D();
   std::lock_guard<std::recursive_mutex> l(d.mu);
+  struct AllocNameGuard {
+    const char*& ref;
+    AllocNameGuard(const char*& r, const char* v) : ref(r) { ref = v; }
+    ~AllocNameGuard() { ref = nullptr; }
+  };
   const std::string fam = d.families.empty() ? std::string() : d.familyOf(name);
   auto sh = d.sharedName.find(name);
   if (sh != d.sharedName.end()) {
     Device::Slot& slot = d.slots[sh->second.first];
     if (slot.bytes < bytes) {     // grown: every holder's pointer is the new buffer's
-      d.release(slot.p);
-      d.allocName = name.c_str();
+      if (slot.p) {
+        d.release(slot.p);
+        slot.p = nullptr;
+        slot.bytes = 0;
+      }
+      AllocNameGuard nameGuard(d.allocName, name.c_str());
       slot.p = d.alloc(bytes);
-      d.allocName = nullptr;
       slot.bytes = bytes;
     }
     sh->second.second = std::max(sh->second.second, bytes);
@@ -498,19 +506,21 @@ void* scratchBytes(const std::string& name, size_t bytes) {
     }
     Device::Slot& slot = d.slots[pick];
     if (slot.bytes < bytes) {
-      if (slot.p) d.release(slot.p);
-      d.allocName = name.c_str();
+      if (slot.p) {
+        d.release(slot.p);
+        slot.p = nullptr;
+        slot.bytes = 0;
+      }
+      AllocNameGuard nameGuard(d.allocName, name.c_str());
       slot.p = d.alloc(bytes);
-      d.allocName = nullptr;
       slot.bytes = bytes;
     }
     slot.holders.insert(name);
     d.sharedName[name] = {pick, bytes};
     return slot.p;
   }
-  d.allocName = name.c_str();
+  AllocNameGuard nameGuard(d.allocName, name.c_str());
   void* p = d.alloc(std::max<size_t>(bytes, 16));
-  d.allocName = nullptr;
   d.scratch[name] = {p, bytes};
   return p;
 }
@@ -536,7 +546,7 @@ void releaseScratch(std::initializer_list<const char*> prefixes) {
     if (!matches(it->first)) { ++it; continue; }
     Device::Slot& slot = d.slots[it->second.first];
     slot.holders.erase(it->first);
-    if (slot.holders.empty()) { d.release(slot.p); slot = Device::Slot{}; }
+    if (slot.holders.empty()) { if (slot.p) d.release(slot.p); slot = Device::Slot{}; }
     it = d.sharedName.erase(it);
   }
   d.stagePeak = d.held;

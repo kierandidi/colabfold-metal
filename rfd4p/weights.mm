@@ -60,7 +60,7 @@ void parseAeConfig(const lf::Json* obj, AeDims& ad, const char* where, const std
   }
 }
 
-void parseOptionalConfig(const std::string& dir) {
+void parseOptionalConfig(const std::string& dir, const std::string& explicitConfigPath) {
   CONFIG_HAS_NORM_TYPE = false;
   D_.ln = false;
   D_.triGate = 0;
@@ -72,8 +72,12 @@ void parseOptionalConfig(const std::string& dir) {
   ED_.cfgHeads = 0;
   ED_.cfgNormSet = false;
   ED_.cfgLn = true;
-  const std::string path = dir + "/config.json";
-  if (access(path.c_str(), F_OK) != 0) return;
+  const bool explicitCfg = !explicitConfigPath.empty();
+  const std::string path = explicitCfg ? explicitConfigPath : (dir + "/config.json");
+  if (access(path.c_str(), F_OK) != 0) {
+    if (explicitCfg) die("rfd4p: --config=%s not found", path.c_str());
+    return;
+  }
   std::ifstream in(path);
   if (!in) die("rfd4p: failed to open %s", path.c_str());
   std::ostringstream ss;
@@ -139,16 +143,27 @@ bool shouldLoadHalf(const std::string& name, size_t n) {
     return false;
   return true;
 }
+bool isAePairIndicator(const std::string& name) {
+  return name.find("pair_repr_builder") != std::string::npos ||
+         name.find("pair_update") != std::string::npos ||
+         name.find("to_bias") != std::string::npos ||
+         name.find("pair_norm") != std::string::npos ||
+         name.find("pair_to_single") != std::string::npos;
+}
 }  // namespace
 
-void loadWeights(const std::string& dir) {
+void loadWeights(const std::string& dir, const std::string& configPath) {
   WEIGHTS_DIR_ = dir;
-  parseOptionalConfig(dir);
+  DD_.hasPair = false;
+  ED_.hasPair = false;
+  parseOptionalConfig(dir, configPath);
   std::vector<std::string> lines;
   for (const auto& [rec, shape] : Model::bundleShapes(dir)) {
     const size_t slash = rec.rfind('/');
     if (slash == std::string::npos || !rec.compare(0, 9, "__meta__/")) continue;
     const std::string name = "w/" + rec.substr(0, slash) + "." + rec.substr(slash + 1);
+    if (name.rfind("w/autoencoder.decoder.", 0) == 0 && isAePairIndicator(name)) DD_.hasPair = true;
+    if (name.rfind("w/autoencoder.encoder.", 0) == 0 && isAePairIndicator(name)) ED_.hasPair = true;
     long long n = 1;
     for (long long d : shape) n *= d;
     lines.push_back("b " + name + " " + rec + " 0 " + std::to_string(n));
@@ -174,9 +189,19 @@ void checkDims() {
   if (D_.cfgHeads > 0 && D_.H > 0 && D_.H != D_.cfgHeads)
     die("rfd4p: trunk head count mismatch (weights=%d, config.json=%d)", D_.H, D_.cfgHeads);
   D_.latent = dim("nn.local_latents_linear.1.weight", 0);
-  D_.hasSeqReadout = M.has("w/nn.sequence_readout.1.weight");
+  const bool hasSeq0 = M.has("w/nn.sequence_readout.0.weight");
+  const bool hasSeq1 = M.has("w/nn.sequence_readout.1.weight");
+  if (hasSeq0 != hasSeq1 || (!hasSeq1 && (M.has("w/nn.sequence_readout.0.bias") || M.has("w/nn.sequence_readout.1.bias"))))
+    die("rfd4p: incomplete sequence_readout head weights (0.weight=%d, 1.weight=%d)", (int)hasSeq0, (int)hasSeq1);
+  D_.hasSeqReadout = hasSeq1;
   D_.types = D_.hasSeqReadout ? dim("nn.sequence_readout.1.weight", 0) : 0;
-  D_.hasInsertion = M.has("w/nn.insertion_q_proj.weight") && M.has("w/nn.insertion_k_proj.weight");
+  if (D_.hasSeqReadout && D_.types <= 0)
+    die("rfd4p: invalid sequence_readout output width %d", D_.types);
+  const bool hasInsQ = M.has("w/nn.insertion_q_proj.weight");
+  const bool hasInsK = M.has("w/nn.insertion_k_proj.weight");
+  if (hasInsQ != hasInsK || (!hasInsQ && (M.has("w/nn.insertion_q_proj.bias") || M.has("w/nn.insertion_k_proj.bias"))))
+    die("rfd4p: incomplete insertion head weights (q_proj=%d, k_proj=%d)", (int)hasInsQ, (int)hasInsK);
+  D_.hasInsertion = hasInsQ && hasInsK;
   int layers = 0;
   while (M.has("w/nn.transformer_layers." + std::to_string(layers) + ".mhba.mha.to_qkv.weight")) layers += 1;
   D_.layers = layers;

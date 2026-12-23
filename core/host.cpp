@@ -223,10 +223,20 @@ void serveJobs(const char* port, const std::string& dir,
     }
     SERVE_DONE_PATH.clear();
     fflush(stdout); fflush(stderr); dup2(saved, 1); dup2(savedErr, 2); close(saved); close(savedErr);
-    if (FILE* df = fopen((base + ".done.tmp").c_str(), "w")) {
-      fprintf(df, "%d\n", code);
-      fclose(df);
-      rename((base + ".done.tmp").c_str(), (base + ".done").c_str());
+    const std::string doneTmp = base + ".done.tmp";
+    const std::string donePath = base + ".done";
+    FILE* df = fopen(doneTmp.c_str(), "w");
+    int doneErr = df ? 0 : (errno ? errno : EIO);
+    if (df) {
+      if (fprintf(df, "%d\n", code) < 0 || fflush(df) != 0) doneErr = errno ? errno : EIO;
+      if (fclose(df) != 0 && !doneErr) doneErr = errno ? errno : EIO;
+      if (!doneErr && rename(doneTmp.c_str(), donePath.c_str()) != 0) doneErr = errno ? errno : EIO;
+    }
+    if (doneErr) {
+      unlink(doneTmp.c_str());
+      fprintf(stderr, "%s: fatal: failed to publish %s: %s\n", port, donePath.c_str(), strerror(doneErr));
+      fflush(stderr);
+      _exit(1);
     }
   }
 }
