@@ -79,11 +79,21 @@ void properRotation(const double C[9], double R[9]) {
 
 }  // namespace
 
-void alignChirality(int n, const float* caNm, const float* chirClean, const int* frames, const int* owners,
-                    const float* pad, int frameWidth, float* out) {
+void alignChirality(int n, const float* caNm, const float* chirClean, const int* frames, size_t framesLen,
+                    const int* owners, size_t ownersLen, const float* pad, int frameWidth, float* out) {
   const int S = 6;                       // MAX_CHIRAL_SLOTS
-  const int K = frameWidth - 2;          // the neighbours a frame names
   const int W = 18;                      // the packed vectors a token: S slots of three
+  if (n <= 0 || frameWidth <= 2)
+    die("rfd4p chirality: invalid n=%d frameWidth=%d", n, frameWidth);
+  const size_t needOwners = (size_t)n * S;
+  if ((size_t)frameWidth > SIZE_MAX / needOwners)
+    die("rfd4p chirality: frame table size overflow (n=%d frameWidth=%d)", n, frameWidth);
+  const size_t needFrames = needOwners * (size_t)frameWidth;
+  if (!caNm || !chirClean || !frames || !owners || !pad || !out ||
+      framesLen < needFrames || ownersLen < needOwners)
+    die("rfd4p chirality: invalid frames/owners buffer (frames=%zu need=%zu, owners=%zu need=%zu)",
+        framesLen, needFrames, ownersLen, needOwners);
+  const int K = frameWidth - 2;          // the neighbours a frame names
   const int maxOwners = n * S;
   std::vector<double> rot((size_t)n * S * 9, 0.0);
   std::vector<uint8_t> have((size_t)n * S, 0);

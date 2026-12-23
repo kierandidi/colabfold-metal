@@ -469,9 +469,10 @@ void* scratchBytes(const std::string& name, size_t bytes) {
     Device::Slot& slot = d.slots[sh->second.first];
     if (slot.bytes < bytes) {     // grown: every holder's pointer is the new buffer's
       if (slot.p) {
-        d.release(slot.p);
+        void* old = slot.p;
         slot.p = nullptr;
         slot.bytes = 0;
+        d.release(old);
       }
       AllocNameGuard nameGuard(d.allocName, name.c_str());
       slot.p = d.alloc(bytes);
@@ -483,8 +484,9 @@ void* scratchBytes(const std::string& name, size_t bytes) {
   auto it = d.scratch.find(name);
   if (it != d.scratch.end()) {
     if (it->second.second >= bytes) return it->second.first;
-    d.release(it->second.first);
+    void* old = it->second.first;
     d.scratch.erase(it);
+    d.release(old);
   }
   if (!fam.empty() && bytes >= d.sharedMin) {
     // the slot: one no buffer of this family or a nested one holds - the smallest that fits, else the largest (grown)
@@ -507,9 +509,10 @@ void* scratchBytes(const std::string& name, size_t bytes) {
     Device::Slot& slot = d.slots[pick];
     if (slot.bytes < bytes) {
       if (slot.p) {
-        d.release(slot.p);
+        void* old = slot.p;
         slot.p = nullptr;
         slot.bytes = 0;
+        d.release(old);
       }
       AllocNameGuard nameGuard(d.allocName, name.c_str());
       slot.p = d.alloc(bytes);

@@ -23,33 +23,11 @@ DecDims DD_;
 float* DEC_TAP_ADA = nullptr;
 float* DEC_TAP_ATTN = nullptr;
 
-bool hasAePairTrack(const std::string& prefix, int layers) {
-  const std::string W = "w/" + prefix;
-  if (M.has(W + "pair_repr_builder.init_repr_factory.linear_out.weight") ||
-      M.has(W + "pair_repr_builder.cond_factory.linear_out.weight") ||
-      M.has(W + "pair_to_single.weight"))
-    return true;
-  for (int l = 0; l < layers; ++l) {
-    const std::string ls = std::to_string(l);
-    if (M.has(W + "transformer_layers." + ls + ".mhba.mha.to_bias.weight") ||
-        M.has(W + "transformer_layers." + ls + ".mhba.mha.pair_norm.weight") ||
-        M.has(W + "transformer_layers." + ls + ".mhba.mha.pair_to_single.weight") ||
-        M.has(W + "transformer_layers." + ls + ".pair_to_single.weight") ||
-        M.has(W + "pair_update_layers." + ls + ".linear_x.weight") ||
-        M.has(W + "pair_update_layers." + ls + ".tri_mult_out.linear_a_p.weight"))
-      return true;
-  }
-  return false;
-}
-
 void checkDecoderDims() {
   auto dim = [](const std::string& name, int k) { return (int)M.dim("w/autoencoder.decoder." + name, k); };
   int layers = 0;
   while (M.has("w/autoencoder.decoder.transformer_layers." + std::to_string(layers) + ".mhba.mha.to_qkv.weight"))
     layers += 1;
-  DD_.hasPair = DD_.hasPair || hasAePairTrack("autoencoder.decoder.", layers);
-  if (DD_.hasPair)
-    die("rfd4p decoder: autoencoder pair-track checkpoints are not supported on Metal");
   DD_.D = dim("init_repr_factory.linear_out.weight", 0);
   DD_.feat = dim("init_repr_factory.linear_out.weight", 1);
   DD_.types = dim("logit_linear.1.weight", 0);
@@ -173,8 +151,6 @@ void decode(const float* feats, const int* attnIdx, int na, float* sOut, float* 
             float* sInitOut, float* perLayer) {
   const int D = DD_.D, C = DD_.C, fdim = DD_.feat;
   const std::string P = "autoencoder.decoder.";
-  if (DD_.hasPair)
-    die("rfd4p decoder: autoencoder pair-track checkpoints are not supported on Metal");
   float* fg = scratch<float>("dec.fg", (size_t)na * fdim);
   gatherRows(feats, fg, attnIdx, na, fdim);
   float* c = scratch<float>("dec.c", (size_t)na * C);

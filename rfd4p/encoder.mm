@@ -19,14 +19,58 @@
 
 EncDims ED_;
 
+namespace {
+struct EncFeatLayout {
+  int fdim = 0, ttDim = 0, chDim = 0;
+  int oAbs = 0, oRel = 0, oChain = 0, oBonds = 0, oElCh = 0;
+  int ttRows = 0, elRows = 0, elDim = 0, chRows = 0, slot = 0;
+  std::string ttName, elName, chName;
+};
+
+EncFeatLayout resolveEncoderLayout(int fdim) {
+  EncFeatLayout L{};
+  L.fdim = fdim;
+  L.ttDim = (int)M.meta("meta/encTtDim", 32);
+  L.chDim = (int)M.meta("meta/encChargeDim", 16);
+  L.oAbs = (int)M.meta("meta/encOffAbs", 32);
+  L.oRel = (int)M.meta("meta/encOffRel", 180);
+  L.oChain = (int)M.meta("meta/encOffChain", 328);
+  L.oBonds = (int)M.meta("meta/encOffBonds", 329);
+  L.oElCh = (int)M.meta("meta/encOffElCh", 699);
+  const int ttCreator = (int)M.meta("meta/encTtCreator", 0);
+  const int elChCreator = (int)M.meta("meta/encElChCreator", 5);
+  const std::string P = "autoencoder.encoder.init_repr_factory.feat_creators.";
+  L.ttName = "w/" + P + std::to_string(ttCreator) + ".embedding.weight";
+  L.elName = "w/" + P + std::to_string(elChCreator) + ".element_embedding.weight";
+  L.chName = "w/" + P + std::to_string(elChCreator) + ".charge_embedding.weight";
+  L.ttRows = (int)M.dim(L.ttName, 0);
+  const int ttEmbDim = (int)M.dim(L.ttName, 1);
+  L.elRows = (int)M.dim(L.elName, 0);
+  L.elDim = (int)M.dim(L.elName, 1);
+  L.chRows = (int)M.dim(L.chName, 0);
+  const int chEmbDim = (int)M.dim(L.chName, 1);
+  if (L.ttRows <= 0 || ttEmbDim <= 0 || L.elRows <= 0 || L.elDim <= 0 || L.chRows <= 0 || chEmbDim <= 0)
+    die("rfd4p encoder: invalid embedding dimensions");
+  if (L.ttDim <= 0 || L.ttDim > fdim || L.ttDim != ttEmbDim)
+    die("rfd4p encoder: encTtDim (%d) invalid for feature width (%d) and token_type embedding width (%d)",
+        L.ttDim, fdim, ttEmbDim);
+  if (L.chDim <= 0 || L.chDim != chEmbDim)
+    die("rfd4p encoder: encChargeDim (%d) does not match charge embedding width (%d)", L.chDim, chEmbDim);
+  if (L.elDim > fdim || L.chDim > fdim || L.elDim + L.chDim > fdim / 37)
+    die("rfd4p encoder: element+charge slot width (%d+%d) exceeds feature width %d", L.elDim, L.chDim, fdim);
+  L.slot = L.elDim + L.chDim;
+  if (L.oAbs < 0 || L.oAbs + 148 > fdim || L.oRel < 0 || L.oRel + 148 > fdim || L.oChain < 0 || L.oChain >= fdim ||
+      L.oBonds < 0 || L.oBonds + 370 > fdim || L.oElCh < 0 || L.oElCh + 37 * L.slot > fdim)
+    die("rfd4p encoder: feature block offsets out of bounds for width %d", fdim);
+  return L;
+}
+}  // namespace
+
 void checkEncoderDims() {
   auto dim = [](const std::string& name, int k) { return (int)M.dim("w/autoencoder.encoder." + name, k); };
   int layers = 0;
   while (M.has("w/autoencoder.encoder.transformer_layers." + std::to_string(layers) + ".mhba.mha.to_qkv.weight"))
     layers += 1;
-  ED_.hasPair = ED_.hasPair || hasAePairTrack("autoencoder.encoder.", layers);
-  if (ED_.hasPair)
-    die("rfd4p encoder: autoencoder pair-track checkpoints are not supported on Metal");
   ED_.D = dim("init_repr_factory.linear_out.weight", 0);
   ED_.feat = dim("init_repr_factory.linear_out.weight", 1);
   ED_.latent = dim("latent_decoder_mean_n_log_scale.1.weight", 0) / 2;
@@ -52,30 +96,22 @@ void checkEncoderDims() {
   ED_.ln = ED_.cfgNormSet ? ED_.cfgLn
                           : (M.has("w/autoencoder.encoder.transformer_layers.0.mhba.mha.node_norm.bias") ||
                              M.has("w/autoencoder.encoder.latent_decoder_mean_n_log_scale.0.bias"));
+  (void)resolveEncoderLayout(ED_.feat);
 }
 
 void encoderFeatures(int n, const float* coorsNm, const float* atomMask, const float* chainIid,
                      const float* bondCounts, const int* element, const int* charge, float* feats) {
-  const int fdim = ED_.feat;
-  const int ttDim = (int)M.meta("meta/encTtDim", 32), chDim = (int)M.meta("meta/encChargeDim", 16);
-  const int oAbs = (int)M.meta("meta/encOffAbs", 32), oRel = (int)M.meta("meta/encOffRel", 180);
-  const int oChain = (int)M.meta("meta/encOffChain", 328), oBonds = (int)M.meta("meta/encOffBonds", 329);
-  const int oElCh = (int)M.meta("meta/encOffElCh", 699);
-  const int ttCreator = (int)M.meta("meta/encTtCreator", 0), elChCreator = (int)M.meta("meta/encElChCreator", 5);
-  const std::string P = "autoencoder.encoder.init_repr_factory.feat_creators.";
-  const std::string ttName = "w/" + P + std::to_string(ttCreator) + ".embedding.weight";
-  const std::string elName = "w/" + P + std::to_string(elChCreator) + ".element_embedding.weight";
-  const std::string chName = "w/" + P + std::to_string(elChCreator) + ".charge_embedding.weight";
-  const float* ttTab = M.hostF(ttName);
-  const float* elTab = M.hostF(elName);
-  const float* chTab = M.hostF(chName);
-  const int ttRows = (int)M.dim(ttName, 0);
-  const int elRows = (int)M.dim(elName, 0), elDim = (int)M.dim(elName, 1);
-  const int chRows = (int)M.dim(chName, 0);
-  const int slot = elDim + chDim;
-  if (ttDim < 0 || oAbs < 0 || oAbs + 148 > fdim || oRel < 0 || oRel + 148 > fdim || oChain < 0 || oChain >= fdim ||
-      oBonds < 0 || oBonds + 370 > fdim || oElCh < 0 || oElCh + 37 * slot > fdim)
-    die("rfd4p encoder: feature block offsets out of bounds for width %d", fdim);
+  if (n <= 0) die("rfd4p encoder: invalid token count %d", n);
+  const EncFeatLayout L = resolveEncoderLayout(ED_.feat);
+  const int fdim = L.fdim, ttDim = L.ttDim, chDim = L.chDim;
+  const int oAbs = L.oAbs, oRel = L.oRel, oChain = L.oChain, oBonds = L.oBonds, oElCh = L.oElCh;
+  const int ttRows = L.ttRows, elRows = L.elRows, elDim = L.elDim, chRows = L.chRows, slot = L.slot;
+  const float* ttTab = M.hostF(L.ttName);
+  const float* elTab = M.hostF(L.elName);
+  const float* chTab = M.hostF(L.chName);
+  if (!M.has("in/tokenType") || M.len("in/tokenType") != (size_t)n)
+    die("rfd4p encoder: input tensor in/tokenType has %zu elements, expected %zu",
+        M.has("in/tokenType") ? M.len("in/tokenType") : 0, (size_t)n);
   const int* tokenType = M.hostI("in/tokenType");
 
   std::vector<float> out((size_t)n * fdim, 0.f);
@@ -116,8 +152,6 @@ void encoderFeatures(int n, const float* coorsNm, const float* atomMask, const f
 void encode(const float* feats, const int* attnIdx, int na, float* mean, float* logScale) {
   const int D = ED_.D, C = ED_.C, fdim = ED_.feat, L = ED_.latent;
   const std::string P = "autoencoder.encoder.";
-  if (ED_.hasPair)
-    die("rfd4p encoder: autoencoder pair-track checkpoints are not supported on Metal");
   float* fg = scratch<float>("enc.fg", (size_t)na * fdim);
   gatherRows(feats, fg, attnIdx, na, fdim);
   float* c = scratch<float>("enc.c", (size_t)na * C);

@@ -11,6 +11,7 @@
 #include <cmath>
 #include <fstream>
 #include <sstream>
+#include <unordered_set>
 #include <unistd.h>
 
 Dims D_;
@@ -23,7 +24,6 @@ bool HALF = true;
 bool NO_INSERTION = false;
 
 namespace {
-std::string WEIGHTS_DIR_;
 bool CONFIG_HAS_NORM_TYPE = false;
 
 std::string lowerAscii(std::string s) {
@@ -137,9 +137,8 @@ void parseOptionalConfig(const std::string& dir, const std::string& explicitConf
 bool shouldLoadHalf(const std::string& name, size_t n) {
   (void)n;
   if (name.size() < 7 || name.compare(name.size() - 7, 7, ".weight") != 0) return false;
-  if (name.find("_norm") != std::string::npos || name.find("layer_norm") != std::string::npos ||
-      name.find("ln_out") != std::string::npos || name.find("embedding") != std::string::npos ||
-      name.find("ca_linear") != std::string::npos)
+  if (name.find("norm") != std::string::npos || name.find("ln_out") != std::string::npos ||
+      name.find("embedding") != std::string::npos || name.find("ca_linear") != std::string::npos)
     return false;
   return true;
 }
@@ -153,24 +152,28 @@ bool isAePairIndicator(const std::string& name) {
 }  // namespace
 
 void loadWeights(const std::string& dir, const std::string& configPath) {
-  WEIGHTS_DIR_ = dir;
-  DD_.hasPair = false;
-  ED_.hasPair = false;
   parseOptionalConfig(dir, configPath);
   std::vector<std::string> lines;
+  std::unordered_set<std::string> keepF32;
   for (const auto& [rec, shape] : Model::bundleShapes(dir)) {
     const size_t slash = rec.rfind('/');
     if (slash == std::string::npos || !rec.compare(0, 9, "__meta__/")) continue;
     const std::string name = "w/" + rec.substr(0, slash) + "." + rec.substr(slash + 1);
-    if (name.rfind("w/autoencoder.decoder.", 0) == 0 && isAePairIndicator(name)) DD_.hasPair = true;
-    if (name.rfind("w/autoencoder.encoder.", 0) == 0 && isAePairIndicator(name)) ED_.hasPair = true;
+    if ((name.rfind("w/autoencoder.decoder.", 0) == 0 || name.rfind("w/autoencoder.encoder.", 0) == 0) &&
+        isAePairIndicator(name))
+      die("rfd4p: autoencoder pair-track checkpoints are not supported on Metal (found %s)", name.c_str());
+    if (shape.size() <= 1) keepF32.insert(name);
     long long n = 1;
     for (long long d : shape) n *= d;
     lines.push_back("b " + name + " " + rec + " 0 " + std::to_string(n));
     lines.push_back("m " + name + "#r " + std::to_string(shape.size()));
     for (size_t k = 0; k < shape.size(); ++k) lines.push_back("m " + name + "#" + std::to_string(k) + " " + std::to_string(shape[k]));
   }
-  M.loadBundleWalk(dir, lines, HALF ? std::function<bool(const std::string&, size_t)>(shouldLoadHalf)
+  auto halfFilter = [&keepF32](const std::string& name, size_t n) {
+    if (keepF32.count(name)) return false;
+    return shouldLoadHalf(name, n);
+  };
+  M.loadBundleWalk(dir, lines, HALF ? std::function<bool(const std::string&, size_t)>(halfFilter)
                                     : std::function<bool(const std::string&, size_t)>(nullptr));
 }
 

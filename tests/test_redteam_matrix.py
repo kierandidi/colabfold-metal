@@ -27,14 +27,16 @@ def _read(rel: str) -> str:
 @pytest.mark.parametrize(
     ("rel", "required"),
     [
-        ("core/core.h", ["struct JobFailure", "dieFatal"]),
+        ("core/core.h", ["struct JobFailure", "dieFatal", "struct Guard", "~Guard() { if (p) release(p); }"]),
         (
             "core/core.mm",
             [
                 "throw JobFailure",
                 "dieFatal",
                 "struct AllocNameGuard",
+                "void* old = slot.p;",
                 "slot.p = nullptr;",
+                "d.release(old);",
                 "if (slot.p) d.release(slot.p);",
             ],
         ),
@@ -97,7 +99,7 @@ def _read(rel: str) -> str:
             ],
         ),
         ("bioemu2/sampler.mm", ["out of range"]),
-        ("rfd4p/rfd4p.h", ["bool any() const", "hasSeqReadout", "hasInsertion", "cfgHeads", "hasAePairTrack"]),
+        ("rfd4p/rfd4p.h", ["bool any() const", "hasSeqReadout", "hasInsertion", "cfgHeads", "size_t framesLen"]),
         (
             "rfd4p/weights.mm",
             [
@@ -113,6 +115,9 @@ def _read(rel: str) -> str:
                 "incomplete insertion head weights",
                 "isAePairIndicator",
                 "pair_to_single",
+                "autoencoder pair-track checkpoints are not supported on Metal",
+                "if (shape.size() <= 1) keepF32.insert(name);",
+                'name.find("norm") != std::string::npos',
                 "--config=%s not found",
             ],
         ),
@@ -120,9 +125,14 @@ def _read(rel: str) -> str:
             "rfd4p/sampler.mm",
             [
                 "struct BufGuard",
+                "if (inverse && !partial)",
                 "D_.latent != DD_.latent",
                 "ED_.latent != latent",
                 "3 + latent > D_.seqDim",
+                'requireLen("e/coorsNm", (size_t)n * 37 * 3);',
+                'requireLen("e/bondCounts", (size_t)n * 370);',
+                'M.len("g/chiralFrames") < (size_t)n * 6 * (size_t)frameWidth',
+                'M.len("g/chiralOwners") < (size_t)n * 6',
                 'M.len("g/noise") != needNoise',
                 "noise stream exhausted",
                 "D_.hasSeqReadout",
@@ -144,8 +154,6 @@ def _read(rel: str) -> str:
             [
                 "meta/decHeads",
                 "DD_.cfgHeads",
-                "hasAePairTrack",
-                "autoencoder pair-track checkpoints are not supported on Metal",
             ],
         ),
         (
@@ -153,11 +161,12 @@ def _read(rel: str) -> str:
             [
                 "meta/encHeads",
                 "ED_.cfgHeads",
-                "hasAePairTrack",
-                "autoencoder pair-track checkpoints are not supported on Metal",
+                "resolveEncoderLayout",
+                "L.ttDim <= 0 || L.ttDim > fdim || L.ttDim != ttEmbDim",
+                'M.len("in/tokenType") != (size_t)n',
             ],
         ),
-        ("rfd4p/chirality.mm", ["jacobiEigen4"]),
+        ("rfd4p/chirality.mm", ["jacobiEigen4", "framesLen < needFrames || ownersLen < needOwners"]),
         ("rfd4p/ops.mm", ["eps"]),
         ("rfd4p/output.mm", ["if (!logits || emit[i] == 0 || seq[i] != 0) continue;"]),
         (
@@ -194,6 +203,9 @@ def test_static_hardening_and_generality_markers(rel: str, required: list[str]) 
         ("rfd4p/encoder.mm", r"D\s*!=\s*32"),
         ("rfd4p/rfd4p.metal", r"dim\s*==\s*32"),
         ("rfd4p/weights.mm", r'#include\s+"json\.h"'),
+        ("rfd4p/weights.mm", r"WEIGHTS_DIR_"),
+        ("rfd4p/decoder.mm", r"hasAePairTrack"),
+        ("rfd4p/encoder.mm", r"hasAePairTrack"),
         ("rfd4p/decoder.mm", r"DD_\.D\s*%\s*64\s*==\s*0\s*\?\s*DD_\.D\s*/\s*64\s*:\s*12"),
         ("rfd4p/encoder.mm", r"ED_\.D\s*%\s*64\s*==\s*0\s*\?\s*ED_\.D\s*/\s*64\s*:\s*12"),
         ("rfd4p/decoder.mm", r"pairUpdateAt\("),
@@ -216,9 +228,13 @@ def test_rfd4p_bufguard_at_namespace_scope() -> None:
     body = text[generate_pos:]
     outer_pos = body.index("BufGuard outerBufs;")
     for check_token in (
+        "if (inverse && !partial)",
         "3 + latent > D_.seqDim",
+        'requireLen("e/coorsNm", (size_t)n * 37 * 3);',
         "checkEncoderDims();",
         "ED_.latent != latent",
+        'M.len("g/chiralFrames") < (size_t)n * 6 * (size_t)frameWidth',
+        'M.len("g/chiralOwners") < (size_t)n * 6',
         'M.len("g/noise") != needNoise',
     ):
         assert body.index(check_token) < outer_pos, f"{check_token} must run before outerBufs allocations"
@@ -375,11 +391,31 @@ CLI_INVALID_CASES: list[tuple[str, list[str], str]] = [
     ("cf-rfd4p", ["--repeat=-1"], "--repeat=-1"),
 ]
 
-CLI_VALID_CONTROL_CASES: list[tuple[str, list[str], list[str]]] = [
-    ("cf-af3", ["nonexistent_input_dir", "--steps=10", "--recycles=3", "--step-scale=1.5"], ["--steps=", "--recycles=", "--step-scale="]),
-    ("cf-af2", ["nonexistent_input_dir", "--recycles=3", "--tolerance=0.5"], ["--recycles=", "--tolerance="]),
-    ("cf-ef2", ["nonexistent_input_dir", "--steps=20", "--passes=5", "--samples=2"], ["--steps=", "--passes=", "--samples="]),
-    ("cf-bioemu2", ["nonexistent_input_dir", "--steps=20", "--passes=2", "--step-scale=1.0"], ["--steps=", "--passes=", "--step-scale="]),
+CLI_VALID_CONTROL_CASES: list[tuple[str, list[str], str, list[str]]] = [
+    (
+        "cf-af3",
+        ["nonexistent_input_dir", "--steps=10", "--recycles=3", "--step-scale=1.5"],
+        "--weights=<dir> --family=<model>",
+        ["--steps=", "--recycles=", "--step-scale="],
+    ),
+    (
+        "cf-af2",
+        ["nonexistent_input_dir", "--recycles=3", "--tolerance=0.5"],
+        "--weights=<dir>: a directory holding af3-any-model's alphafold2/<model>*.bin.zst",
+        ["--recycles=", "--tolerance="],
+    ),
+    (
+        "cf-ef2",
+        ["nonexistent_input_dir", "--steps=20", "--passes=5", "--samples=2"],
+        "--weights=<dir> and --esmc-weights=<dir>",
+        ["--steps=", "--passes=", "--samples="],
+    ),
+    (
+        "cf-bioemu2",
+        ["nonexistent_input_dir", "--steps=20", "--passes=2", "--step-scale=1.0"],
+        "--weights=<af3-any-model's bioemu2 blob directory>",
+        ["--steps=", "--passes=", "--step-scale="],
+    ),
     (
         "cf-rfd4p",
         [
@@ -390,6 +426,7 @@ CLI_VALID_CONTROL_CASES: list[tuple[str, list[str], list[str]]] = [
             "--seed=42",
             "--repeat=0",
         ],
+        "nonexistent_weights_dir holds no *.bin.zst",
         ["--designs=", "--recycles=", "--seed=", "--repeat="],
     ),
 ]
@@ -422,12 +459,12 @@ def test_metal_cli_rejects_malformed_flags(
 
 @pytest.mark.skipif(not METAL_TESTS, reason="set COLABFOLD_METAL_TESTS=1 on macOS with built ./cf-* binaries")
 @pytest.mark.parametrize(
-    ("binary", "args", "disallowed_flag_errors"),
+    ("binary", "args", "expected_stderr", "disallowed_flag_errors"),
     CLI_VALID_CONTROL_CASES,
-    ids=[b for b, _, _ in CLI_VALID_CONTROL_CASES],
+    ids=[b for b, _, _, _ in CLI_VALID_CONTROL_CASES],
 )
 def test_metal_cli_valid_flags_pass_parsing(
-    binary: str, args: list[str], disallowed_flag_errors: list[str], tmp_path: Path
+    binary: str, args: list[str], expected_stderr: str, disallowed_flag_errors: list[str], tmp_path: Path
 ) -> None:
     exe = ROOT / binary
     if not exe.exists():
@@ -438,6 +475,10 @@ def test_metal_cli_valid_flags_pass_parsing(
         capture_output=True,
         text=True,
         timeout=30,
+    )
+    assert proc.returncode == 1, f"{binary} {args} exited {proc.returncode}: {proc.stderr}"
+    assert expected_stderr in proc.stderr, (
+        f"{binary} {args} stderr missing {expected_stderr!r}; got:\n{proc.stderr}"
     )
     assert "usage:" not in proc.stderr, f"{binary} {args} fell back to usage text:\n{proc.stderr}"
     for token in disallowed_flag_errors:

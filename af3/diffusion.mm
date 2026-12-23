@@ -706,7 +706,10 @@ struct DeviceBufGuard {
 };
 struct SampleScopeGuard {
   std::vector<const void*> ptrs;
-  template <class T> T* track(T* p) { ptrs.push_back(p); return p; }
+  template <class T> T* track(T* p) {
+    try { ptrs.push_back(p); } catch (...) { if (p) release(p); throw; }
+    return p;
+  }
   ~SampleScopeGuard() {
     for (const void* p : ptrs) if (p) release(p);
     D.plan.clear();

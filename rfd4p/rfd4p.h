@@ -122,7 +122,7 @@ constexpr int LF_ATTN_MAX_N = 6144;
 
 // ---------------------------------------------------------------- decoder.mm
 // The autoencoder's decoder: latents and alpha carbons in, all-atom coordinates out. Its widths are read from
-// the checkpoint's tensors rather than hardcoded; optional pair-track tensors are driven purely by weight presence.
+// the checkpoint's tensors rather than hardcoded; pair-track autoencoder checkpoints are refused during loadWeights.
 struct Z {
   float* f = nullptr;
   half* h = nullptr;
@@ -135,11 +135,9 @@ struct AeDims {
   int cfgHeads = 0;     // optional nheads from config.json
   bool cfgNormSet = false;
   bool cfgLn = true;
-  bool hasPair = false;
 };
 struct DecDims : AeDims { DecDims() { feat = 214; } };
 extern DecDims DD_;
-bool hasAePairTrack(const std::string& prefix, int layers);
 void checkDecoderDims();
 // the decoder's input features [n][DD_.feat] (ca_coors_nm, z_latent_seq, the token-type embedding, the C_SEQ
 // embedding), built on the host as every other port builds them
@@ -230,8 +228,8 @@ extern double GATE_TRAJ_XT_BOUND;
 // ---------------------------------------------------------------- chirality.mm
 // `align_chirality`, recomputed every step: the clean packed vectors rotated onto the directions their frame's
 // neighbours have in the current noisy state. `out` is [n][18] and starts as a copy of `chirClean`.
-void alignChirality(int n, const float* caNm, const float* chirClean, const int* frames, const int* owners,
-                    const float* pad, int frameWidth, float* out);
+void alignChirality(int n, const float* caNm, const float* chirClean, const int* frames, size_t framesLen,
+                    const int* owners, size_t ownersLen, const float* pad, int frameWidth, float* out);
 
 // ---------------------------------------------------------------- output.mm
 // the decoder's C_SEQ: the job's conditioned residues kept, an emitted token with none taking the argmax of the

@@ -274,7 +274,10 @@ Stream drawStream(uint64_t seed, int n, int latent, int steps, int groups, int c
 
 struct BufGuard {
   std::vector<const void*> ptrs;
-  template <class T> T* track(T* p) { ptrs.push_back(p); return p; }
+  template <class T> T* track(T* p) {
+    try { ptrs.push_back(p); } catch (...) { if (p) release(p); throw; }
+    return p;
+  }
   void clear() {
     for (const void* p : ptrs) release(p);
     ptrs.clear();
@@ -307,6 +310,8 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
     die("rfd4p: meta/distDim (%d) exceeds trunk pairDim (%d)", distDim, D_.pairDim);
   const bool partial = M.meta("meta/partial", 0) != 0;
   const bool inverse = M.meta("meta/inverseFolding", 0) != 0;
+  if (inverse && !partial)
+    die("rfd4p: inconsistent metadata (meta/inverseFolding requires meta/partial)");
   const double ptBb = M.meta("meta/partialTBb", 0), ptLl = M.meta("meta/partialTLl", 0);
   const int fullNsteps = (int)M.meta("meta/fullNsteps", 0);
   // the molecule instances that take a stochastic offset: how many 3-normal draws the stream holds for them
@@ -318,6 +323,10 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   };
   requireLen("in/seq", (size_t)n * (size_t)D_.seqDim);
   requireLen("in/mask", (size_t)n);
+  if (!outPath.empty()) {
+    requireLen("in/tokenType", (size_t)n);
+    requireLen("g/condSeq", (size_t)n);
+  }
   requireLen("g/pairNoDist", nn * (size_t)D_.pairDim);
   requireLen("g/cond", (size_t)steps * (size_t)n * (size_t)D_.condDim);
   requireLen("g/cond1", (size_t)steps * (size_t)n * (size_t)D_.condDim);
@@ -333,6 +342,13 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
     if (!M.has("e/coorsNm") || !M.has("e/atomMask") || !M.has("e/chainIid") || !M.has("e/bondCounts") ||
         !M.has("e/element") || !M.has("e/charge"))
       die("rfd4p: this job is partial diffusion and needs its encoder input (--encoder=<work>-enc)");
+    requireLen("e/coorsNm", (size_t)n * 37 * 3);
+    requireLen("e/atomMask", (size_t)n * 37);
+    requireLen("e/chainIid", (size_t)n);
+    requireLen("e/bondCounts", (size_t)n * 370);
+    requireLen("e/element", (size_t)n * 37);
+    requireLen("e/charge", (size_t)n * 37);
+    requireLen("in/tokenType", (size_t)n);
     requireLen("in/attnMask", (size_t)n);
     checkEncoderDims();
     if (ED_.latent != latent)
@@ -347,8 +363,11 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   const bool chiral = M.meta("meta/alignChirality", 0) != 0;
   const int chirOff = (int)M.meta("meta/chirOff", -1);
   const int frameWidth = (int)M.meta("meta/chiralFrameWidth", 0);
-  if (chiral && (chirOff < 0 || chirOff + 18 > D_.seqDim || frameWidth <= 2 || !M.has("g/chir") ||
-                 !M.has("g/chiralFrames") || M.len("g/chir") < (size_t)n * 18))
+  if (chiral && (chirOff < 0 || chirOff + 18 > D_.seqDim || frameWidth <= 2 ||
+                 (size_t)frameWidth > SIZE_MAX / ((size_t)n * 6) || !M.has("g/chir") ||
+                 !M.has("g/chiralFrames") || !M.has("g/chiralOwners") || M.len("g/chir") < (size_t)n * 18 ||
+                 M.len("g/chiralFrames") < (size_t)n * 6 * (size_t)frameWidth ||
+                 M.len("g/chiralOwners") < (size_t)n * 6))
     die("rfd4p: this job aligns chirality but its export carries no valid frames to align with");
   // 🔴 THE COORDINATE GROUPS' LABELS ARE PERMUTED EVERY STEP, from the replayed `randperm` the export carries -
   // `g/crdUniq` and `g/crdPerm`, written for a consumer that until now existed in neither port (cuda/rfd4p
@@ -593,6 +612,9 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
     }
     (void)pad;
   }
+  if (inverse && target.size() != (size_t)n * 3)
+    die("rfd4p: inverse folding target backbone missing or invalid (%zu elements, expected %zu)",
+        target.size(), (size_t)n * 3);
   upload(xBb, bb0.data(), bb0.size() * 4);
   upload(xLl, ll0.data(), ll0.size() * 4);
   // the whole replayed stream on the device once, so no step issues an upload of its own
@@ -703,16 +725,13 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
     // model is being shown rather than the structure the job came from.
     if (chiral) {
       sync();
-      std::vector<float> chirOut(M.len("g/chir"));
+      std::vector<float> chirOut((size_t)n * 18);
       const float* clean = chirCleanHost;
       for (size_t k = 0; k < chirOut.size(); ++k) chirOut[k] = clean[k];
-      alignChirality(n, (const float*)host(xBb), clean, chirFramesHost, chirOwnersHost,
-                     padHost, frameWidth, chirOut.data());
+      alignChirality(n, (const float*)host(xBb), clean, chirFramesHost, M.len("g/chiralFrames"),
+                     chirOwnersHost, M.len("g/chiralOwners"), padHost, frameWidth, chirOut.data());
       // into the 18 columns the featuriser put them at, a row at a time
-      std::vector<float> rows((size_t)n * 18);
-      for (int i = 0; i < n; ++i)
-        for (int k = 0; k < 18; ++k) rows[(size_t)i * 18 + k] = chirOut[(size_t)i * 18 + k];
-      upload(chirDev, rows.data(), rows.size() * 4);
+      upload(chirDev, chirOut.data(), chirOut.size() * 4);
       copy2d(seqF + chirOff, (size_t)seqDim * 4, chirDev, 18 * 4, 18 * 4, (size_t)n);
     }
     // and the pair track's distance bins from the same coordinates

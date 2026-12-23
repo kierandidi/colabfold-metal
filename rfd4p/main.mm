@@ -792,6 +792,8 @@ int main(int argc, char** argv) {
   int attnCount = 0;
   int* attnIdx = nullptr;
   if (M.has("in/attnMask")) {
+    if (M.len("in/attnMask") != (size_t)n)
+      die("rfd4p: input tensor in/attnMask has %zu elements, expected %zu", M.len("in/attnMask"), (size_t)n);
     const float* am = M.hostF("in/attnMask");
     std::vector<int> idx;
     for (int i = 0; i < n; ++i) if (am[i] != 0) idx.push_back(i);
@@ -1053,6 +1055,20 @@ int main(int argc, char** argv) {
 
     // ---- the autoencoder's encoder ------------------------------------------------------------------------
     if (M.has("e/feats")) {
+      auto requireEncLen = [](const char* key, size_t expected) {
+        if (!M.has(key)) die("rfd4p encoder: missing required input tensor %s", key);
+        if (M.len(key) != expected)
+          die("rfd4p encoder: input tensor %s has %zu elements, expected %zu", key, M.len(key), expected);
+      };
+      requireEncLen("e/coorsNm", (size_t)n * 37 * 3);
+      requireEncLen("e/atomMask", (size_t)n * 37);
+      requireEncLen("e/chainIid", (size_t)n);
+      requireEncLen("e/bondCounts", (size_t)n * 370);
+      requireEncLen("e/element", (size_t)n * 37);
+      requireEncLen("e/charge", (size_t)n * 37);
+      requireEncLen("in/tokenType", (size_t)n);
+      requireEncLen("in/attnMask", (size_t)n);
+      requireEncLen("e/emit", (size_t)n);
       checkEncoderDims();
       const int na = attnCount;
       float* ef = allocT<float>((size_t)n * ED_.feat);
