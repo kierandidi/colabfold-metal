@@ -49,8 +49,11 @@ size_t scratchHeld();
 std::vector<std::pair<std::string, size_t>> scratchList();
 
 void fill(void* p, int byte, size_t bytes);                       // in stream order
-// zero [p, p + bytes) once per allocation/range until released, re-homed in a shared scratch slot, or releaseScratch
+// Zero [p, p + bytes) once per allocation/range until released, re-homed in a shared scratch slot, releaseScratch, or
+// forgetZero. Caller contract: callers only zeroOnce padding tails they do not write into while the range stays cached;
+// a caller that later writes over a previously zeroOnce'd range without growing or releasing it must call forgetZero.
 void zeroOnce(void* p, size_t bytes);
+void forgetZero(const void* p);
 void padZero(half* planes, size_t count, int n, int np);   // zero [count] [np][np] planes' padding past n x n
 void copy(void* dst, const void* src, size_t bytes);              // device to device, in stream order
 // rows of `width` bytes, `height` of them, pitches apart (a strided copy, in stream order)

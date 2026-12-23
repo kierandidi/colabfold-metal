@@ -609,6 +609,12 @@ void zeroOnce(void* p, size_t bytes) {
   fill(p, 0, bytes);
   d.zeroed[base] = {addr, bytes};
 }
+void forgetZero(const void* p) {
+  if (!p) return;
+  Device& d = D();
+  std::lock_guard<std::recursive_mutex> l(d.mu);
+  if (auto* b = d.find((uint64_t)p)) d.zeroed.erase(b->addr);
+}
 void padZero(half* planes, size_t count, int n, int np) {
   if (np <= n || !count) return;
   const size_t per = (size_t)np * np - (size_t)n * n;

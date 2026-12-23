@@ -529,11 +529,20 @@ void denoise(const Denoiser& d, const float* x, float sigma, float* den, const f
     }
   };
   if (batchCond && curStep < 0 && d.layers > 0) runCondGroup(0);
-  if (HALF && pRT > RT) {
-    zeroOnce(scratch<half>("be2.cl.thh", pRT * Dt) + RT * Dt, (pRT - RT) * Dt * 2);
-    zeroOnce(scratch<half>("be2.cl.toh", pRT * Dt) + RT * Dt, (pRT - RT) * Dt * 2);
-    zeroOnce(scratch<half>("be2.dn.qsh", pRT * Dc) + RT * Dc, (pRT - RT) * Dc * 2);
-    if (csplit) zeroOnce(scratch<half>("be2.cs.xa", pRT * Dt) + RT * Dt, (pRT - RT) * Dt * 2);
+  if (HALF) {
+    if (pRT > RT) {
+      zeroOnce(scratch<half>("be2.cl.thh", pRT * Dt) + RT * Dt, (pRT - RT) * Dt * 2);
+      zeroOnce(scratch<half>("be2.cl.toh", pRT * Dt) + RT * Dt, (pRT - RT) * Dt * 2);
+      zeroOnce(scratch<half>("be2.dn.qsh", pRT * Dc) + RT * Dc, (pRT - RT) * Dc * 2);
+      if (csplit) zeroOnce(scratch<half>("be2.cs.xa", pRT * Dt) + RT * Dt, (pRT - RT) * Dt * 2);
+    } else {
+      // Full batches (e.g. BATCH_SAMPLES=64 -> pRT == RT for every T) write [0, RT), clobbering any smaller
+      // remainder batch's cached tail on the next step of sampler.mm / steer.mm.
+      forgetZero(scratch<half>("be2.cl.thh", pRT * Dt));
+      forgetZero(scratch<half>("be2.cl.toh", pRT * Dt));
+      forgetZero(scratch<half>("be2.dn.qsh", pRT * Dc));
+      if (csplit) forgetZero(scratch<half>("be2.cs.xa", pRT * Dt));
+    }
   }
   const bool fusedInit = HALF && batchCond && d.layers > 0 && Ca == 128 && Dt == 768 && d.tbiasH != nullptr;
   if ((Ca & 3) == 0 && (Dt & 3) == 0) {

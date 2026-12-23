@@ -806,6 +806,16 @@ int main() {
     fill(p2 + 128, 0x22, 256);
     zeroOnce(p2 + 128, 256);
     checkBytes("larger byte range at same offset re-zeros", p2 + 128, 256, 0);
+    // 1088 -> 17 -> 1088 -> 17 pattern (bioemu2 full batch clobbering a remainder batch's tail):
+    // forgetZero invalidates the cached tail before a full write so the next short zeroOnce re-zeros.
+    uint8_t* p3 = scratch<uint8_t>("zt.b", 1088);
+    fill(p3, 0x11, 1088);
+    zeroOnce(p3 + 17, 15);
+    checkBytes("short tail zeroed before full overwrite", p3 + 17, 15, 0);
+    forgetZero(p3);
+    fill(p3, 0x77, 1088);
+    zeroOnce(p3 + 17, 15);
+    checkBytes("forgetZero invalidates tail after full overwrite", p3 + 17, 15, 0);
     releaseScratch({"zt."});
     shareScratch({{"za.", "fa"}, {"zb.", "fb"}}, {});
     const size_t big = 32u << 20;
@@ -813,6 +823,11 @@ int main() {
     fill(a + big - 256, 0x7f, 256);
     zeroOnce(a + big - 256, 256);
     uint8_t* b = scratch<uint8_t>("zb.buf", big);
+    if (a != b) { ++failures; printf("  expected shared slot alias FAIL\n"); }
+    // Give the new holder the same cached tail so returning to A also requires existing-holder invalidation.
+    fill(b + big - 256, 0x33, 256);
+    zeroOnce(b + big - 256, 256);
+    checkBytes("first shared scratch handoff invalidates zeroOnce", b + big - 256, 256, 0);
     fill(b + big - 256, 0x5a, 256);
     a = scratch<uint8_t>("za.buf", big);
     zeroOnce(a + big - 256, 256);
