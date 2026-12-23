@@ -109,14 +109,14 @@ rfd4p::ModalityCfg modalityCfg(const char* tag) {
         "knows", tag, sched, gt, mode);
   rfd4p::ModalityCfg c;
   c.schedule = {SCHED[sched], meta("P", 2), metaInt("Tail", 0), metaInt("TailMult", 1)};
-  c.gt = {GT[gt], meta("GtP", 1), meta("HasClamp", 0) != 0, meta("Clamp", 0)};
+  c.gt = {GT[gt], meta("GtP", 1), metaInt("HasClamp", 0) != 0, meta("Clamp", 0)};
   c.step.mode = MODE[mode];
   c.step.scScaleNoise = meta("Noise", 1);
   c.step.tLimOde = meta("Ode", 1);
   c.step.tLimOdeBelow = meta("OdeBelow", 0);
   c.step.tsrK = meta("TsrK", 1);
   c.step.tsrSigma = meta("TsrSigma", 1);
-  c.step.center = meta("Center", 0) != 0;
+  c.step.center = metaInt("Center", 0) != 0;
   return c;
 }
 
@@ -126,11 +126,17 @@ Modality modalitySchedule(const char* tag, int nsteps) {
   if (mode == 0 && !rfd4p_policy::validTsrParams(c.step.tsrK, c.step.tsrSigma))
     die("rfd4p: invalid %s vf_tsr parameters (tsr_k=%g, tsr_sigma=%g; require tsr_k > 0 and tsr_sigma >= 0)",
         tag, c.step.tsrK, c.step.tsrSigma);
-  const rfd4p::Schedule sch = rfd4p::buildSchedule(c, nsteps);
   Modality m;
-  m.ts = sch.ts;
-  m.gt = sch.gt;
-  for (double& g : m.gt) if (!std::isfinite(g) || g < 0.0) g = 0.0;
+  m.ts = rfd4p::withTail(mode == 0, c.schedule, nsteps);
+  rfd4p::StepCfg baseStep = c.step;
+  if (mode == 0) baseStep.mode = "vf";
+  m.gt = rfd4p::noiseSchedule(m.ts, c.gt, baseStep);
+  if (mode == 0) {
+    for (size_t i = 0; i < m.gt.size(); ++i)
+      m.gt[i] = rfd4p_policy::scaleTsrGt(m.gt[i], m.ts[i], c.step.tsrK, c.step.tsrSigma);
+  } else {
+    for (double& g : m.gt) if (!std::isfinite(g) || g < 0.0) g = 0.0;
+  }
   m.mode = mode;
   const int cfgParam = std::strcmp(tag, "Bb") == 0 ? D_.cfgBbParam : D_.cfgLlParam;
   m.outputParam = exactIntMeta(std::string("meta/samp") + tag + "Param", cfgParam);
@@ -359,8 +365,8 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
       die("rfd4p: invalid pair distance span (pairDim=%d, distOff=%d, distDim=%d, distMin=%g, distMax=%g)",
           D_.pairDim, distOff, distDim, distMin, distMax);
   }
-  const bool partial = M.meta("meta/partial", 0) != 0;
-  const bool inverse = M.meta("meta/inverseFolding", 0) != 0;
+  const bool partial = exactIntMeta("meta/partial", 0) != 0;
+  const bool inverse = exactIntMeta("meta/inverseFolding", 0) != 0;
   if (inverse && !partial)
     die("rfd4p: inconsistent metadata (meta/inverseFolding requires meta/partial)");
   const double ptBb = M.meta("meta/partialTBb", 0), ptLl = M.meta("meta/partialTLl", 0);
@@ -418,12 +424,12 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   // coordinate group's LABELS are permuted from a replayed `randperm` at the top of every step. Freezing either
   // is a plausible structure generated from a feature the model was supposed to see move - so a job that needs
   // one stops here by name instead.
-  const bool chiral = M.meta("meta/alignChirality", 0) != 0;
+  const bool chiral = exactIntMeta("meta/alignChirality", 0) != 0;
   const int chirOff = exactIntMeta("meta/chirOff", -1);
   const int frameWidth = exactIntMeta("meta/chiralFrameWidth", 0);
-  if (chiral && (chirOff < 0 || chirOff + 18 > D_.seqDim || frameWidth <= 2 ||
-                 (size_t)frameWidth > SIZE_MAX / ((size_t)n * 6) || !M.has("g/chir") ||
-                 !M.has("g/chiralFrames") || !M.has("g/chiralOwners") || M.len("g/chir") < (size_t)n * 18 ||
+  if (chiral && (!rfd4p_policy::validChiralSpan(D_.seqDim, chirOff, frameWidth, (size_t)n) ||
+                 !M.has("g/chir") || !M.has("g/chiralFrames") || !M.has("g/chiralOwners") ||
+                 M.len("g/chir") < (size_t)n * 18 ||
                  M.len("g/chiralFrames") < (size_t)n * 6 * (size_t)frameWidth ||
                  M.len("g/chiralOwners") < (size_t)n * 6))
     die("rfd4p: this job aligns chirality but its export carries no valid frames to align with");

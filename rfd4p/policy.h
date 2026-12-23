@@ -263,6 +263,16 @@ inline bool validDistSpan(int pairDim, int distOff, int distDim, double distMin,
   return true;
 }
 
+inline bool validChiralSpan(int seqDim, int chirOff, int frameWidth, size_t n) {
+  if (seqDim <= 0 || chirOff < 0 || frameWidth <= 2 || n == 0u) return false;
+  const size_t sDim = (size_t)seqDim;
+  const size_t c0 = (size_t)chirOff;
+  if (c0 > sDim || sDim - c0 < 18u) return false;
+  if (n > SIZE_MAX / 6u) return false;
+  if ((size_t)frameWidth > SIZE_MAX / (n * 6u)) return false;
+  return true;
+}
+
 // Match cpp/rfd4p/featurise/featurise.cpp:637-638 bit-for-bit by computing each
 // bin edge in double precision before narrowing to float.
 inline std::vector<float> pairDistLimits(int dim, double dmin, double dmax) {
@@ -307,7 +317,7 @@ inline TsrStepCoefs computeTsrCoefs(int mode, double t, double tsrK, double tsrS
   if (mode != 0) return {};
   if (!std::isfinite(t) || !std::isfinite(tsrK) || !std::isfinite(tsrSigma) || tsrK < 0.0 || tsrSigma < 0.0)
     return {};
-  if (tsrSigma == 0.0) return {};
+  if (tsrSigma == 0.0 || tsrK == 1.0) return {};
   const double oneMinusT = 1.0 - t;
   if (oneMinusT <= 0.0) {
     const double r = tsrK;
@@ -337,6 +347,18 @@ inline TsrStepCoefs computeTsrCoefs(int mode, double t, double tsrK, double tsrS
   const double vsCoef = t != 0.0 ? oneMinusR / t : 0.0;
   if (!std::isfinite(r) || !std::isfinite(oneMinusR) || !std::isfinite(vsCoef)) return {};
   return {r, oneMinusR, vsCoef};
+}
+
+// Scale a base (pre-TSR) noise schedule g_t for vf_tsr using overflow-safe computeTsrCoefs:
+// g_tsr(t) = baseGt / r(t)^2. Avoids schedule.h's (t * sigma / (1 - t))^2 overflow to Inf/Inf = NaN
+// (including K == 1, sigma = 1e145 where r == 1 identically) and handles r^2 overflow cleanly.
+inline double scaleTsrGt(double baseGt, double t, double tsrK, double tsrSigma) {
+  if (!std::isfinite(baseGt) || baseGt <= 0.0) return 0.0;
+  const double r = computeTsrCoefs(0, t, tsrK, tsrSigma).r;
+  if (!std::isfinite(r) || r <= 0.0) return 0.0;
+  const double r2 = r * r;
+  const double scaled = (std::isfinite(r2) && r2 > 0.0) ? (baseGt / r2) : ((baseGt / r) / r);
+  return (std::isfinite(scaled) && scaled >= 0.0) ? scaled : 0.0;
 }
 
 struct SimStepCoefs {

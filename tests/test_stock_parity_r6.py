@@ -125,10 +125,17 @@ def _read(rel: str) -> str:
                 "if (pairF && distOff >= 0 && distDim > 0 && distLimitsDev)",
                 "if (needCond1) requireLen(\"g/cond1\"",
                 "const double t = m.ts[(size_t)st]",
+                "rfd4p_policy::scaleTsrGt(",
+                "rfd4p_policy::validChiralSpan(",
                 "rfd4p_policy::computeSimStepCoefs(",
                 "a.alphaX = (float)sc.alphaX;",
                 "a.alphaV = (float)sc.alphaV;",
                 "a.sigmaEps = (float)sc.sigmaEps;",
+                'metaInt("HasClamp", 0) != 0',
+                'metaInt("Center", 0) != 0',
+                'exactIntMeta("meta/partial", 0) != 0',
+                'exactIntMeta("meta/inverseFolding", 0) != 0',
+                'exactIntMeta("meta/alignChirality", 0) != 0',
                 'exactIntMeta(std::string("meta/samp") + tag + "Param", cfgParam)',
                 'exactIntMeta("meta/chirOff", -1)',
                 'exactIntMetaRequired("meta/steps")',
@@ -258,12 +265,22 @@ def test_stock_parity_static_markers(rel: str, required: list[str]) -> None:
     missing = [m for m in required if m not in text]
     assert not missing, f"{rel} missing parity markers: {missing}"
     if rel == "rfd4p/sampler.mm":
-        assert text.index("rfd4p_policy::validTsrParams(") < text.index("rfd4p::buildSchedule("), (
-            "validTsrParams must guard vf_tsr parameters before buildSchedule"
+        assert text.index("rfd4p_policy::validTsrParams(") < text.index("rfd4p::noiseSchedule("), (
+            "validTsrParams must guard vf_tsr parameters before noiseSchedule"
+        )
+        assert "rfd4p::buildSchedule(" not in text, (
+            "rfd4p/sampler.mm must compute vf_tsr gt via scaleTsrGt instead of overflowing schedule.h::buildSchedule"
+        )
+        assert "chirOff + 18" not in text, (
+            "rfd4p/sampler.mm must validate chirOff via overflow-safe validChiralSpan"
         )
         assert "(int)M.meta(" not in text and "(int)meta(" not in text, (
             "rfd4p/sampler.mm must route every integer metadata read through exactIntMeta/exactIntMetaRequired"
         )
+        for raw_bool in ('meta("HasClamp"', 'meta("Center"', 'M.meta("meta/partial"', 'M.meta("meta/inverseFolding"', 'M.meta("meta/alignChirality"'):
+            assert raw_bool not in text, (
+                f"rfd4p/sampler.mm must route boolean flag {raw_bool} through exactIntMeta"
+            )
     if rel == "rfd4p/main.mm":
         assert text.index("rfd4p_policy::validateJobSpecTsrParams(") < text.index("rfd4p::featurise::run("), (
             "validateJobSpecTsrParams must guard --job specs before rfd4p::featurise::run"
@@ -652,10 +669,35 @@ static void test_rfd4p() {
       assert(approx(sde18.alphaX, 0.174071, 1e-5));
       assert(approx(sde18.sigmaEps, 6.30116e-7, 1e-11));
     }
-    // v4/v5 Finding 2: non-integer / non-finite metadata floats (e.g. -0.5 on chirOff/distOff) rejected before int cast
+    // v6 Finding 1: vf_tsr K == 1, sigma = 1e145 at log p = 14, 20 steps, step 18, tLimOde = 1
+    // must match sigma = 0 exactly (alphaX = 0.174071, sigmaEps = 6.30116e-7), never alphaX=1, sigmaEps=0;
+    // and K = 16, sigma = 1e145 must yield finite baseGt / 256 rather than schedule.h's NaN -> 0.
+    {
+      rfd4p::ModalityCfg cfg14c = rfd4p::defaultSampler().m[0];
+      cfg14c.schedule = {"log", 14.0, 0, 1};
+      cfg14c.step.tsrK = 1.0;
+      cfg14c.step.tsrSigma = 1e145;
+      cfg14c.step.tLimOde = 1.0;
+      auto ts14c = rfd4p::withTail(true, cfg14c.schedule, 20);
+      rfd4p::StepCfg baseStep = cfg14c.step;
+      baseStep.mode = "vf";
+      auto baseGt = rfd4p::noiseSchedule(ts14c, cfg14c.gt, baseStep);
+      const double td = ts14c[18], dtD = ts14c[19] - td;
+      const double gtK1 = rfd4p_policy::scaleTsrGt(baseGt[18], td, 1.0, 1e145);
+      const double gtSig0 = rfd4p_policy::scaleTsrGt(baseGt[18], td, 1.0, 0.0);
+      assert(gtK1 == gtSig0 && gtK1 > 0.9);
+      const auto sdeK1 = rfd4p_policy::computeSimStepCoefs(0, true, td, dtD, gtK1, 1.0, 1.0, 1e145);
+      assert(approx(sdeK1.alphaX, 0.174071, 1e-5));
+      assert(approx(sdeK1.sigmaEps, 6.30116e-7, 1e-11));
+      const double gtK16 = rfd4p_policy::scaleTsrGt(baseGt[18], td, 16.0, 1e145);
+      assert(approx(gtK16, baseGt[18] / 256.0, 1e-12));
+    }
+    // v4/v5/v6 Finding 2: non-integer / non-finite metadata floats (e.g. -0.5 on chirOff, 0.5 on sampBbCenter)
+    // rejected before int/bool conversion, and chirOff = INT_MAX rejected without signed overflow
     {
       int parsed = 99;
       assert(!rfd4p_policy::parseExactIntMeta(-0.5, parsed));
+      assert(!rfd4p_policy::parseExactIntMeta(0.5, parsed));
       assert(!rfd4p_policy::parseExactIntMeta(1.5, parsed));
       assert(!rfd4p_policy::parseExactIntMeta(NAN, parsed));
       assert(!rfd4p_policy::parseExactIntMeta(INFINITY, parsed));
@@ -663,8 +705,16 @@ static void test_rfd4p() {
       assert(rfd4p_policy::parseExactIntMeta(0.0, parsed) && parsed == 0);
       assert(rfd4p_policy::parseExactIntMeta(-1.0, parsed) && parsed == -1);
       assert(rfd4p_policy::parseExactIntMeta(30.0, parsed) && parsed == 30);
+
+      assert(!rfd4p_policy::validChiralSpan(897, INT_MAX, 8, 100u));
+      assert(!rfd4p_policy::validChiralSpan(897, INT_MAX - 10, 8, 100u));
+      assert(!rfd4p_policy::validChiralSpan(897, -1, 8, 100u));
+      assert(!rfd4p_policy::validChiralSpan(897, 880, 8, 100u));
+      assert(!rfd4p_policy::validChiralSpan(897, 0, 2, 100u));
+      assert(rfd4p_policy::validChiralSpan(897, 879, 8, 100u));
     }
-    // v5 Finding 3: --job spec pre-validation rejects vf_tsr tsr_k <= 0 / tsr_sigma < 0 before featurise::run
+    // v5/v6 Finding 3: --job spec pre-validation rejects vf_tsr tsr_k <= 0 / tsr_sigma < 0 and YAML string
+    // scalars (.nan, .inf, -.inf, -1e-3, 1e400, non-numeric) before featurise::run
     {
       const std::string badJson =
           "{\"contig\":\"50\",\"sampling\":{\"bb_ca\":{\"simulation_step_params\":"
@@ -678,6 +728,25 @@ static void test_rfd4p() {
           "    step:\n"
           "      tsr_k: -2\n";
       assert(!rfd4p_policy::validateJobSpecTsrParams(badYaml).empty());
+
+      for (const char* badScalar : {".nan", ".NaN", ".inf", "+.inf", "-.inf", "-1e-3", "0e0", "1e400", "abc", "true"}) {
+        const std::string yK =
+            std::string("contig: \"50\"\nsampling:\n  bb_ca:\n    step:\n      tsr_k: ") + badScalar + "\n";
+        assert(!rfd4p_policy::validateJobSpecTsrParams(yK).empty());
+      }
+      for (const char* badSigma : {".nan", ".inf", "-.inf", "-1e-3", "1e400", "abc", "false"}) {
+        const std::string yS =
+            std::string("contig: \"50\"\nsampling:\n  bb_ca:\n    step:\n      tsr_sigma: ") + badSigma + "\n";
+        assert(!rfd4p_policy::validateJobSpecTsrParams(yS).empty());
+      }
+      const std::string goodYamlSci =
+          "contig: \"50\"\n"
+          "sampling:\n"
+          "  bb_ca:\n"
+          "    step:\n"
+          "      tsr_k: 1e-3\n"
+          "      tsr_sigma: 0e0\n";
+      assert(rfd4p_policy::validateJobSpecTsrParams(goodYamlSci).empty());
 
       const std::string badNegSigma =
           "{\"contig\":\"50\",\"sampling\":{\"bb_ca\":{\"step\":{\"tsr_sigma\":-0.1}}}}";
