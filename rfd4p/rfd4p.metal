@@ -290,21 +290,17 @@ kernel void rfd4p_scatter_rows(LF_ARGS(RfdRowsArgs)) {
 // a thread a pair row: the previous step's one-hot cleared and this step's written
 kernel void rfd4p_pair_dists(LF_ARGS(RfdPairDistArgs)) {
   const ulong r = LF_INDEX;
-  if (r >= a.rows) return;
+  if (r >= a.rows || a.dim < 3u) return;
   const uint i = lf_udiv((uint)r, a.n), j = (uint)r - i * a.n;
   const float dx = a.caNm[i * 3] - a.caNm[j * 3];
   const float dy = a.caNm[i * 3 + 1] - a.caNm[j * 3 + 1];
   const float dz = a.caNm[i * 3 + 2] - a.caNm[j * 3 + 2];
   const float d = sqrt(dx * dx + dy * dy + dz * dz);
-  // bucketize(right=false): the first limit NOT below d
-  const uint limits = a.dim > 0u ? a.dim - 1u : 0u;
+  // bucketize(right=false): the first limit NOT below d (requires dim >= 3 to match producer limits)
+  const uint limits = a.dim - 1u;
+  const float step = (a.dmax - a.dmin) / (float)(a.dim - 2u);
   uint bin = 0;
-  if (a.dim == 2u) {
-    bin = a.dmin < d ? 1u : 0u;
-  } else if (a.dim > 2u) {
-    const float step = (a.dmax - a.dmin) / (float)(a.dim - 2u);
-    while (bin < limits && a.dmin + step * (float)bin < d) bin += 1u;
-  }
+  while (bin < limits && a.dmin + step * (float)bin < d) bin += 1u;
   device float* row = a.pair + r * a.stride + a.off;
   for (uint k = 0; k < a.dim; ++k) row[k] = k == bin ? 1.f : 0.f;
 }
@@ -315,34 +311,11 @@ kernel void rfd4p_sim_step(LF_ARGS(RfdStepArgs)) {
   const ulong token = t / a.dim;
   const float live = a.emit[token] != 0.f ? 1.f : 0.f;
   const float x = a.x[t], raw = a.v[t];
-  const float v = a.param != 0u ? (raw - x) / (1.f - a.t + 1e-5f) : raw;
-  a.x1[t] = live != 0.f ? (a.param != 0u ? raw : x + (1.f - a.t) * v) : 0.f;
-  // `vf_tsr` at t = 0 leaves x where it is (the rescaled velocity is zero there)
-  if (a.mode == 0u && a.t == 0.f) { if (live == 0.f) a.x[t] = 0.f; return; }
-  float delta;
-  if (a.mode == 1u || (a.mode == 2u && !a.stochastic)) {
-    delta = v * a.dt;
-  } else if (a.mode == 0u && !a.stochastic) {
-    const float vs = x * a.vsCoef + a.r * v;
-    delta = vs * a.dt;
-  } else {
-    const float score = (a.t * v - x) / max(1.f - a.t, 1e-12f);
-    if (a.mode == 2u) {
-      delta = (v + a.gt * score) * a.dt + a.std * a.eps[t];
-    } else {
-      const float ss = score * a.r;
-      // 🔴 NOT `(x + (1 - t) ss) / t`, WHICH IS THE SAME NUMBER AND LOSES IT. At the first step t is 1e-3 and
-      // r is 1 to six figures, so `x + (1 - t) score r` subtracts two nearly equal quantities and then
-      // multiplies the remainder by 1000: in float32 the answer is rounding. The identity
-      //   (x + (1 - t) r (t v - x) / (1 - t)) / t = x (1 - r) / t + r v
-      // has no cancellation in it, and (1 - r) / t comes from the tsr ratio's closed form on the host, where
-      // 1 - r = A (1 - k) / k / (A / k + 1) with A = snr sigma^2 - exact for small A rather than 1 minus 1.
-      // Measured: the backbone's first step went 4.1e-4 against the reference to 5.7e-7.
-      const float vs = x * a.vsCoef + a.r * v;
-      delta = (vs + a.gt * ss) * a.dt + a.std * a.eps[t];
-    }
-  }
-  a.x[t] = live != 0.f ? x + delta : 0.f;
+  const float v = a.param != 0u ? (raw - x) / a.oneMinusTEps : raw;
+  a.x1[t] = live != 0.f ? (a.param != 0u ? raw : x + a.oneMinusT * v) : 0.f;
+  const float vTerm = a.alphaV != 0.f ? a.alphaV * v : 0.f;
+  const float epsTerm = (a.eps && a.sigmaEps != 0.f) ? a.sigmaEps * a.eps[t] : 0.f;
+  a.x[t] = live != 0.f ? (a.alphaX * x + vTerm + epsTerm) : 0.f;
 }
 
 // a threadgroup a channel: the channel's mean over the emitted tokens, subtracted. One group touches one channel

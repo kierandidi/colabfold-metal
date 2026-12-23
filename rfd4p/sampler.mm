@@ -106,6 +106,7 @@ Modality modalitySchedule(const char* tag, int nsteps) {
   Modality m;
   m.ts = sch.ts;
   m.gt = sch.gt;
+  for (double& g : m.gt) if (!std::isfinite(g) || g < 0.0) g = 0.0;
   m.mode = c.step.mode == "vf_tsr" ? 0 : (c.step.mode == "vf" ? 1 : 2);
   const int cfgParam = std::strcmp(tag, "Bb") == 0 ? D_.cfgBbParam : D_.cfgLlParam;
   m.outputParam = (int)M.meta(std::string("meta/samp") + tag + "Param", cfgParam);
@@ -304,22 +305,12 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   if (D_.latent <= 0 || DD_.latent <= 0 || D_.latent != DD_.latent)
     die("rfd4p: trunk latent dim (%d) != decoder latent dim (%d)", D_.latent, DD_.latent);
   const int latent = D_.latent;
-  int caOff = 0;
-  int latOff = 3;
-  if (M.has("meta/caOff")) {
-    caOff = (int)M.meta("meta/caOff");
-  } else if (D_.cfgOffsets.hasFeatsSeq) {
-    if (!D_.cfgOffsets.seqError.empty())
-      die("rfd4p: config.json feats_seq error: %s", D_.cfgOffsets.seqError.c_str());
-    caOff = D_.cfgOffsets.caOff;
-  }
-  if (M.has("meta/latOff")) {
-    latOff = (int)M.meta("meta/latOff");
-  } else if (D_.cfgOffsets.hasFeatsSeq) {
-    if (!D_.cfgOffsets.seqError.empty())
-      die("rfd4p: config.json feats_seq error: %s", D_.cfgOffsets.seqError.c_str());
-    latOff = D_.cfgOffsets.latOff;
-  }
+  const rfd4p_policy::SeqLayout seqLay = rfd4p_policy::resolveSeqLayout(
+      D_.cfgOffsets, M.has("meta/caOff"), M.has("meta/caOff") ? (int)M.meta("meta/caOff") : 0,
+      M.has("meta/latOff"), M.has("meta/latOff") ? (int)M.meta("meta/latOff") : 3);
+  if (!seqLay.error.empty()) die("rfd4p: config.json feats_seq error: %s", seqLay.error.c_str());
+  const int caOff = seqLay.caOff;
+  const int latOff = seqLay.latOff;
   if (!rfd4p_policy::validSeqSpans(D_.seqDim, caOff, latOff, latent))
     die("rfd4p: invalid or overlapping seq feature spans (seqDim=%d, caOff=%d +3, latOff=%d +%d)",
         D_.seqDim, caOff, latOff, latent);
@@ -327,26 +318,17 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   const int steps = (int)M.meta("meta/steps");
   if (steps <= 0) die("rfd4p: invalid sampler step count %d", steps);
   int distDim = 0;
-  int distOff = 0;
+  int distOff = -1;
   float distMin = (float)D_.cfgDistMin;
   float distMax = (float)D_.cfgDistMax;
   if (D_.P > 0) {
-    if (M.has("meta/distDim")) {
-      distDim = (int)M.meta("meta/distDim");
-    } else if (D_.cfgOffsets.hasFeatsPair) {
-      if (!D_.cfgOffsets.pairError.empty())
-        die("rfd4p: config.json feats_pair_repr error: %s", D_.cfgOffsets.pairError.c_str());
-      distDim = D_.cfgOffsets.hasDistFeat ? D_.cfgOffsets.distDim : 0;
-    } else {
-      distDim = D_.cfgHasDistDim ? D_.cfgDistDim : 30;
-    }
-    if (M.has("meta/distOff")) {
-      distOff = (int)M.meta("meta/distOff");
-    } else if (D_.cfgOffsets.hasFeatsPair) {
-      if (!D_.cfgOffsets.pairError.empty())
-        die("rfd4p: config.json feats_pair_repr error: %s", D_.cfgOffsets.pairError.c_str());
-      distOff = D_.cfgOffsets.distOff;
-    }
+    const rfd4p_policy::PairDistLayout pairLay = rfd4p_policy::resolvePairDistLayout(
+        D_.cfgOffsets, D_.cfgHasDistDim, D_.cfgDistDim,
+        M.has("meta/distOff"), M.has("meta/distOff") ? (int)M.meta("meta/distOff") : 0,
+        M.has("meta/distDim"), M.has("meta/distDim") ? (int)M.meta("meta/distDim") : 30);
+    if (!pairLay.error.empty()) die("rfd4p: config.json feats_pair_repr error: %s", pairLay.error.c_str());
+    distOff = pairLay.distOff;
+    distDim = pairLay.distDim;
     if (M.has("meta/distMin")) distMin = (float)M.meta("meta/distMin");
     if (M.has("meta/distMax")) distMax = (float)M.meta("meta/distMax");
     if (!rfd4p_policy::validDistSpan(D_.pairDim, distOff, distDim, distMin, distMax))
@@ -789,7 +771,7 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
       copy2d(seqF + chirOff, (size_t)seqDim * 4, chirDev, 18 * 4, 18 * 4, (size_t)n);
     }
     // and the pair track's distance bins from the same coordinates
-    if (pairF && distDim > 0) {
+    if (pairF && distOff >= 0 && distDim > 0) {
       RfdPairDistArgs pd{};
       pd.caNm = xBb; pd.pair = pairF; pd.rows = nn; pd.n = (uint)n;
       pd.dim = (uint)distDim; pd.off = (uint)distOff; pd.stride = (uint)pairDim;
@@ -830,11 +812,10 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
       const int dim = dm == 0 ? 3 : latent;
       const bool stochastic = stoch[st * 2 + dm] != 0;
       const double t = m.ts[(size_t)st], dt = m.ts[(size_t)st + 1] - t;
-      // r, and (1 - r) / t computed in double precision with 1 - t <= 1e-12 guard so log schedules near t -> 1
-      // never divide by zero or overflow to Inf/NaN.
-      const rfd4p_policy::TsrStepCoefs tsr = rfd4p_policy::computeTsrCoefs(m.mode, t, m.tsrK, m.tsrSigma);
-      const double r = tsr.r;
-      const double vsCoef = tsr.vsCoef;
+      // Precompute linear update coefficients (alphaX, alphaV, sigmaEps) in double precision on the host
+      // so near-1 log schedules never suffer float32 (1 - t) truncation or dt == 0 / gt == NaN blowups.
+      const rfd4p_policy::SimStepCoefs sc = rfd4p_policy::computeSimStepCoefs(
+          m.mode, stochastic, t, dt, m.gt[(size_t)st], m.scn, m.tsrK, m.tsrSigma);
       RfdStepArgs a{};
       a.x = dm == 0 ? xBb : xLl;
       a.x1 = dm == 0 ? x1Bb : x1Ll;
@@ -842,15 +823,12 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
       a.emit = dm == 0 ? eBb : eLl;
       a.n = (size_t)n * dim;
       a.dim = (uint)dim;
-      a.mode = (uint)m.mode;
-      a.t = (float)t;
-      a.dt = (float)dt;
-      a.gt = (float)m.gt[(size_t)st];
-      a.std = stochastic ? (float)std::sqrt(2 * m.gt[(size_t)st] * m.scn * dt) : 0.f;
-      a.r = (float)r;
-      a.vsCoef = (float)vsCoef;
-      a.stochastic = stochastic ? 1u : 0u;
       a.param = (uint)m.outputParam;
+      a.oneMinusT = (float)(1.0 - t);
+      a.oneMinusTEps = (float)(1.0 - t + 1e-5);
+      a.alphaX = (float)sc.alphaX;
+      a.alphaV = (float)sc.alphaV;
+      a.sigmaEps = (float)sc.sigmaEps;
       if (stochastic) {
         // 🔴 A VIEW INTO THE WHOLE STREAM, UPLOADED ONCE - NOT AN UPLOAD A STEP. A per-step `uploadNew` was a
         // host-to-device copy issued while sixty steps of work were queued, and it made the fold

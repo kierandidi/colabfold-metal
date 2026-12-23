@@ -63,12 +63,16 @@ int checkedSwigluInner(const std::string& prefix, int expectedDim) {
   if (!M.has(swKey) || !M.has(loKey))
     die("rfd4p: missing SwiGLU weight for %s (swish_linear=%d, linear_out=%d)", prefix.c_str(), (int)M.has(swKey),
         (int)M.has(loKey));
-  const int swRows = (int)M.dim(swKey, 0), swCols = (int)M.dim(swKey, 1);
-  const int loRows = (int)M.dim(loKey, 0), loCols = (int)M.dim(loKey, 1);
-  if (!rfd4p_policy::validateSwigluDims(swRows, swCols, loRows, loCols, expectedDim))
-    die("rfd4p: SwiGLU shape mismatch for %s (swish_linear=[%d,%d], linear_out=[%d,%d], expected dim=%d)",
-        prefix.c_str(), swRows, swCols, loRows, loCols, expectedDim);
-  return loCols;
+  if (M.rank(swKey) != 2 || M.rank(loKey) != 2)
+    die("rfd4p: non-matrix SwiGLU weight for %s (swish_linear rank=%d, linear_out rank=%d, expected 2)",
+        prefix.c_str(), M.rank(swKey), M.rank(loKey));
+  const std::vector<int64_t> swShape = {M.dim(swKey, 0), M.dim(swKey, 1)};
+  const std::vector<int64_t> loShape = {M.dim(loKey, 0), M.dim(loKey, 1)};
+  if (!rfd4p_policy::validateSwigluShapes(swShape, loShape, expectedDim))
+    die("rfd4p: SwiGLU shape mismatch for %s (swish_linear=[%lld,%lld], linear_out=[%lld,%lld], expected dim=%d)",
+        prefix.c_str(), (long long)swShape[0], (long long)swShape[1], (long long)loShape[0], (long long)loShape[1],
+        expectedDim);
+  return (int)loShape[1];
 }
 
 void transition(const float* x, float* y, size_t rows, int dim, int inner, const std::string& prefix, float* hid,

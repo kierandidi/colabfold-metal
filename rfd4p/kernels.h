@@ -94,11 +94,11 @@ struct RfdRowsArgs { CP(float) in; DP(float) out; CP(int) idx; u64 rows; int C; 
 // row (the 29 limits are dist.min + (dist.max - dist.min) k / (dim - 2))
 struct RfdPairDistArgs { CP(float) caNm; DP(float) pair; u64 rows; uint n, dim, off, stride; float dmin, dmax; };
 // one Euler(-Maruyama) step of one modality, in place on x, with the clean estimate x1 out (flow.js's
-// `simulationStep`): mode 0 vf_tsr, 1 vf, 2 sc; `eps` null on a deterministic step
-// `vsCoef` is (1 - r) / t, computed on the host from the tsr ratio's closed form: the kernel's
-// vs = x vsCoef + r v is algebraically the reference's (x + (1 - t) score r) / t and avoids its cancellation
-struct RfdStepArgs { DP(float) x; DP(float) x1; CP(float) v; CP(float) eps; CP(float) emit; u64 n; uint dim, mode;
-                     float t, dt, gt, std, r, vsCoef; uint stochastic, param; };
+// `simulationStep`). The host precomputes `oneMinusT`, `oneMinusTEps`, and the linear update coefficients
+// (`alphaX`, `alphaV`, `sigmaEps`) in double precision via `rfd4p_policy::computeSimStepCoefs` so near-1
+// log schedules never suffer float32 `1 - t` truncation or `0/0` NaNs.
+struct RfdStepArgs { DP(float) x; DP(float) x1; CP(float) v; CP(float) eps; CP(float) emit; u64 n;
+                     uint dim, param; float oneMinusT, oneMinusTEps, alphaX, alphaV, sigmaEps, pad; };
 // `_force_zero_com`: (x - the emitted tokens' mean) * emit, a threadgroup a channel
 struct RfdCenterArgs { DP(float) x; CP(float) emit; u64 tokens; uint dim, pad; };
 // the same three, over HALF buffers: the pair track's operands stay half from the norm to the contraction, so

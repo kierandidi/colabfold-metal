@@ -47,7 +47,14 @@ def _read(rel: str) -> str:
                 'layerNorm(s, hn, na, D, M.f("w/" + P + "latent_decoder_mean_n_log_scale.0.weight")',
             ],
         ),
-        ("rfd4p/ops.mm", ["int checkedSwigluInner(", "rfd4p_policy::validateSwigluDims("]),
+        (
+            "rfd4p/ops.mm",
+            [
+                "int checkedSwigluInner(",
+                "M.rank(swKey) != 2 || M.rank(loKey) != 2",
+                "rfd4p_policy::validateSwigluShapes(",
+            ],
+        ),
         ("rfd4p/output.mm", ["if (DD_.absCoors)", "const float coord = a == 1 ? caNm[i * 3 + k]"]),
         (
             "rfd4p/rfd4p.h",
@@ -108,12 +115,17 @@ def _read(rel: str) -> str:
                 'M.has("meta/distOff")',
                 'M.has("meta/distMin")',
                 'M.has("meta/distMax")',
-                "D_.cfgOffsets",
+                "rfd4p_policy::resolveSeqLayout(",
+                "rfd4p_policy::resolvePairDistLayout(",
                 "rfd4p_policy::validSeqSpans(D_.seqDim, caOff, latOff, latent)",
                 "rfd4p_policy::validDistSpan(D_.pairDim, distOff, distDim, distMin, distMax)",
+                "if (pairF && distOff >= 0 && distDim > 0)",
                 "if (needCond1) requireLen(\"g/cond1\"",
                 "const double t = m.ts[(size_t)st]",
-                "rfd4p_policy::computeTsrCoefs(m.mode, t, m.tsrK, m.tsrSigma)",
+                "rfd4p_policy::computeSimStepCoefs(",
+                "a.alphaX = (float)sc.alphaX;",
+                "a.alphaV = (float)sc.alphaV;",
+                "a.sigmaEps = (float)sc.sigmaEps;",
                 'M.meta(std::string("meta/samp") + tag + "Param", cfgParam)',
                 "a.param = (uint)m.outputParam;",
             ],
@@ -131,11 +143,12 @@ def _read(rel: str) -> str:
         (
             "rfd4p/rfd4p.metal",
             [
-                "if (a.dim == 2u)",
-                "const float v = a.param != 0u ? (raw - x) / (1.f - a.t + 1e-5f) : raw;",
-                "if (a.mode == 1u || (a.mode == 2u && !a.stochastic))",
-                "else if (a.mode == 0u && !a.stochastic)",
-                "max(1.f - a.t, 1e-12f)",
+                "if (r >= a.rows || a.dim < 3u) return;",
+                "const float v = a.param != 0u ? (raw - x) / a.oneMinusTEps : raw;",
+                "a.x1[t] = live != 0.f ? (a.param != 0u ? raw : x + a.oneMinusT * v) : 0.f;",
+                "const float vTerm = a.alphaV != 0.f ? a.alphaV * v : 0.f;",
+                "const float epsTerm = (a.eps && a.sigmaEps != 0.f) ? a.sigmaEps * a.eps[t] : 0.f;",
+                "a.x[t] = live != 0.f ? (a.alphaX * x + vTerm + epsTerm) : 0.f;",
             ],
         ),
         # EF2: 21-pass default, small-model lmDropout=0, .cif output
@@ -203,6 +216,7 @@ def _read(rel: str) -> str:
         # AF2: BUG-01, BUG-07, BUG-09
         ("af2/af2.metal", ["float mc = (!a.asym || a.asym[i] == a.asym[j]) ? 1.f : 0.f;"]),
         ("af2/templates.mm", ['Ii("asym_id")']),
+        ("af2/score_policy.h", ["if (seqMask[(size_t)j] <= 0.f) continue;"]),
         (
             "af2/main.mm",
             [
@@ -321,6 +335,7 @@ HOST_HARNESS_SRC = r"""
 #include <string>
 #include <vector>
 
+#include "af2/score_policy.h"
 #include "af3/cyclic_policy.h"
 #include "ef2/walks.inc"
 #include "ef2/small_walk.h"
@@ -418,11 +433,25 @@ static void test_rfd4p() {
   float x = 0.25f, raw = 1.75f, t = 0.4f, dt = 0.1f;
   float v = (raw - x) / (1.f - t + 1e-5f);
   assert(approx(x + (1.f - t) * v, raw, 1e-4));
-  // sc ODE tail uses v * dt (not vf_tsr with r=1.5)
-  float scOdeDelta = v * dt;
-  assert(approx(scOdeDelta, v * dt, 1e-7));
 
-  // Finding 3: config.json feats_seq / feats_pair_repr offset resolution (reordered & omitted dist feature)
+  // v2 Finding 2: sc ODE tail (t > tLimOde) uses stock 1.5 endpoint score scale, not plain v * dt
+  {
+    const auto scTail = rfd4p_policy::computeSimStepCoefs(
+        /*mode=*/2, /*stochastic=*/false, /*t=*/0.95, /*dt=*/0.125,
+        /*gt=*/0.0, /*scn=*/1.0, /*tsrK=*/1.0, /*tsrSigma=*/1.0);
+    const float xNextZero = (float)scTail.alphaX * 0.0f + (float)scTail.alphaV * 2.0f;
+    assert(approx(xNextZero, 0.375, 1e-6));
+    assert(scTail.sigmaEps == 0.0);
+    const double expectedNonZero = 1.0 + (1.0 * (-0.5 / 0.95) + 1.5 * 2.0) * 0.125;
+    const float xNextNonZero = (float)scTail.alphaX * 1.0f + (float)scTail.alphaV * 2.0f;
+    assert(approx(xNextNonZero, expectedNonZero, 1e-6));
+    // Pure vf mode still uses plain v * dt
+    const auto vfStep = rfd4p_policy::computeSimStepCoefs(1, false, 0.95, 0.125, 0.0, 1.0, 1.0, 1.0);
+    assert(approx(vfStep.alphaX * 0.0 + vfStep.alphaV * 2.0, 0.25, 1e-7));
+  }
+
+  // Finding 3 + v2 Findings 5 & 7: config.json feats_seq / feats_pair_repr offset resolution,
+  // omitted pair distance feature disabling updates despite default meta/distDim=30, and duplicate moving-feature rejection
   {
     auto off = rfd4p_policy::resolveConfigOffsets(
         {"token_type", "xt_local_latents", "xt_bb_ca"}, true,
@@ -432,11 +461,41 @@ static void test_rfd4p() {
     assert(off.pairError.empty() && off.hasDistFeat && off.distOff == 65 && off.distDim == 12);
     assert(approx(off.distMin, 0.2) && approx(off.distMax, 2.5));
 
-    auto noDist = rfd4p_policy::resolveConfigOffsets(
+    // v2 Finding 5: feats_pair_repr without xt_bb_ca_pair_dists disables dist updates even when meta/distDim=30
+    auto noDistBondLen = rfd4p_policy::resolveConfigOffsets(
         {"xt_bb_ca", "xt_local_latents"}, true,
-        {"bond_mask", "bond_order"}, true, 32, 64, 30, 0.1, 3.0);
-    assert(noDist.seqError.empty() && noDist.caOff == 0 && noDist.latOff == 3);
-    assert(noDist.pairError.empty() && !noDist.hasDistFeat && noDist.distDim == 0);
+        {"token_bond_path_length"}, true, 32, 64, 30, 0.1, 3.0);
+    assert(noDistBondLen.seqError.empty() && !noDistBondLen.hasDistFeat && noDistBondLen.distOff == -1 && noDistBondLen.distDim == 0);
+    auto pairLayBondLen = rfd4p_policy::resolvePairDistLayout(
+        noDistBondLen, /*cfgHasDistDim=*/true, /*cfgDistDim=*/30,
+        /*hasMetaDistOff=*/false, 0, /*hasMetaDistDim=*/true, /*metaDistDim=*/30);
+    assert(pairLayBondLen.error.empty() && pairLayBondLen.distOff == -1 && pairLayBondLen.distDim == 0);
+    assert(rfd4p_policy::validDistSpan(64, pairLayBondLen.distOff, pairLayBondLen.distDim, 0.1f, 3.0f));
+
+    // 1-column ["bond_mask"] with default meta/distDim=30 must be accepted and disabled
+    auto noDistBondMask = rfd4p_policy::resolveConfigOffsets(
+        {"xt_bb_ca", "xt_local_latents"}, true,
+        {"bond_mask"}, true, 32, 64, 30, 0.1, 3.0);
+    auto pairLayBondMask = rfd4p_policy::resolvePairDistLayout(
+        noDistBondMask, true, 30, true, 0, true, 30);
+    assert(pairLayBondMask.error.empty() && pairLayBondMask.distOff == -1 && pairLayBondMask.distDim == 0);
+    assert(rfd4p_policy::validDistSpan(/*pairDim=*/1, pairLayBondMask.distOff, pairLayBondMask.distDim, 0.1f, 3.0f));
+
+    // v2 Finding 7: duplicate moving features in feats_seq / feats_pair_repr must be rejected even with meta overrides
+    auto dupCa = rfd4p_policy::resolveConfigOffsets(
+        {"xt_bb_ca", "xt_local_latents", "xt_bb_ca"}, true, {}, false, 32, 64, 30, 0.1, 3.0);
+    assert(dupCa.dupSeq && !dupCa.seqError.empty());
+    assert(!rfd4p_policy::resolveSeqLayout(dupCa, true, 0, true, 3).error.empty());
+
+    auto dupLat = rfd4p_policy::resolveConfigOffsets(
+        {"xt_bb_ca", "xt_local_latents", "token_type", "xt_local_latents"}, true, {}, false, 32, 64, 30, 0.1, 3.0);
+    assert(dupLat.dupSeq && !dupLat.seqError.empty());
+    assert(!rfd4p_policy::resolveSeqLayout(dupLat, true, 0, true, 3).error.empty());
+
+    auto dupDist = rfd4p_policy::resolveConfigOffsets(
+        {}, false, {"xt_bb_ca_pair_dists", "bond_mask", "xt_bb_ca_pair_dists"}, true, 32, 64, 30, 0.1, 3.0);
+    assert(dupDist.dupPair && !dupDist.pairError.empty());
+    assert(!rfd4p_policy::resolvePairDistLayout(dupDist, true, 30, true, 0, true, 30).error.empty());
 
     auto badSeq = rfd4p_policy::resolveConfigOffsets(
         {"unknown_feat", "xt_bb_ca", "xt_local_latents"}, true, {}, false, 32, 64, 30, 0.1, 3.0);
@@ -447,32 +506,71 @@ static void test_rfd4p() {
     assert(!badPair.pairError.empty());
   }
 
-  // Finding 4: vf_tsr log schedule p=10, 20 steps, no tail produces finite coefs and steps at step 16+
+  // Finding 4 + v2 Findings 3 & 4: double-precision host linear update coefficients eliminate float(t) truncation
+  // drift at p=10 step 16 (0.532057 vs old 316.965) and guard t==1, dt==0, gt==NaN at p=20.
   {
-    auto ts = rfd4p::scheduleTsrSafe("log", 10.0, 0, 1, 20);
-    assert(ts.size() == 21);
-    assert((float)ts[16] == 1.0f);  // confirms old (float)t truncation hit 1.0f at step 16
+    rfd4p::ModalityCfg cfg10 = rfd4p::defaultSampler().m[0];
+    cfg10.schedule = {"log", 10.0, 0, 1};
+    auto sch10 = rfd4p::buildSchedule(cfg10, 20);
+    assert(sch10.ts.size() == 21 && (float)sch10.ts[16] == 1.0f);
     for (int st = 0; st < 20; ++st) {
-      const double td = ts[(size_t)st];
-      const double dtD = ts[(size_t)st + 1] - td;
-      const auto tsr = rfd4p_policy::computeTsrCoefs(/*mode=*/0, td, /*tsrK=*/16.0, /*tsrSigma=*/3.0);
-      assert(std::isfinite(tsr.r) && std::isfinite(tsr.oneMinusR) && std::isfinite(tsr.vsCoef));
-      const float vs = 0.5f * (float)tsr.vsCoef + (float)tsr.r * 1.25f;
-      const float odeDelta = vs * (float)dtD;
-      assert(std::isfinite(odeDelta));
-      // Stochastic path near t->1 also guarded by max(1 - t, 1e-12)
-      const float score = ((float)td * 1.25f - 0.5f) / std::max(1.f - (float)td, 1e-12f);
-      assert(std::isfinite(score));
+      const double td = sch10.ts[(size_t)st];
+      const double dtD = sch10.ts[(size_t)st + 1] - td;
+      const double gtD = sch10.gt[(size_t)st];
+      const auto odeC = rfd4p_policy::computeSimStepCoefs(0, false, td, dtD, gtD, cfg10.step.scScaleNoise,
+                                                          cfg10.step.tsrK, cfg10.step.tsrSigma);
+      const auto sdeC = rfd4p_policy::computeSimStepCoefs(0, true, td, dtD, gtD, cfg10.step.scScaleNoise,
+                                                          cfg10.step.tsrK, cfg10.step.tsrSigma);
+      assert(std::isfinite(odeC.alphaX) && std::isfinite(odeC.alphaV) && odeC.sigmaEps == 0.0);
+      assert(std::isfinite(sdeC.alphaX) && std::isfinite(sdeC.alphaV) && std::isfinite(sdeC.sigmaEps));
     }
-    const auto lim = rfd4p_policy::computeTsrCoefs(0, 1.0 - 1e-13, 16.0, 3.0);
-    assert(approx(lim.r, 16.0) && approx(lim.oneMinusR, -15.0) && std::isfinite(lim.vsCoef));
-    const auto atOne = rfd4p_policy::computeTsrCoefs(0, 1.0, 4.0, 12.0);
-    assert(approx(atOne.r, 4.0) && approx(atOne.oneMinusR, -3.0) && approx(atOne.vsCoef, -3.0));
+    // Exact p=10 step 16 stochastic counterexample: x=0.5, v=1.25, eps=0 -> ~0.532057 (not 316.965)
+    {
+      const double td = sch10.ts[16], dtD = sch10.ts[17] - td, gtD = sch10.gt[16];
+      const auto sde16 = rfd4p_policy::computeSimStepCoefs(0, true, td, dtD, gtD, 1.0, 16.0, 3.0);
+      const float xNext = (float)sde16.alphaX * 0.5f + (float)sde16.alphaV * 1.25f;
+      // Exact double reference: x + (vs + gt * r * (t*v - x)/(1-t)) * dt
+      const auto tsr16 = rfd4p_policy::computeTsrCoefs(0, td, 16.0, 3.0);
+      const double scoreRef = (td * 1.25 - 0.5) / (1.0 - td);
+      const double vsRef = 0.5 * tsr16.vsCoef + tsr16.r * 1.25;
+      const double refNext = 0.5 + (vsRef + gtD * tsr16.r * scoreRef) * dtD;
+      assert(approx(refNext, 0.532057, 1e-4));
+      assert(approx(xNext, refNext, 1e-5));
+    }
+
+    // v2 Finding 4: p=20 produces t==1, dt==0, gt==NaN in cpp/rfd4p/src/schedule.h; steps must never yield NaN
+    rfd4p::ModalityCfg cfg20 = rfd4p::defaultSampler().m[0];
+    cfg20.schedule = {"log", 20.0, 0, 1};
+    auto sch20 = rfd4p::buildSchedule(cfg20, 20);
+    assert(sch20.ts[16] == 1.0 && sch20.ts[17] - sch20.ts[16] == 0.0 && std::isnan(sch20.gt[16]));
+    for (int st = 0; st < 20; ++st) {
+      const double td = sch20.ts[(size_t)st];
+      const double dtD = sch20.ts[(size_t)st + 1] - td;
+      const double gtD = sch20.gt[(size_t)st];  // raw NaN at st >= 16!
+      for (bool stochFlag : {false, true}) {
+        const auto c = rfd4p_policy::computeSimStepCoefs(0, stochFlag, td, dtD, gtD, 1.0, 16.0, 3.0);
+        assert(std::isfinite(c.alphaX) && std::isfinite(c.alphaV) && std::isfinite(c.sigmaEps));
+        const float xNext = (float)c.alphaX * 0.5f + (float)c.alphaV * 1.25f + (float)c.sigmaEps * 0.7f;
+        assert(std::isfinite(xNext));
+        if (st >= 16) {
+          assert(c.alphaX == 1.0 && c.alphaV == 0.0 && c.sigmaEps == 0.0);
+        }
+      }
+    }
+    // sc mode endpoint guards: dt==0 with gt==NaN -> exact no-op; 1-t <= 1e-12 with dt>0 -> pure finite drift
+    const auto scNoop = rfd4p_policy::computeSimStepCoefs(2, true, 1.0, 0.0, NAN, 1.0, 1.0, 1.0);
+    assert(scNoop.alphaX == 1.0 && scNoop.alphaV == 0.0 && scNoop.sigmaEps == 0.0);
+    const auto scEnd = rfd4p_policy::computeSimStepCoefs(2, true, 1.0 - 1e-13, 1e-13, 1.0, 1.0, 1.0, 1.0);
+    assert(scEnd.alphaX == 1.0 && approx(scEnd.alphaV, 1e-13, 1e-20) && scEnd.sigmaEps == 0.0);
   }
 
-  // Finding 8: SwiGLU weight cross-check rejects swish_linear rows != 2 * linear_out cols
+  // Finding 8 + v2 Finding 8: SwiGLU weight cross-check rejects non-matrix shapes (e.g. 3D [6,4,2]) and dim mismatches
   {
-    assert(rfd4p_policy::validateSwigluDims(2 * 1024, 768, 768, 1024, 768));
+    assert(rfd4p_policy::validateSwigluShapes({2 * 1024, 768}, {768, 1024}, 768));
+    assert(rfd4p_policy::validateSwigluShapes({6, 4}, {4, 3}, 4));
+    assert(!rfd4p_policy::validateSwigluShapes({6, 4, 2}, {4, 3}, 4));   // 3D swish_linear rejected
+    assert(!rfd4p_policy::validateSwigluShapes({6, 4}, {4, 3, 1}, 4));   // 3D linear_out rejected
+    assert(!rfd4p_policy::validateSwigluShapes({6}, {4, 3}, 4));         // 1D swish_linear rejected
     assert(!rfd4p_policy::validateSwigluDims(2 * 1024, 768, 768, 512, 768));
     assert(!rfd4p_policy::validateSwigluDims(2047, 768, 768, 1024, 768));
     assert(!rfd4p_policy::validateSwigluDims(2 * 1024, 512, 768, 1024, 768));
@@ -480,7 +578,7 @@ static void test_rfd4p() {
     assert(!rfd4p_policy::validateSwigluDims(0, 768, 768, 0, 768));
   }
 
-  // Finding 9: overflow-safe seq/dist span validation, overlap rejection, and distDim == 2 binning
+  // Finding 9 + v2 Finding 6: overflow-safe seq/dist span validation, overlap rejection, and distDim < 3 rejection
   {
     assert(rfd4p_policy::validSeqSpans(35, 0, 3, 32));
     assert(rfd4p_policy::validSeqSpans(35, 32, 0, 32));
@@ -490,14 +588,18 @@ static void test_rfd4p() {
     assert(!rfd4p_policy::validSeqSpans(64, 0, INT_MAX, 32));    // int overflow in latOff + latent
     assert(!rfd4p_policy::validSeqSpans(64, -1, 3, 32));
 
+    assert(rfd4p_policy::validDistSpan(64, -1, 0, 0.1f, 3.0f));  // disabled dist feature
     assert(rfd4p_policy::validDistSpan(64, 0, 0, 0.1f, 3.0f));   // disabled dist feature
     assert(!rfd4p_policy::validDistSpan(64, 0, 1, 0.1f, 3.0f));  // invalid distDim == 1
-    assert(rfd4p_policy::validDistSpan(64, 0, 2, 0.5f, 3.0f));   // valid distDim == 2
+    assert(!rfd4p_policy::validDistSpan(64, 0, 2, 0.5f, 3.0f));  // invalid distDim == 2 (producer 0/0 mismatch)
+    assert(rfd4p_policy::validDistSpan(64, 0, 3, 0.5f, 3.0f));   // valid distDim == 3
     assert(!rfd4p_policy::validDistSpan(64, INT_MAX, 30, 0.1f, 3.0f));  // int overflow
     assert(!rfd4p_policy::validDistSpan(64, 0, 30, 3.0f, 0.1f));        // dmax < dmin
-    assert(rfd4p_policy::pairDistBin(0.2f, 2u, 0.5f, 3.0f) == 0u);
-    assert(rfd4p_policy::pairDistBin(0.5f, 2u, 0.5f, 3.0f) == 0u);
-    assert(rfd4p_policy::pairDistBin(0.6f, 2u, 0.5f, 3.0f) == 1u);
+    assert(rfd4p_policy::pairDistBin(0.2f, 3u, 0.5f, 3.0f) == 0u);
+    assert(rfd4p_policy::pairDistBin(0.5f, 3u, 0.5f, 3.0f) == 0u);
+    assert(rfd4p_policy::pairDistBin(1.5f, 3u, 0.5f, 3.0f) == 1u);
+    assert(rfd4p_policy::pairDistBin(3.0f, 3u, 0.5f, 3.0f) == 1u);
+    assert(rfd4p_policy::pairDistBin(3.5f, 3u, 0.5f, 3.0f) == 2u);
     assert(rfd4p_policy::pairDistBin(0.05f, 30u, 0.1f, 3.0f) == 0u);
     assert(rfd4p_policy::pairDistBin(5.0f, 30u, 0.1f, 3.0f) == 29u);
   }
@@ -658,16 +760,24 @@ static void test_af2() {
   assert(lay.nc() == 2);
   assert(lay.of[4] == -1);
 
-  // Finding 1 counterexample: seq_mask = [1, 0] emits only the unmasked residue and anchors chain IDs on live residues
+  // Finding 1 + v2 Finding 1: masked columns with NaN must be skipped before reading tm[i*L+j],
+  // and seq_mask = [1, 0] anchors live chain IDs via af2_policy::firstLiveAsymOf
   std::vector<int> asym2 = {2, 1};
   std::vector<float> mask2 = {1.f, 0.f};
-  bool foundLive = false;
-  int firstLive = 0;
-  for (size_t i = 0; i < asym2.size(); ++i) {
-    if (mask2[i] <= 0.f) continue;
-    if (!foundLive || asym2[i] < firstLive) { firstLive = asym2[i]; foundLive = true; }
-  }
-  assert(foundLive && firstLive == 2);
+  assert(af2_policy::firstLiveAsymOf(asym2, mask2) == 2);
+  const float tmNan[4] = {0.8f, NAN, 0.0f, 0.0f};
+  const double ptmVal = af2_policy::tmScore(tmNan, 2, asym2, mask2, /*interface=*/false);
+  assert(std::isfinite(ptmVal) && approx(ptmVal, 0.8, 1e-6));
+  // Interface TM with a masked NaN column on another chain must ignore the masked column
+  std::vector<int> asym3 = {1, 2, 2};
+  std::vector<float> mask3 = {1.f, 1.f, 0.f};
+  const float tmIface[9] = {
+      0.9f, 0.7f, NAN,
+      0.6f, 0.9f, NAN,
+      NAN,  NAN,  NAN,
+  };
+  const double iptmVal = af2_policy::tmScore(tmIface, 3, asym3, mask3, /*interface=*/true);
+  assert(std::isfinite(iptmVal) && approx(iptmVal, 0.7, 1e-6));
   std::vector<int> emittedRes;
   for (int i = 0; i < 2; ++i) {
     if (mask2[(size_t)i] <= 0.f) continue;

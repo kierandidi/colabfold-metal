@@ -1,7 +1,8 @@
 // Pure host-side RFD4P configuration, span validation, and schedule helpers.
-// Shared between weights.mm, sampler.mm, and host regression harnesses.
+// Shared between weights.mm, sampler.mm, ops.mm, and host regression harnesses.
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -55,11 +56,13 @@ inline int pairFeatureDim(const std::string& f, int seqSepDim, int distDim) {
 
 struct ConfigOffsets {
   bool hasFeatsSeq = false;
+  bool dupSeq = false;
   int caOff = 0;
   int latOff = 3;
   std::string seqError;
 
   bool hasFeatsPair = false;
+  bool dupPair = false;
   bool hasDistFeat = true;
   int distOff = 0;
   int distDim = 30;
@@ -80,46 +83,138 @@ inline ConfigOffsets resolveConfigOffsets(const std::vector<std::string>& featsS
   if (hasFeatsSeq) {
     o.caOff = -1;
     o.latOff = -1;
-    int off = 0;
+    int caCount = 0, latCount = 0;
     for (const std::string& f : featsSeq) {
-      if (f == "xt_bb_ca" && o.caOff < 0) o.caOff = off;
-      if (f == "xt_local_latents" && o.latOff < 0) o.latOff = off;
-      const int d = seqFeatureDim(f, latent);
-      if (d < 0) {
-        if (o.caOff < 0 || o.latOff < 0) {
+      if (f == "xt_bb_ca") ++caCount;
+      if (f == "xt_local_latents") ++latCount;
+    }
+    if (caCount > 1) {
+      o.dupSeq = true;
+      o.seqError = "duplicate moving sequence feature 'xt_bb_ca'";
+    } else if (latCount > 1) {
+      o.dupSeq = true;
+      o.seqError = "duplicate moving sequence feature 'xt_local_latents'";
+    } else if (caCount == 0 || latCount == 0) {
+      o.seqError = "feats_seq is missing xt_bb_ca or xt_local_latents";
+    } else {
+      int off = 0;
+      for (const std::string& f : featsSeq) {
+        if (f == "xt_bb_ca") o.caOff = off;
+        if (f == "xt_local_latents") o.latOff = off;
+        if (o.caOff >= 0 && o.latOff >= 0) break;
+        const int d = seqFeatureDim(f, latent);
+        if (d < 0) {
           o.seqError = "unknown sequence feature '" + f + "' before xt_bb_ca/xt_local_latents";
           break;
         }
-        break;
+        off += d;
       }
-      off += d;
     }
-    if (o.seqError.empty() && (o.caOff < 0 || o.latOff < 0))
-      o.seqError = "feats_seq is missing xt_bb_ca or xt_local_latents";
   }
   if (hasFeatsPair) {
     o.hasDistFeat = false;
     o.distOff = -1;
-    int off = 0;
+    int distCount = 0;
     for (const std::string& f : featsPair) {
-      if (f == "xt_bb_ca_pair_dists" || f == "ca_coors_nm_pair_dists") {
-        o.hasDistFeat = true;
-        o.distOff = off;
-        break;
-      }
-      const int d = pairFeatureDim(f, seqSepDim, distDim);
-      if (d < 0) {
-        o.pairError = "unknown pair feature '" + f + "' before xt_bb_ca_pair_dists";
-        break;
-      }
-      off += d;
+      if (f == "xt_bb_ca_pair_dists" || f == "ca_coors_nm_pair_dists") ++distCount;
     }
-    if (!o.hasDistFeat && o.pairError.empty()) {
-      o.distOff = 0;
+    if (distCount > 1) {
+      o.dupPair = true;
+      o.pairError = "duplicate moving pair feature 'xt_bb_ca_pair_dists'";
       o.distDim = 0;
+    } else if (distCount == 0) {
+      o.hasDistFeat = false;
+      o.distOff = -1;
+      o.distDim = 0;
+    } else {
+      int off = 0;
+      for (const std::string& f : featsPair) {
+        if (f == "xt_bb_ca_pair_dists" || f == "ca_coors_nm_pair_dists") {
+          o.hasDistFeat = true;
+          o.distOff = off;
+          break;
+        }
+        const int d = pairFeatureDim(f, seqSepDim, distDim);
+        if (d < 0) {
+          o.pairError = "unknown pair feature '" + f + "' before xt_bb_ca_pair_dists";
+          break;
+        }
+        off += d;
+      }
     }
   }
   return o;
+}
+
+struct SeqLayout {
+  int caOff = 0;
+  int latOff = 3;
+  std::string error;
+};
+
+inline SeqLayout resolveSeqLayout(const ConfigOffsets& cfg,
+                                  bool hasMetaCaOff, int metaCaOff,
+                                  bool hasMetaLatOff, int metaLatOff) {
+  SeqLayout out{};
+  if (cfg.hasFeatsSeq && cfg.dupSeq) {
+    out.error = cfg.seqError;
+    return out;
+  }
+  if (hasMetaCaOff) {
+    out.caOff = metaCaOff;
+  } else if (cfg.hasFeatsSeq) {
+    if (!cfg.seqError.empty()) {
+      out.error = cfg.seqError;
+      return out;
+    }
+    out.caOff = cfg.caOff;
+  }
+  if (hasMetaLatOff) {
+    out.latOff = metaLatOff;
+  } else if (cfg.hasFeatsSeq) {
+    if (!cfg.seqError.empty()) {
+      out.error = cfg.seqError;
+      return out;
+    }
+    out.latOff = cfg.latOff;
+  }
+  return out;
+}
+
+struct PairDistLayout {
+  int distOff = -1;
+  int distDim = 0;
+  std::string error;
+};
+
+// When config.json explicitly provides feats_pair_repr without xt_bb_ca_pair_dists,
+// disable dynamic pair distance updates (distOff = -1, distDim = 0) even if the input
+// blob carries a default meta/distDim = 30.
+inline PairDistLayout resolvePairDistLayout(const ConfigOffsets& cfg, bool cfgHasDistDim, int cfgDistDim,
+                                            bool hasMetaDistOff, int metaDistOff,
+                                            bool hasMetaDistDim, int metaDistDim) {
+  PairDistLayout out{};
+  if (cfg.hasFeatsPair) {
+    if (cfg.dupPair) {
+      out.error = cfg.pairError;
+      return out;
+    }
+    if (!cfg.hasDistFeat) {
+      out.distOff = -1;
+      out.distDim = 0;
+      return out;
+    }
+    if (!hasMetaDistOff && !cfg.pairError.empty()) {
+      out.error = cfg.pairError;
+      return out;
+    }
+    out.distOff = hasMetaDistOff ? metaDistOff : cfg.distOff;
+    out.distDim = hasMetaDistDim ? metaDistDim : cfg.distDim;
+    return out;
+  }
+  out.distOff = hasMetaDistOff ? metaDistOff : 0;
+  out.distDim = hasMetaDistDim ? metaDistDim : (cfgHasDistDim ? cfgDistDim : 30);
+  return out;
 }
 
 inline bool validSeqSpans(int seqDim, int caOff, int latOff, int latent) {
@@ -136,9 +231,11 @@ inline bool validSeqSpans(int seqDim, int caOff, int latOff, int latent) {
   return true;
 }
 
+// distDim == 0 disables dynamic pair distance updates. When enabled, stock/producer
+// limits[k] = dmin + (dmax - dmin) * k / (distDim - 2) requires distDim >= 3.
 inline bool validDistSpan(int pairDim, int distOff, int distDim, float distMin, float distMax) {
   if (distDim == 0) return true;
-  if (pairDim <= 0 || distDim < 2 || distOff < 0) return false;
+  if (pairDim <= 0 || distDim < 3 || distOff < 0) return false;
   if (!std::isfinite(distMin) || !std::isfinite(distMax) || distMax < distMin) return false;
   const size_t pDim = (size_t)pairDim;
   const size_t d0 = (size_t)distOff;
@@ -148,14 +245,11 @@ inline bool validDistSpan(int pairDim, int distOff, int distDim, float distMin, 
 }
 
 inline uint32_t pairDistBin(float d, uint32_t dim, float dmin, float dmax) {
-  const uint32_t limits = dim > 0u ? dim - 1u : 0u;
+  if (dim < 3u) return 0u;
+  const uint32_t limits = dim - 1u;
+  const float step = (dmax - dmin) / (float)(dim - 2u);
   uint32_t bin = 0u;
-  if (dim == 2u) {
-    bin = dmin < d ? 1u : 0u;
-  } else if (dim > 2u) {
-    const float step = (dmax - dmin) / (float)(dim - 2u);
-    while (bin < limits && dmin + step * (float)bin < d) bin += 1u;
-  }
+  while (bin < limits && dmin + step * (float)bin < d) bin += 1u;
   return bin;
 }
 
@@ -188,9 +282,70 @@ inline TsrStepCoefs computeTsrCoefs(int mode, double t, double tsrK, double tsrS
   return {r, oneMinusR, t != 0.0 ? oneMinusR / t : 0.0};
 }
 
+struct SimStepCoefs {
+  double alphaX = 1.0;
+  double alphaV = 0.0;
+  double sigmaEps = 0.0;
+};
+
+// Precompute linear Euler(-Maruyama) update coefficients in double precision:
+//   x_next = alphaX * x + alphaV * v + sigmaEps * eps
+// mode: 0 = vf_tsr, 1 = vf, 2 = sc.
+// Short-circuits dt <= 0 to an exact no-op, preserves the 1.5 endpoint score scale on the
+// sc ODE tail, avoids float32 truncation of (1 - t) near t -> 1, and guards 1 - t <= 1e-12
+// or non-finite gt to clean finite endpoint drift.
+inline SimStepCoefs computeSimStepCoefs(int mode, bool stochastic, double t, double dt,
+                                        double gt, double scn, double tsrK, double tsrSigma) {
+  if (!std::isfinite(t) || !std::isfinite(dt) || dt <= 0.0) return {1.0, 0.0, 0.0};
+  if (mode == 0 && t == 0.0) return {1.0, 0.0, 0.0};
+  if (mode == 1) return {1.0, dt, 0.0};
+
+  const double oneMinusT = 1.0 - t;
+  const bool validNoise = std::isfinite(gt) && gt >= 0.0 && std::isfinite(scn) && scn >= 0.0;
+
+  if (mode == 2) {
+    if (!stochastic) {
+      // sc ODE tail (t > tLimOde or t < tLimOdeBelow): stock endpoint score scale r = 1.5
+      const double vsCoef = t != 0.0 ? -0.5 / t : 0.0;
+      return {1.0 + vsCoef * dt, 1.5 * dt, 0.0};
+    }
+    if (oneMinusT <= 1e-12 || !validNoise) return {1.0, dt, 0.0};
+    const double gtScale = (gt * dt) / oneMinusT;
+    const double alphaX = 1.0 - gtScale;
+    const double alphaV = dt + t * gtScale;
+    const double sigmaEps = std::sqrt(2.0 * gt * scn * dt);
+    if (!std::isfinite(alphaX) || !std::isfinite(alphaV) || !std::isfinite(sigmaEps))
+      return {1.0, dt, 0.0};
+    return {alphaX, alphaV, sigmaEps};
+  }
+
+  // mode == 0 (vf_tsr)
+  const TsrStepCoefs tsr = computeTsrCoefs(0, t, tsrK, tsrSigma);
+  const double odeAlphaX = 1.0 + tsr.vsCoef * dt;
+  const double odeAlphaV = tsr.r * dt;
+  if (!stochastic || oneMinusT <= 1e-12 || !validNoise) return {odeAlphaX, odeAlphaV, 0.0};
+  const double gtScale = (gt * dt) / oneMinusT;
+  const double alphaX = odeAlphaX - tsr.r * gtScale;
+  const double alphaV = tsr.r * (dt + t * gtScale);
+  const double sigmaEps = std::sqrt(2.0 * gt * scn * dt);
+  if (!std::isfinite(alphaX) || !std::isfinite(alphaV) || !std::isfinite(sigmaEps))
+    return {odeAlphaX, odeAlphaV, 0.0};
+  return {alphaX, alphaV, sigmaEps};
+}
+
+inline bool validateSwigluShapes(const std::vector<int64_t>& swShape,
+                                 const std::vector<int64_t>& loShape,
+                                 int expectedDim) {
+  if (swShape.size() != 2u || loShape.size() != 2u) return false;
+  if (expectedDim <= 0) return false;
+  const int64_t swRows = swShape[0], swCols = swShape[1];
+  const int64_t loRows = loShape[0], loCols = loShape[1];
+  if (swRows <= 0 || (swRows & 1) != 0 || loCols <= 0) return false;
+  return swRows == 2 * loCols && swCols == (int64_t)expectedDim && loRows == (int64_t)expectedDim;
+}
+
 inline bool validateSwigluDims(int swRows, int swCols, int loRows, int loCols, int expectedDim) {
-  if (expectedDim <= 0 || swRows <= 0 || (swRows & 1) != 0 || loCols <= 0) return false;
-  return swRows == 2 * loCols && swCols == expectedDim && loRows == expectedDim;
+  return validateSwigluShapes({swRows, swCols}, {loRows, loCols}, expectedDim);
 }
 
 }  // namespace rfd4p_policy

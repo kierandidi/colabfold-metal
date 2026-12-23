@@ -5,6 +5,7 @@
 //   [--raw-confidences] [--use-dropout [--seed=N]] [--relax]
 //   cf-af2 --relax-pdb=<in.pdb> --out=<out.pdb>    (AlphaFold 2's amber relax alone, on any predicted PDB: relax.mm)
 #include "af2.h"
+#include "score_policy.h"
 #include "af2_weights.h"
 #include "host.h"
 #include "weights_dir.h"   // --weights=, and its old names rewritten
@@ -106,29 +107,11 @@ double meanPlddtOf(const std::vector<float>& plddt, const std::vector<float>& se
   return w > 0 ? sum / w : 0.0;
 }
 double tmScore(const float* tm, int L, const std::vector<int>& asym, const std::vector<float>& seqMask, bool interface) {
-  double best = 0;
-  for (int i = 0; i < L; ++i) {
-    if (seqMask[i] <= 0.f) continue;
-    double sum = 0, n = 0;
-    for (int j = 0; j < L; ++j) {
-      if (interface && asym[i] == asym[j]) continue;
-      double w = seqMask[j] > 0.f ? (double)seqMask[j] : 0.0;
-      sum += tm[(size_t)i * L + j] * w;
-      n += w;
-    }
-    if (n > 0) best = std::max(best, sum / (n + 1e-8));
-  }
-  return best;
+  return af2_policy::tmScore(tm, L, asym, seqMask, interface);
 }
 
 static int firstLiveAsymOf(const std::vector<int>& asym, const std::vector<float>& seqMask) {
-  bool found = false;
-  int best = 0;
-  for (size_t i = 0; i < asym.size(); ++i) {
-    if (i < seqMask.size() && seqMask[i] <= 0.f) continue;
-    if (!found || asym[i] < best) { best = asym[i]; found = true; }
-  }
-  return found ? best : (asym.empty() ? 0 : *std::min_element(asym.begin(), asym.end()));
+  return af2_policy::firstLiveAsymOf(asym, seqMask);
 }
 
 std::string pdbText(const std::vector<float>& pos, const std::vector<float>& plddt, int L, const std::vector<int>& aatype,
