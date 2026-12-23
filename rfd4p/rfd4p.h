@@ -76,6 +76,26 @@ struct Dims {
 };
 extern Dims D_;
 
+// Exact integer metadata readers shared across main.mm and sampler.mm: validate both the parsed
+// double and (when present) the raw model.idx decimal token so values like 1.00000000000000001 fail.
+inline int exactIntMetaRequired(const std::string& key) {
+  const double raw = M.meta(key);
+  int parsed = 0;
+  if (!rfd4p_policy::parseExactIntMeta(raw, parsed))
+    die("rfd4p: metadata %s must be a finite exact integer, got %g", key.c_str(), raw);
+  if (const std::string* rawTok = M.metaRawToken(key)) {
+    int parsedRaw = 0;
+    if (!rfd4p_policy::parseExactIntMetaString(*rawTok, parsedRaw) || parsedRaw != parsed)
+      die("rfd4p: metadata %s must be an exact integer token, got '%s'", key.c_str(), rawTok->c_str());
+  }
+  return parsed;
+}
+
+inline int exactIntMeta(const std::string& key, int fallback) {
+  if (!M.has(key)) return fallback;
+  return exactIntMetaRequired(key);
+}
+
 // ---------------------------------------------------------------- weights.mm
 // the checkpoint under "w/", every tensor float32 (float16 where `--f16` asks and a GEMM can take it)
 void loadWeights(const std::string& dir, const std::string& configPath = {});

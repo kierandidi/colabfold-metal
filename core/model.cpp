@@ -492,7 +492,10 @@ void Model::loadBundleWalk(const std::string& dir, const std::vector<std::string
     return targets.back();
   };
   for (const std::string& line : lines) {
-    std::istringstream in(line); char kind; std::string name; in >> kind >> name;
+    std::istringstream in(line); char kind = 0; std::string name;
+    const int hdr = parseRecordHeader(in, kind, name);
+    if (hdr == 0) continue;
+    if (hdr < 0) die("the weight walk: malformed line '%s'", line.c_str());
     if (kind == 'm') {
       std::string raw; double v = 0.0;
       if (!parseMetaValueFromStream(in, raw, v))
@@ -647,8 +650,10 @@ void Model::loadInput(const std::string& dir) {
   close(fd);
   std::string line;
   while (std::getline(idx, line)) {
-    std::istringstream ls(line); char kind; std::string name;
-    if (!(ls >> kind >> name)) continue;
+    std::istringstream ls(line); char kind = 0; std::string name;
+    const int hdr = parseRecordHeader(ls, kind, name);
+    if (hdr == 0) continue;
+    if (hdr < 0) die("%s/model.idx: malformed line '%s'", dir.c_str(), line.c_str());
     if (kind == 'm') {
       std::string raw; double v = 0.0;
       if (!parseMetaValueFromStream(ls, raw, v))

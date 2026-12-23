@@ -119,7 +119,6 @@ def _read(rel: str) -> str:
                 "rfd4p_policy::resolvePairDistLayout(",
                 "rfd4p_policy::pairDistLimits(distDim, distMin, distMax)",
                 "rfd4p_policy::validTsrParams(c.step.tsrK, c.step.tsrSigma)",
-                "rfd4p_policy::parseExactIntMeta(raw, parsed)",
                 "rfd4p_policy::validSeqSpans(D_.seqDim, caOff, latOff, latent)",
                 "rfd4p_policy::validDistSpan(D_.pairDim, distOff, distDim, distMin, distMax)",
                 "if (pairF && distOff >= 0 && distDim > 0 && distLimitsDev)",
@@ -127,8 +126,6 @@ def _read(rel: str) -> str:
                 "const double t = m.ts[(size_t)st]",
                 "rfd4p_policy::scaleTsrGt(",
                 "rfd4p_policy::validChiralSpan(",
-                "rfd4p_policy::parseExactIntMetaString(",
-                "M.metaRawToken(key)",
                 "rfd4p_policy::computeSimStepCoefs(",
                 "a.alphaX = (float)sc.alphaX;",
                 "a.alphaV = (float)sc.alphaV;",
@@ -148,6 +145,7 @@ def _read(rel: str) -> str:
             "core/model.h",
             [
                 "parseMetaDouble(",
+                "parseRecordHeader(",
                 "parseMetaValueFromStream(",
                 "metaRawToken(",
                 "std::map<std::string, std::string> metaRaw;",
@@ -156,9 +154,19 @@ def _read(rel: str) -> str:
         (
             "core/model.cpp",
             [
+                "parseRecordHeader(in, kind, name)",
+                "parseRecordHeader(ls, kind, name)",
                 "parseMetaValueFromStream(ls, raw, v)",
                 "metaRaw[name] = raw;",
                 "metaRaw.erase(n);",
+            ],
+        ),
+        (
+            "rfd4p/rfd4p.h",
+            [
+                "rfd4p_policy::parseExactIntMeta(raw, parsed)",
+                "rfd4p_policy::parseExactIntMetaString(",
+                "M.metaRawToken(key)",
             ],
         ),
         (
@@ -166,6 +174,8 @@ def _read(rel: str) -> str:
             [
                 '#include "spec_policy.h"',
                 "rfd4p_policy::validateJobSpecTsrParams(specText, exampleId)",
+                'exactIntMetaRequired("meta/n")',
+                'exactIntMeta("meta/nRecycle", 1)',
                 "if (D_.P > 0) check(\"z_init\", \"zInit\"",
                 "const int effCycles = D_.hasRecycle ? D_.nRecycle : 1;",
                 "if (D_.P > 0) loadZ(\"o/\" + zFrom);",
@@ -303,6 +313,9 @@ def test_stock_parity_static_markers(rel: str, required: list[str]) -> None:
     if rel == "rfd4p/main.mm":
         assert text.index("rfd4p_policy::validateJobSpecTsrParams(") < text.index("rfd4p::featurise::run("), (
             "validateJobSpecTsrParams must guard --job specs before rfd4p::featurise::run"
+        )
+        assert "(int)M.meta(" not in text, (
+            "rfd4p/main.mm must route integer metadata reads (meta/n, meta/nRecycle) through exactIntMeta*"
         )
 
 
@@ -734,6 +747,17 @@ static void test_rfd4p() {
         assert(!mt::parseMetaValueFromStream(bad3, rawTok, md));
         std::istringstream ok1("1.00000000000000001");
         assert(mt::parseMetaValueFromStream(ok1, rawTok, md) && rawTok == "1.00000000000000001");
+        // v8 Finding 2: reject multi-char kind ("mmeta/steps 1") and bare kind ("m")
+        char hdrKind = 0;
+        std::string hdrName;
+        std::istringstream blankLine("   \t ");
+        assert(mt::parseRecordHeader(blankLine, hdrKind, hdrName) == 0);
+        std::istringstream bareKind("m");
+        assert(mt::parseRecordHeader(bareKind, hdrKind, hdrName) == -1);
+        std::istringstream fusedKind("mmeta/steps 1");
+        assert(mt::parseRecordHeader(fusedKind, hdrKind, hdrName) == -1);
+        std::istringstream goodHdr("m meta/n 10");
+        assert(mt::parseRecordHeader(goodHdr, hdrKind, hdrName) == 1 && hdrKind == 'm' && hdrName == "meta/n");
       }
 
       int parsed = 99;
@@ -792,19 +816,35 @@ static void test_rfd4p() {
       assert(!rfd4p_policy::validateJobSpecTsrParams(badYaml).empty());
 
       for (const char* badScalar :
-           {"1e-3", "0e0", ".nan", ".NaN", ".inf", "+.inf", "-.inf", "-1e-3", "1e400", "abc", "\"0.001\"", "true"}) {
+           {"1e-3", "0e0", ".nan", ".NaN", ".inf", "+.inf", "-.inf", "-1e-3", "1e400", "abc", "\"0.001\"", "true", "null", "~"}) {
         const std::string yK =
             std::string("contig: \"50\"\nsampling:\n  bb_ca:\n    step:\n      tsr_k: ") + badScalar + "\n";
         const std::string errK = rfd4p_policy::validateJobSpecTsrParams(yK);
         assert(!errK.empty() && errK.find("plain numeric literal") != std::string::npos);
       }
       for (const char* badSigma :
-           {"1e-3", "0e0", ".nan", ".inf", "-.inf", "-1e-3", "1e400", "abc", "\"0.001\"", "false"}) {
+           {"1e-3", "0e0", ".nan", ".inf", "-.inf", "-1e-3", "1e400", "abc", "\"0.001\"", "false", "null", "~"}) {
         const std::string yS =
             std::string("contig: \"50\"\nsampling:\n  bb_ca:\n    step:\n      tsr_sigma: ") + badSigma + "\n";
         const std::string errS = rfd4p_policy::validateJobSpecTsrParams(yS);
         assert(!errS.empty() && errS.find("plain numeric literal") != std::string::npos);
       }
+      // v8 Finding 1: non-vf_tsr sampling_mode must still reject explicit invalid/null/string tsr_k/tsr_sigma
+      const std::string vfModeNanK =
+          "contig: \"50\"\n"
+          "sampling:\n"
+          "  bb_ca:\n"
+          "    step:\n"
+          "      sampling_mode: vf\n"
+          "      tsr_k: \".nan\"\n";
+      assert(!rfd4p_policy::validateJobSpecTsrParams(vfModeNanK).empty());
+      const std::string vfModeZeroK =
+          "{\"contig\":\"50\",\"sampling\":{\"bb_ca\":{\"step\":{\"sampling_mode\":\"vf\",\"tsr_k\":0}}}}";
+      assert(!rfd4p_policy::validateJobSpecTsrParams(vfModeZeroK).empty());
+      const std::string vfModeClean =
+          "{\"contig\":\"50\",\"sampling\":{\"bb_ca\":{\"step\":{\"sampling_mode\":\"vf\"}}}}";
+      assert(rfd4p_policy::validateJobSpecTsrParams(vfModeClean).empty());
+
       const std::string goodYamlPlain =
           "contig: \"50\"\n"
           "sampling:\n"
@@ -822,10 +862,6 @@ static void test_rfd4p() {
           "{\"contig\":\"50\",\"sampling\":{\"bb_ca\":{\"simulation_step_params\":"
           "{\"sampling_mode\":\"vf_tsr\",\"tsr_k\":16,\"tsr_sigma\":3}}}}";
       assert(rfd4p_policy::validateJobSpecTsrParams(goodJson).empty());
-
-      const std::string vfModeZeroK =
-          "{\"contig\":\"50\",\"sampling\":{\"bb_ca\":{\"step\":{\"sampling_mode\":\"vf\",\"tsr_k\":0}}}}";
-      assert(rfd4p_policy::validateJobSpecTsrParams(vfModeZeroK).empty());
     }
   }
 

@@ -24,6 +24,17 @@ inline bool parseMetaDouble(const std::string& raw, double& out) {
   return true;
 }
 
+// Parse the leading `<kind> <name>` header of a `model.idx` or weight-walk line.
+// Returns 0 for blank lines, 1 for a valid single-char kind token + name, and -1 for
+// malformed lines (e.g. multi-char kind "mmeta/steps" or bare "m" without a name).
+inline int parseRecordHeader(std::istream& ls, char& kind, std::string& name) {
+  std::string kindTok;
+  if (!(ls >> kindTok)) return 0;
+  if (kindTok.size() != 1u || !(ls >> name)) return -1;
+  kind = kindTok[0];
+  return 1;
+}
+
 // Parse the single value token of a `m <name> <val>` metadata line, rejecting missing or extra tokens.
 inline bool parseMetaValueFromStream(std::istream& ls, std::string& raw, double& out) {
   std::string extra;

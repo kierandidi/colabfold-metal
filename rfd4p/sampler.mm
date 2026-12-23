@@ -75,24 +75,6 @@ bool stochasticStep(double t, const Modality& m) {
   return rfd4p::isStochastic(t, c);
 }
 
-static int exactIntMetaRequired(const std::string& key) {
-  const double raw = M.meta(key);
-  int parsed = 0;
-  if (!rfd4p_policy::parseExactIntMeta(raw, parsed))
-    die("rfd4p: metadata %s must be a finite exact integer, got %g", key.c_str(), raw);
-  if (const std::string* rawTok = M.metaRawToken(key)) {
-    int parsedRaw = 0;
-    if (!rfd4p_policy::parseExactIntMetaString(*rawTok, parsedRaw) || parsedRaw != parsed)
-      die("rfd4p: metadata %s must be an exact integer token, got '%s'", key.c_str(), rawTok->c_str());
-  }
-  return parsed;
-}
-
-static int exactIntMeta(const std::string& key, int fallback) {
-  if (!M.has(key)) return fallback;
-  return exactIntMetaRequired(key);
-}
-
 // the exported sampling metadata (`samplingMeta`'s fields) as cuda/rfd4p's own config struct
 rfd4p::ModalityCfg modalityCfg(const char* tag) {
   auto meta = [&](const char* field, double fallback) {

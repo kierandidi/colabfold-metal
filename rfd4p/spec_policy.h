@@ -64,14 +64,11 @@ inline std::string validateJobSpecTsrParams(const std::string& specText, const s
     const lf::Json* st = mj->get("simulation_step_params");
     if (!st) st = mj->get("step");
     if (!st || !st->isObject()) continue;
-    std::string mode = "vf_tsr";
     double tsrK = dm == 0 ? 16.0 : 4.0;
     double tsrSigma = dm == 0 ? 3.0 : 12.0;
-    if (const lf::Json* v = st->get("sampling_mode"); v && v->isString()) mode = v->s;
-    if (mode != "vf_tsr") continue;
     auto readTsrField = [&](const char* key, double& out, std::string& err) -> bool {
       const lf::Json* v = st->get(key);
-      if (!v || v->kind == lf::Json::Null) return true;
+      if (!v) return true;
       if (v->isNumber()) {
         out = v->n;
         return true;

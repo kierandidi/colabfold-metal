@@ -773,9 +773,9 @@ int main(int argc, char** argv) {
     const std::string gs = genDir + "-start";
     if (FILE* p2 = fopen((gs + "/model.idx").c_str(), "r")) { fclose(p2); M.loadInput(gs); }
   }
-  D_.n = (int)M.meta("meta/n");
+  D_.n = exactIntMetaRequired("meta/n");
   // `--recycles=` overrides what the input was exported with, as cuda/rfd4p's does.
-  D_.nRecycle = recycles > 0 ? recycles : (int)M.meta("meta/nRecycle", 1);
+  D_.nRecycle = recycles > 0 ? recycles : exactIntMeta("meta/nRecycle", 1);
   const int n = D_.n;
   const size_t nn = (size_t)n * n;
   printf("rfd4p: %d tokens, %d recycle%s, weights %s (%.2f GB of weights in %.2f s)\n", n, D_.nRecycle,
