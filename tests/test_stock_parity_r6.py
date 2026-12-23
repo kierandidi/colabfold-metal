@@ -118,7 +118,8 @@ def _read(rel: str) -> str:
                 "rfd4p_policy::resolveSeqLayout(",
                 "rfd4p_policy::resolvePairDistLayout(",
                 "rfd4p_policy::pairDistLimits(distDim, distMin, distMax)",
-                "rfd4p_policy::validTsrParams(m.tsrK, m.tsrSigma)",
+                "rfd4p_policy::validTsrParams(c.step.tsrK, c.step.tsrSigma)",
+                "rfd4p_policy::parseExactIntMeta(raw, parsed)",
                 "rfd4p_policy::validSeqSpans(D_.seqDim, caOff, latOff, latent)",
                 "rfd4p_policy::validDistSpan(D_.pairDim, distOff, distDim, distMin, distMax)",
                 "if (pairF && distOff >= 0 && distDim > 0 && distLimitsDev)",
@@ -252,6 +253,10 @@ def test_stock_parity_static_markers(rel: str, required: list[str]) -> None:
     text = _read(rel)
     missing = [m for m in required if m not in text]
     assert not missing, f"{rel} missing parity markers: {missing}"
+    if rel == "rfd4p/sampler.mm":
+        assert text.index("rfd4p_policy::validTsrParams(") < text.index("rfd4p::buildSchedule("), (
+            "validTsrParams must guard vf_tsr parameters before buildSchedule"
+        )
 
 
 # ------------------------------------------------------------------ 2. Full clang++ C++17 syntax check
@@ -586,8 +591,8 @@ static void test_rfd4p() {
     const auto scEnd = rfd4p_policy::computeSimStepCoefs(2, true, 1.0 - 1e-13, 1e-13, 1.0, 1.0, 1.0, 1.0);
     assert(scEnd.alphaX == 1.0 && approx(scEnd.alphaV, 1e-13, 1e-20) && scEnd.sigmaEps == 0.0);
 
-    // v3 Finding 1: invalid tsr_k <= 0 rejected by validTsrParams, and computeTsrCoefs/computeSimStepCoefs
-    // never emit NaN for (tsr_k=0, tsr_sigma=1, t=0.5005)
+    // v3 Finding 1 + v4 Findings 1 & 2: invalid tsr_k <= 0 rejected before buildSchedule, computeTsrCoefs
+    // never emits NaN for (tsr_k=0, tsr_sigma=1, t=0.5005), and tsr_sigma==0 preserves r==1 even near t->1
     assert(!rfd4p_policy::validTsrParams(0.0, 1.0));
     assert(!rfd4p_policy::validTsrParams(-2.0, 1.0));
     assert(!rfd4p_policy::validTsrParams(1.0, -0.5));
@@ -602,6 +607,39 @@ static void test_rfd4p() {
       assert(approx(c0.alphaX, 1.0 + (1.0 / 0.5005) * 0.05, 1e-12) && approx(c0.alphaV, 0.0, 1e-12));
       const auto cNeg = rfd4p_policy::computeSimStepCoefs(0, stochFlag, 0.5005, 0.05, 1.0, 1.0, -1.0, 1.0);
       assert(std::isfinite(cNeg.alphaX) && std::isfinite(cNeg.alphaV) && std::isfinite(cNeg.sigmaEps));
+    }
+    // v4 Finding 2: p=14, k=1e12, sigma=0 near endpoint (1-t <= 1e-12) must stay r=1 (alphaV == dt, not k*dt)
+    {
+      rfd4p::ModalityCfg cfg14 = rfd4p::defaultSampler().m[0];
+      cfg14.schedule = {"log", 14.0, 0, 1};
+      cfg14.step.tsrK = 1e12;
+      cfg14.step.tsrSigma = 0.0;
+      auto sch14 = rfd4p::buildSchedule(cfg14, 20);
+      bool checkedNearEnd = false;
+      for (int st = 0; st < 20; ++st) {
+        const double td = sch14.ts[(size_t)st];
+        const double dtD = sch14.ts[(size_t)st + 1] - td;
+        if (1.0 - td <= 1e-12 && dtD > 0.0) {
+          checkedNearEnd = true;
+          const auto tsr0 = rfd4p_policy::computeTsrCoefs(0, td, 1e12, 0.0);
+          assert(tsr0.r == 1.0 && tsr0.oneMinusR == 0.0 && tsr0.vsCoef == 0.0);
+          const auto step0 = rfd4p_policy::computeSimStepCoefs(0, false, td, dtD, 0.0, 1.0, 1e12, 0.0);
+          assert(step0.alphaX == 1.0 && approx(step0.alphaV, dtD, 1e-20) && step0.alphaV < 1e-10);
+        }
+      }
+      assert(checkedNearEnd);
+    }
+    // v4 Finding 3: non-integer / non-finite metadata floats (e.g. -0.5) rejected before int truncation
+    {
+      int parsed = 99;
+      assert(!rfd4p_policy::parseExactIntMeta(-0.5, parsed));
+      assert(!rfd4p_policy::parseExactIntMeta(1.5, parsed));
+      assert(!rfd4p_policy::parseExactIntMeta(NAN, parsed));
+      assert(!rfd4p_policy::parseExactIntMeta(INFINITY, parsed));
+      assert(!rfd4p_policy::parseExactIntMeta(1e20, parsed));
+      assert(rfd4p_policy::parseExactIntMeta(0.0, parsed) && parsed == 0);
+      assert(rfd4p_policy::parseExactIntMeta(-1.0, parsed) && parsed == -1);
+      assert(rfd4p_policy::parseExactIntMeta(30.0, parsed) && parsed == 30);
     }
   }
 

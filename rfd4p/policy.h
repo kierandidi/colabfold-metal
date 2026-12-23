@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -281,6 +282,13 @@ inline uint32_t pairDistBin(float d, uint32_t dim, double dmin, double dmax) {
   return bin;
 }
 
+inline bool parseExactIntMeta(double v, int& out) {
+  if (!std::isfinite(v) || std::floor(v) != v) return false;
+  if (v < (double)INT_MIN || v > (double)INT_MAX) return false;
+  out = (int)v;
+  return true;
+}
+
 inline bool validTsrParams(double tsrK, double tsrSigma) {
   return std::isfinite(tsrK) && tsrK > 0.0 && std::isfinite(tsrSigma) && tsrSigma >= 0.0;
 }
@@ -294,10 +302,12 @@ struct TsrStepCoefs {
 // Compute vf_tsr coefficients in double precision without Inf/NaN near t -> 1 or tsrK -> 0.
 // Writing r = tsrK * (A + 1) / (A + tsrK) and 1 - r = A * (1 - tsrK) / (A + tsrK) avoids
 // dividing by tsrK and preserves the exact finite limit r = 0, 1 - r = 1 at tsrK = 0, A > 0.
+// When tsrSigma == 0, A == 0 identically for every t < 1, so r = 1, oneMinusR = 0, vsCoef = 0.
 inline TsrStepCoefs computeTsrCoefs(int mode, double t, double tsrK, double tsrSigma) {
   if (mode != 0) return {};
   if (!std::isfinite(t) || !std::isfinite(tsrK) || !std::isfinite(tsrSigma) || tsrK < 0.0 || tsrSigma < 0.0)
     return {};
+  if (tsrSigma == 0.0) return {};
   const double oneMinusT = 1.0 - t;
   if (oneMinusT <= 1e-12) {
     const double r = tsrK;

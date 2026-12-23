@@ -102,21 +102,22 @@ rfd4p::ModalityCfg modalityCfg(const char* tag) {
 
 Modality modalitySchedule(const char* tag, int nsteps) {
   const rfd4p::ModalityCfg c = modalityCfg(tag);
+  const int mode = c.step.mode == "vf_tsr" ? 0 : (c.step.mode == "vf" ? 1 : 2);
+  if (mode == 0 && !rfd4p_policy::validTsrParams(c.step.tsrK, c.step.tsrSigma))
+    die("rfd4p: invalid %s vf_tsr parameters (tsr_k=%g, tsr_sigma=%g; require tsr_k > 0 and tsr_sigma >= 0)",
+        tag, c.step.tsrK, c.step.tsrSigma);
   const rfd4p::Schedule sch = rfd4p::buildSchedule(c, nsteps);
   Modality m;
   m.ts = sch.ts;
   m.gt = sch.gt;
   for (double& g : m.gt) if (!std::isfinite(g) || g < 0.0) g = 0.0;
-  m.mode = c.step.mode == "vf_tsr" ? 0 : (c.step.mode == "vf" ? 1 : 2);
+  m.mode = mode;
   const int cfgParam = std::strcmp(tag, "Bb") == 0 ? D_.cfgBbParam : D_.cfgLlParam;
   m.outputParam = (int)M.meta(std::string("meta/samp") + tag + "Param", cfgParam);
   if (m.outputParam != 0 && m.outputParam != 1)
     die("rfd4p: invalid %s output parameterization %d (expected 0=v or 1=x_1)", tag, m.outputParam);
   m.tsrK = c.step.tsrK;
   m.tsrSigma = c.step.tsrSigma;
-  if (m.mode == 0 && !rfd4p_policy::validTsrParams(m.tsrK, m.tsrSigma))
-    die("rfd4p: invalid %s vf_tsr parameters (tsr_k=%g, tsr_sigma=%g; require tsr_k > 0 and tsr_sigma >= 0)",
-        tag, m.tsrK, m.tsrSigma);
   m.scn = c.step.scScaleNoise;
   m.odeLim = c.step.tLimOde;
   m.odeBelow = c.step.tLimOdeBelow;
@@ -308,9 +309,17 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   if (D_.latent <= 0 || DD_.latent <= 0 || D_.latent != DD_.latent)
     die("rfd4p: trunk latent dim (%d) != decoder latent dim (%d)", D_.latent, DD_.latent);
   const int latent = D_.latent;
+  auto exactIntMeta = [&](const char* key, int fallback) {
+    if (!M.has(key)) return fallback;
+    const double raw = M.meta(key);
+    int parsed = 0;
+    if (!rfd4p_policy::parseExactIntMeta(raw, parsed))
+      die("rfd4p: metadata %s must be a finite exact integer, got %g", key, raw);
+    return parsed;
+  };
   const rfd4p_policy::SeqLayout seqLay = rfd4p_policy::resolveSeqLayout(
-      D_.cfgOffsets, M.has("meta/caOff"), M.has("meta/caOff") ? (int)M.meta("meta/caOff") : 0,
-      M.has("meta/latOff"), M.has("meta/latOff") ? (int)M.meta("meta/latOff") : 3);
+      D_.cfgOffsets, M.has("meta/caOff"), exactIntMeta("meta/caOff", 0),
+      M.has("meta/latOff"), exactIntMeta("meta/latOff", 3));
   if (!seqLay.error.empty()) die("rfd4p: config.json feats_seq error: %s", seqLay.error.c_str());
   const int caOff = seqLay.caOff;
   const int latOff = seqLay.latOff;
@@ -327,8 +336,8 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   if (D_.P > 0) {
     const rfd4p_policy::PairDistLayout pairLay = rfd4p_policy::resolvePairDistLayout(
         D_.cfgOffsets, D_.cfgHasDistDim, D_.cfgDistDim,
-        M.has("meta/distOff"), M.has("meta/distOff") ? (int)M.meta("meta/distOff") : 0,
-        M.has("meta/distDim"), M.has("meta/distDim") ? (int)M.meta("meta/distDim") : 30);
+        M.has("meta/distOff"), exactIntMeta("meta/distOff", 0),
+        M.has("meta/distDim"), exactIntMeta("meta/distDim", 30));
     if (!pairLay.error.empty()) die("rfd4p: config.json feats_pair_repr error: %s", pairLay.error.c_str());
     distOff = pairLay.distOff;
     distDim = pairLay.distDim;
