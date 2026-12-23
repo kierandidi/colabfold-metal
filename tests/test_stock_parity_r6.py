@@ -118,7 +118,7 @@ def _read(rel: str) -> str:
                 "rfd4p_policy::resolveSeqLayout(",
                 "rfd4p_policy::resolvePairDistLayout(",
                 "rfd4p_policy::pairDistLimits(distDim, distMin, distMax)",
-                "rfd4p_policy::validTsrParams(c.step.tsrK, c.step.tsrSigma)",
+                "if (!rfd4p_policy::validTsrParams(c.step.tsrK, c.step.tsrSigma))",
                 "rfd4p_policy::validSeqSpans(D_.seqDim, caOff, latOff, latent)",
                 "rfd4p_policy::validDistSpan(D_.pairDim, distOff, distDim, distMin, distMax)",
                 "if (pairF && distOff >= 0 && distDim > 0 && distLimitsDev)",
@@ -296,6 +296,9 @@ def test_stock_parity_static_markers(rel: str, required: list[str]) -> None:
     if rel == "rfd4p/sampler.mm":
         assert text.index("rfd4p_policy::validTsrParams(") < text.index("rfd4p::noiseSchedule("), (
             "validTsrParams must guard vf_tsr parameters before noiseSchedule"
+        )
+        assert "mode == 0 && !rfd4p_policy::validTsrParams(" not in text, (
+            "rfd4p/sampler.mm must validate tsrK/tsrSigma unconditionally across vf_tsr, vf, and sc modes"
         )
         assert "rfd4p::buildSchedule(" not in text, (
             "rfd4p/sampler.mm must compute vf_tsr gt via scaleTsrGt instead of overflowing schedule.h::buildSchedule"
@@ -863,8 +866,14 @@ static void test_rfd4p() {
           "{\"contig\":\"50\",\"sampling\":{\"bb_ca\":{\"simulation_step_params\":{},\"step\":{\"tsr_k\":null}}}}";
       assert(!rfd4p_policy::validateJobSpecTsrParams(shadowedStepNull).empty());
 
-      // v9 Finding 2: reject negative zero (e.g. -1.0e-400 underflowing to -0.0) in both vf and vf_tsr
+      // v9/v10 Finding 2: reject negative zero (e.g. -1.0e-400 underflowing to -0.0) in both vf and vf_tsr
+      // across both --job spec validation and direct --gen model.idx parsing
       assert(!rfd4p_policy::validTsrParams(16.0, -0.0));
+      {
+        double negZero = 0.0;
+        assert(mt::parseMetaDouble("-0.0", negZero) && !rfd4p_policy::validTsrParams(16.0, negZero));
+        assert(mt::parseMetaDouble("-1.0e-400", negZero) && !rfd4p_policy::validTsrParams(16.0, negZero));
+      }
       const std::string negZeroTsr =
           "{\"contig\":\"50\",\"sampling\":{\"bb_ca\":{\"step\":{\"sampling_mode\":\"vf_tsr\",\"tsr_sigma\":-1.0e-400}}}}";
       assert(!rfd4p_policy::validateJobSpecTsrParams(negZeroTsr).empty());

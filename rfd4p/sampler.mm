@@ -106,7 +106,7 @@ rfd4p::ModalityCfg modalityCfg(const char* tag) {
 Modality modalitySchedule(const char* tag, int nsteps) {
   const rfd4p::ModalityCfg c = modalityCfg(tag);
   const int mode = c.step.mode == "vf_tsr" ? 0 : (c.step.mode == "vf" ? 1 : 2);
-  if (mode == 0 && !rfd4p_policy::validTsrParams(c.step.tsrK, c.step.tsrSigma))
+  if (!rfd4p_policy::validTsrParams(c.step.tsrK, c.step.tsrSigma))
     die("rfd4p: invalid %s vf_tsr parameters (tsr_k=%g, tsr_sigma=%g; require tsr_k > 0 and tsr_sigma >= 0)",
         tag, c.step.tsrK, c.step.tsrSigma);
   Modality m;
