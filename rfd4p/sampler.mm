@@ -114,6 +114,9 @@ Modality modalitySchedule(const char* tag, int nsteps) {
     die("rfd4p: invalid %s output parameterization %d (expected 0=v or 1=x_1)", tag, m.outputParam);
   m.tsrK = c.step.tsrK;
   m.tsrSigma = c.step.tsrSigma;
+  if (m.mode == 0 && !rfd4p_policy::validTsrParams(m.tsrK, m.tsrSigma))
+    die("rfd4p: invalid %s vf_tsr parameters (tsr_k=%g, tsr_sigma=%g; require tsr_k > 0 and tsr_sigma >= 0)",
+        tag, m.tsrK, m.tsrSigma);
   m.scn = c.step.scScaleNoise;
   m.odeLim = c.step.tLimOde;
   m.odeBelow = c.step.tLimOdeBelow;
@@ -319,8 +322,8 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   if (steps <= 0) die("rfd4p: invalid sampler step count %d", steps);
   int distDim = 0;
   int distOff = -1;
-  float distMin = (float)D_.cfgDistMin;
-  float distMax = (float)D_.cfgDistMax;
+  double distMin = D_.cfgDistMin;
+  double distMax = D_.cfgDistMax;
   if (D_.P > 0) {
     const rfd4p_policy::PairDistLayout pairLay = rfd4p_policy::resolvePairDistLayout(
         D_.cfgOffsets, D_.cfgHasDistDim, D_.cfgDistDim,
@@ -329,8 +332,8 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
     if (!pairLay.error.empty()) die("rfd4p: config.json feats_pair_repr error: %s", pairLay.error.c_str());
     distOff = pairLay.distOff;
     distDim = pairLay.distDim;
-    if (M.has("meta/distMin")) distMin = (float)M.meta("meta/distMin");
-    if (M.has("meta/distMax")) distMax = (float)M.meta("meta/distMax");
+    if (M.has("meta/distMin")) distMin = M.meta("meta/distMin");
+    if (M.has("meta/distMax")) distMax = M.meta("meta/distMax");
     if (!rfd4p_policy::validDistSpan(D_.pairDim, distOff, distDim, distMin, distMax))
       die("rfd4p: invalid pair distance span (pairDim=%d, distOff=%d, distDim=%d, distMin=%g, distMax=%g)",
           D_.pairDim, distOff, distDim, distMin, distMax);
@@ -525,6 +528,11 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   float* eLl = outerBufs.track(uploadNew(emitLl, (size_t)n));
   float* grpDev = grpOff >= 0 ? outerBufs.track(allocT<float>((size_t)n * 37)) : nullptr;
   float* chirDev = chiral ? outerBufs.track(allocT<float>((size_t)n * 18)) : nullptr;
+  float* distLimitsDev = nullptr;
+  if (pairF && distOff >= 0 && distDim >= 3) {
+    const std::vector<float> limits = rfd4p_policy::pairDistLimits(distDim, distMin, distMax);
+    distLimitsDev = outerBufs.track(uploadNew(limits.data(), limits.size()));
+  }
 
   for (int design = 0; design < std::max(designs, 1); ++design) {
   BufGuard designBufs;
@@ -771,11 +779,10 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
       copy2d(seqF + chirOff, (size_t)seqDim * 4, chirDev, 18 * 4, 18 * 4, (size_t)n);
     }
     // and the pair track's distance bins from the same coordinates
-    if (pairF && distOff >= 0 && distDim > 0) {
+    if (pairF && distOff >= 0 && distDim > 0 && distLimitsDev) {
       RfdPairDistArgs pd{};
-      pd.caNm = xBb; pd.pair = pairF; pd.rows = nn; pd.n = (uint)n;
+      pd.caNm = xBb; pd.limits = distLimitsDev; pd.pair = pairF; pd.rows = nn; pd.n = (uint)n;
       pd.dim = (uint)distDim; pd.off = (uint)distOff; pd.stride = (uint)pairDim;
-      pd.dmin = distMin; pd.dmax = distMax;
       run1d("rfd4p_pair_dists", nn, pd);
     }
     // 🔴 AND NOT FOR A CORRUPTED MODE, BECAUSE THE REFERENCE BUILT THEM FOR A DIFFERENT START. See the note

@@ -91,8 +91,8 @@ struct RfdAdalnRowsLnArgs { CP(float) x; DP(float) y; DP(half) yh; CP(float) gam
 struct RfdRowsArgs { CP(float) in; DP(float) out; CP(int) idx; u64 rows; int C; uint pad; };
 // the pair track's distance bins, rebuilt from the current alpha carbons each step: for every pair row the
 // one-hot of `torch.bucketize(|ca_i - ca_j|, limits, right=False)` over `dim` columns at `off` of a `stride`-wide
-// row (the 29 limits are dist.min + (dist.max - dist.min) k / (dim - 2))
-struct RfdPairDistArgs { CP(float) caNm; DP(float) pair; u64 rows; uint n, dim, off, stride; float dmin, dmax; };
+// row (`limits` holds the `dim - 1` double-precision edges narrowed to float, matching featurise.cpp bit-for-bit)
+struct RfdPairDistArgs { CP(float) caNm; CP(float) limits; DP(float) pair; u64 rows; uint n, dim, off, stride; };
 // one Euler(-Maruyama) step of one modality, in place on x, with the clean estimate x1 out (flow.js's
 // `simulationStep`). The host precomputes `oneMinusT`, `oneMinusTEps`, and the linear update coefficients
 // (`alphaX`, `alphaV`, `sigmaEps`) in double precision via `rfd4p_policy::computeSimStepCoefs` so near-1

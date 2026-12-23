@@ -117,9 +117,11 @@ def _read(rel: str) -> str:
                 'M.has("meta/distMax")',
                 "rfd4p_policy::resolveSeqLayout(",
                 "rfd4p_policy::resolvePairDistLayout(",
+                "rfd4p_policy::pairDistLimits(distDim, distMin, distMax)",
+                "rfd4p_policy::validTsrParams(m.tsrK, m.tsrSigma)",
                 "rfd4p_policy::validSeqSpans(D_.seqDim, caOff, latOff, latent)",
                 "rfd4p_policy::validDistSpan(D_.pairDim, distOff, distDim, distMin, distMax)",
-                "if (pairF && distOff >= 0 && distDim > 0)",
+                "if (pairF && distOff >= 0 && distDim > 0 && distLimitsDev)",
                 "if (needCond1) requireLen(\"g/cond1\"",
                 "const double t = m.ts[(size_t)st]",
                 "rfd4p_policy::computeSimStepCoefs(",
@@ -143,7 +145,8 @@ def _read(rel: str) -> str:
         (
             "rfd4p/rfd4p.metal",
             [
-                "if (r >= a.rows || a.dim < 3u) return;",
+                "if (r >= a.rows || a.dim < 3u || !a.limits) return;",
+                "while (bin < limits && a.limits[bin] < d) bin += 1u;",
                 "const float v = a.param != 0u ? (raw - x) / a.oneMinusTEps : raw;",
                 "a.x1[t] = live != 0.f ? (a.param != 0u ? raw : x + a.oneMinusT * v) : 0.f;",
                 "const float vTerm = a.alphaV != 0.f ? a.alphaV * v : 0.f;",
@@ -497,13 +500,33 @@ static void test_rfd4p() {
     assert(dupDist.dupPair && !dupDist.pairError.empty());
     assert(!rfd4p_policy::resolvePairDistLayout(dupDist, true, 30, true, 0, true, 30).error.empty());
 
+    // v3 Finding 4: duplicate chirality and coord_group_seq in feats_seq must also be rejected
+    auto dupChir = rfd4p_policy::resolveConfigOffsets(
+        {"xt_bb_ca", "xt_local_latents", "chirality", "chirality"}, true, {}, false, 32, 64, 30, 0.1, 3.0);
+    assert(dupChir.dupSeq && !dupChir.seqError.empty());
+    assert(!rfd4p_policy::resolveSeqLayout(dupChir, true, 0, true, 3).error.empty());
+
+    auto dupGrp = rfd4p_policy::resolveConfigOffsets(
+        {"xt_bb_ca", "xt_local_latents", "coord_group_seq", "token_type", "coord_group_seq"}, true, {}, false,
+        32, 64, 30, 0.1, 3.0);
+    assert(dupGrp.dupSeq && !dupGrp.seqError.empty());
+    assert(!rfd4p_policy::resolveSeqLayout(dupGrp, true, 0, true, 3).error.empty());
+
     auto badSeq = rfd4p_policy::resolveConfigOffsets(
         {"unknown_feat", "xt_bb_ca", "xt_local_latents"}, true, {}, false, 32, 64, 30, 0.1, 3.0);
     assert(!badSeq.seqError.empty());
 
+    // v3 Finding 3: ["new_feature", "xt_bb_ca_pair_dists"] tracks hasDistFeat=true separately from distOff=-1:
+    // without meta/distOff it errors (never silently disables); with meta/distOff >= 0 it uses meta/distOff.
     auto badPair = rfd4p_policy::resolveConfigOffsets(
-        {}, false, {"unknown_pair", "xt_bb_ca_pair_dists"}, true, 32, 64, 30, 0.1, 3.0);
-    assert(!badPair.pairError.empty());
+        {}, false, {"new_feature", "xt_bb_ca_pair_dists"}, true, 32, 64, 30, 0.1, 3.0);
+    assert(badPair.hasDistFeat && badPair.distOff == -1 && !badPair.pairError.empty());
+    auto badPairNoMeta = rfd4p_policy::resolvePairDistLayout(badPair, true, 30, false, 0, true, 30);
+    assert(!badPairNoMeta.error.empty());
+    auto badPairWithMeta = rfd4p_policy::resolvePairDistLayout(badPair, true, 30, true, 7, true, 30);
+    assert(badPairWithMeta.error.empty() && badPairWithMeta.distOff == 7 && badPairWithMeta.distDim == 30);
+    auto badPairNegMeta = rfd4p_policy::resolvePairDistLayout(badPair, true, 30, true, -1, true, 30);
+    assert(!badPairNegMeta.error.empty());
   }
 
   // Finding 4 + v2 Findings 3 & 4: double-precision host linear update coefficients eliminate float(t) truncation
@@ -562,6 +585,24 @@ static void test_rfd4p() {
     assert(scNoop.alphaX == 1.0 && scNoop.alphaV == 0.0 && scNoop.sigmaEps == 0.0);
     const auto scEnd = rfd4p_policy::computeSimStepCoefs(2, true, 1.0 - 1e-13, 1e-13, 1.0, 1.0, 1.0, 1.0);
     assert(scEnd.alphaX == 1.0 && approx(scEnd.alphaV, 1e-13, 1e-20) && scEnd.sigmaEps == 0.0);
+
+    // v3 Finding 1: invalid tsr_k <= 0 rejected by validTsrParams, and computeTsrCoefs/computeSimStepCoefs
+    // never emit NaN for (tsr_k=0, tsr_sigma=1, t=0.5005)
+    assert(!rfd4p_policy::validTsrParams(0.0, 1.0));
+    assert(!rfd4p_policy::validTsrParams(-2.0, 1.0));
+    assert(!rfd4p_policy::validTsrParams(1.0, -0.5));
+    assert(!rfd4p_policy::validTsrParams(NAN, 1.0));
+    assert(rfd4p_policy::validTsrParams(16.0, 3.0));
+    const auto tsrZeroK = rfd4p_policy::computeTsrCoefs(0, 0.5005, 0.0, 1.0);
+    assert(approx(tsrZeroK.r, 0.0, 1e-12) && approx(tsrZeroK.oneMinusR, 1.0, 1e-12) &&
+           approx(tsrZeroK.vsCoef, 1.0 / 0.5005, 1e-12));
+    for (bool stochFlag : {false, true}) {
+      const auto c0 = rfd4p_policy::computeSimStepCoefs(0, stochFlag, 0.5005, 0.05, 1.0, 1.0, 0.0, 1.0);
+      assert(std::isfinite(c0.alphaX) && std::isfinite(c0.alphaV) && std::isfinite(c0.sigmaEps));
+      assert(approx(c0.alphaX, 1.0 + (1.0 / 0.5005) * 0.05, 1e-12) && approx(c0.alphaV, 0.0, 1e-12));
+      const auto cNeg = rfd4p_policy::computeSimStepCoefs(0, stochFlag, 0.5005, 0.05, 1.0, 1.0, -1.0, 1.0);
+      assert(std::isfinite(cNeg.alphaX) && std::isfinite(cNeg.alphaV) && std::isfinite(cNeg.sigmaEps));
+    }
   }
 
   // Finding 8 + v2 Finding 8: SwiGLU weight cross-check rejects non-matrix shapes (e.g. 3D [6,4,2]) and dim mismatches
@@ -600,8 +641,16 @@ static void test_rfd4p() {
     assert(rfd4p_policy::pairDistBin(1.5f, 3u, 0.5f, 3.0f) == 1u);
     assert(rfd4p_policy::pairDistBin(3.0f, 3u, 0.5f, 3.0f) == 1u);
     assert(rfd4p_policy::pairDistBin(3.5f, 3u, 0.5f, 3.0f) == 2u);
-    assert(rfd4p_policy::pairDistBin(0.05f, 30u, 0.1f, 3.0f) == 0u);
-    assert(rfd4p_policy::pairDistBin(5.0f, 30u, 0.1f, 3.0f) == 29u);
+    assert(rfd4p_policy::pairDistBin(0.05f, 30u, 0.1, 3.0) == 0u);
+    assert(rfd4p_policy::pairDistBin(5.0f, 30u, 0.1, 3.0) == 29u);
+    // v3 Finding 2: exact bit-for-bit parity with cpp/rfd4p/featurise/featurise.cpp:637-638 double-precision edges
+    const auto lim30 = rfd4p_policy::pairDistLimits(30, 0.1, 3.0);
+    assert(lim30.size() == 29u);
+    for (int k = 0; k < 29; ++k) {
+      const float refEdge = (float)(0.1 + (3.0 - 0.1) * k / (30 - 2));
+      assert(lim30[(size_t)k] == refEdge);
+    }
+    assert(rfd4p_policy::pairDistBin(0.203571439f, 30u, 0.1, 3.0) == 2u);
   }
 
   // Finding 10: configless legacy defaults vs config.json/manifest.json stock defaults

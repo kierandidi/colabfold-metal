@@ -290,17 +290,16 @@ kernel void rfd4p_scatter_rows(LF_ARGS(RfdRowsArgs)) {
 // a thread a pair row: the previous step's one-hot cleared and this step's written
 kernel void rfd4p_pair_dists(LF_ARGS(RfdPairDistArgs)) {
   const ulong r = LF_INDEX;
-  if (r >= a.rows || a.dim < 3u) return;
+  if (r >= a.rows || a.dim < 3u || !a.limits) return;
   const uint i = lf_udiv((uint)r, a.n), j = (uint)r - i * a.n;
   const float dx = a.caNm[i * 3] - a.caNm[j * 3];
   const float dy = a.caNm[i * 3 + 1] - a.caNm[j * 3 + 1];
   const float dz = a.caNm[i * 3 + 2] - a.caNm[j * 3 + 2];
   const float d = sqrt(dx * dx + dy * dy + dz * dz);
-  // bucketize(right=false): the first limit NOT below d (requires dim >= 3 to match producer limits)
+  // bucketize(right=false): the first precomputed double-precision limit NOT below d
   const uint limits = a.dim - 1u;
-  const float step = (a.dmax - a.dmin) / (float)(a.dim - 2u);
-  uint bin = 0;
-  while (bin < limits && a.dmin + step * (float)bin < d) bin += 1u;
+  uint bin = 0u;
+  while (bin < limits && a.limits[bin] < d) bin += 1u;
   device float* row = a.pair + r * a.stride + a.off;
   for (uint k = 0; k < a.dim; ++k) row[k] = k == bin ? 1.f : 0.f;
 }

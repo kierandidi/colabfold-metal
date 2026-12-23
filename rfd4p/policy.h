@@ -83,10 +83,12 @@ inline ConfigOffsets resolveConfigOffsets(const std::vector<std::string>& featsS
   if (hasFeatsSeq) {
     o.caOff = -1;
     o.latOff = -1;
-    int caCount = 0, latCount = 0;
+    int caCount = 0, latCount = 0, chirCount = 0, grpCount = 0;
     for (const std::string& f : featsSeq) {
       if (f == "xt_bb_ca") ++caCount;
       if (f == "xt_local_latents") ++latCount;
+      if (f == "chirality") ++chirCount;
+      if (f == "coord_group_seq") ++grpCount;
     }
     if (caCount > 1) {
       o.dupSeq = true;
@@ -94,6 +96,12 @@ inline ConfigOffsets resolveConfigOffsets(const std::vector<std::string>& featsS
     } else if (latCount > 1) {
       o.dupSeq = true;
       o.seqError = "duplicate moving sequence feature 'xt_local_latents'";
+    } else if (chirCount > 1) {
+      o.dupSeq = true;
+      o.seqError = "duplicate moving sequence feature 'chirality'";
+    } else if (grpCount > 1) {
+      o.dupSeq = true;
+      o.seqError = "duplicate moving sequence feature 'coord_group_seq'";
     } else if (caCount == 0 || latCount == 0) {
       o.seqError = "feats_seq is missing xt_bb_ca or xt_local_latents";
     } else {
@@ -120,6 +128,7 @@ inline ConfigOffsets resolveConfigOffsets(const std::vector<std::string>& featsS
     }
     if (distCount > 1) {
       o.dupPair = true;
+      o.hasDistFeat = true;
       o.pairError = "duplicate moving pair feature 'xt_bb_ca_pair_dists'";
       o.distDim = 0;
     } else if (distCount == 0) {
@@ -127,10 +136,10 @@ inline ConfigOffsets resolveConfigOffsets(const std::vector<std::string>& featsS
       o.distOff = -1;
       o.distDim = 0;
     } else {
+      o.hasDistFeat = true;
       int off = 0;
       for (const std::string& f : featsPair) {
         if (f == "xt_bb_ca_pair_dists" || f == "ca_coors_nm_pair_dists") {
-          o.hasDistFeat = true;
           o.distOff = off;
           break;
         }
@@ -204,11 +213,20 @@ inline PairDistLayout resolvePairDistLayout(const ConfigOffsets& cfg, bool cfgHa
       out.distDim = 0;
       return out;
     }
-    if (!hasMetaDistOff && !cfg.pairError.empty()) {
-      out.error = cfg.pairError;
-      return out;
+    if (hasMetaDistOff) {
+      if (metaDistOff < 0) {
+        out.error = "negative meta/distOff while xt_bb_ca_pair_dists is present in feats_pair_repr";
+        return out;
+      }
+      out.distOff = metaDistOff;
+    } else {
+      if (!cfg.pairError.empty() || cfg.distOff < 0) {
+        out.error = !cfg.pairError.empty() ? cfg.pairError
+                                           : "unresolved xt_bb_ca_pair_dists offset in feats_pair_repr";
+        return out;
+      }
+      out.distOff = cfg.distOff;
     }
-    out.distOff = hasMetaDistOff ? metaDistOff : cfg.distOff;
     out.distDim = hasMetaDistDim ? metaDistDim : cfg.distDim;
     return out;
   }
@@ -232,8 +250,8 @@ inline bool validSeqSpans(int seqDim, int caOff, int latOff, int latent) {
 }
 
 // distDim == 0 disables dynamic pair distance updates. When enabled, stock/producer
-// limits[k] = dmin + (dmax - dmin) * k / (distDim - 2) requires distDim >= 3.
-inline bool validDistSpan(int pairDim, int distOff, int distDim, float distMin, float distMax) {
+// limits[k] = float(dmin + (dmax - dmin) * k / (distDim - 2)) requires distDim >= 3.
+inline bool validDistSpan(int pairDim, int distOff, int distDim, double distMin, double distMax) {
   if (distDim == 0) return true;
   if (pairDim <= 0 || distDim < 3 || distOff < 0) return false;
   if (!std::isfinite(distMin) || !std::isfinite(distMax) || distMax < distMin) return false;
@@ -244,13 +262,27 @@ inline bool validDistSpan(int pairDim, int distOff, int distDim, float distMin, 
   return true;
 }
 
-inline uint32_t pairDistBin(float d, uint32_t dim, float dmin, float dmax) {
+// Match cpp/rfd4p/featurise/featurise.cpp:637-638 bit-for-bit by computing each
+// bin edge in double precision before narrowing to float.
+inline std::vector<float> pairDistLimits(int dim, double dmin, double dmax) {
+  if (dim < 3) return {};
+  std::vector<float> limits((size_t)(dim - 1));
+  for (int k = 0; k < dim - 1; ++k) {
+    limits[(size_t)k] = (float)(dmin + (dmax - dmin) * (double)k / (double)(dim - 2));
+  }
+  return limits;
+}
+
+inline uint32_t pairDistBin(float d, uint32_t dim, double dmin, double dmax) {
   if (dim < 3u) return 0u;
-  const uint32_t limits = dim - 1u;
-  const float step = (dmax - dmin) / (float)(dim - 2u);
+  const std::vector<float> limits = pairDistLimits((int)dim, dmin, dmax);
   uint32_t bin = 0u;
-  while (bin < limits && dmin + step * (float)bin < d) bin += 1u;
+  while (bin < limits.size() && limits[bin] < d) bin += 1u;
   return bin;
+}
+
+inline bool validTsrParams(double tsrK, double tsrSigma) {
+  return std::isfinite(tsrK) && tsrK > 0.0 && std::isfinite(tsrSigma) && tsrSigma >= 0.0;
 }
 
 struct TsrStepCoefs {
@@ -259,9 +291,13 @@ struct TsrStepCoefs {
   double vsCoef = 0.0;
 };
 
-// Compute vf_tsr coefficients in double precision without Inf/NaN near t -> 1.
+// Compute vf_tsr coefficients in double precision without Inf/NaN near t -> 1 or tsrK -> 0.
+// Writing r = tsrK * (A + 1) / (A + tsrK) and 1 - r = A * (1 - tsrK) / (A + tsrK) avoids
+// dividing by tsrK and preserves the exact finite limit r = 0, 1 - r = 1 at tsrK = 0, A > 0.
 inline TsrStepCoefs computeTsrCoefs(int mode, double t, double tsrK, double tsrSigma) {
   if (mode != 0) return {};
+  if (!std::isfinite(t) || !std::isfinite(tsrK) || !std::isfinite(tsrSigma) || tsrK < 0.0 || tsrSigma < 0.0)
+    return {};
   const double oneMinusT = 1.0 - t;
   if (oneMinusT <= 1e-12) {
     const double r = tsrK;
@@ -275,11 +311,14 @@ inline TsrStepCoefs computeTsrCoefs(int mode, double t, double tsrK, double tsrS
     r = tsrK;
     oneMinusR = 1.0 - tsrK;
   } else {
-    const double denom = A / tsrK + 1.0;
-    r = (A + 1.0) / denom;
-    oneMinusR = A * (1.0 - tsrK) / tsrK / denom;
+    const double denom = A + tsrK;
+    if (!(denom > 0.0) || !std::isfinite(denom)) return {};
+    r = tsrK * (A + 1.0) / denom;
+    oneMinusR = A * (1.0 - tsrK) / denom;
   }
-  return {r, oneMinusR, t != 0.0 ? oneMinusR / t : 0.0};
+  const double vsCoef = t != 0.0 ? oneMinusR / t : 0.0;
+  if (!std::isfinite(r) || !std::isfinite(oneMinusR) || !std::isfinite(vsCoef)) return {};
+  return {r, oneMinusR, vsCoef};
 }
 
 struct SimStepCoefs {
@@ -323,6 +362,7 @@ inline SimStepCoefs computeSimStepCoefs(int mode, bool stochastic, double t, dou
   const TsrStepCoefs tsr = computeTsrCoefs(0, t, tsrK, tsrSigma);
   const double odeAlphaX = 1.0 + tsr.vsCoef * dt;
   const double odeAlphaV = tsr.r * dt;
+  if (!std::isfinite(odeAlphaX) || !std::isfinite(odeAlphaV)) return {1.0, dt, 0.0};
   if (!stochastic || oneMinusT <= 1e-12 || !validNoise) return {odeAlphaX, odeAlphaV, 0.0};
   const double gtScale = (gt * dt) / oneMinusT;
   const double alphaX = odeAlphaX - tsr.r * gtScale;
