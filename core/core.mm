@@ -36,15 +36,22 @@ FILE* openOut(const std::string& path, const char* mode) {
   return f;
 }
 void die(const char* fmt, ...) {
+  char buf[1024];
+  va_list ap; va_start(ap, fmt);
+  vsnprintf(buf, sizeof buf, fmt, ap);
+  va_end(ap);
+  fprintf(stderr, "localfold-metal: %s\n", buf);
+  fflush(stdout); fflush(stderr);
+  if (!SERVE_DONE_PATH.empty()) throw JobFailure(buf);
+  _exit(1);
+}
+void dieFatal(const char* fmt, ...) {
   va_list ap; va_start(ap, fmt);
   fprintf(stderr, "localfold-metal: ");
   vfprintf(stderr, fmt, ap);
   fprintf(stderr, "\n");
   va_end(ap);
   fflush(stdout); fflush(stderr);
-  // 🔴 _exit, and a served job's .done written first: exit() runs the static destructors and the runtime's teardown while
-  // other threads (a weight upload, the frame writer) still run, and can hang there - cuda/'s lfExit (colabfold-cuda
-  // 354b8e6: a Mol-1 server that ran out of memory neither exited nor answered for two hours)
   if (!SERVE_DONE_PATH.empty()) {
     const std::string tmp = SERVE_DONE_PATH + ".tmp";
     if (FILE* f = fopen(tmp.c_str(), "w")) { fprintf(f, "1\n"); fclose(f); rename(tmp.c_str(), SERVE_DONE_PATH.c_str()); }
@@ -131,10 +138,10 @@ struct Device {
   Device() {
     @autoreleasepool {
       NSArray<id<MTLDevice>>* devices = MTLCopyAllDevices();
-      if (devices.count == 0) die("no Metal device");
+      if (devices.count == 0) dieFatal("no Metal device");
       dev = devices[0];
       if (![dev supportsFamily:MTLGPUFamilyMetal3] || ![dev supportsFamily:MTLGPUFamilyApple7])
-        die("this GPU (%s) is not an Apple-silicon GPU with Metal 3; LocalFold needs an M1 or later", dev.name.UTF8String);
+        dieFatal("this GPU (%s) is not an Apple-silicon GPU with Metal 3; LocalFold needs an M1 or later", dev.name.UTF8String);
       queue = [dev newCommandQueueWithMaxCommandBufferCount:64];
       if (@available(macOS 26.0, *)) tensorOps = [dev supportsFamily:APPLE10];
     }
@@ -259,7 +266,7 @@ struct Device {
     stats.syncMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     bury();
     std::lock_guard<std::mutex> g(errorMu);
-    if (!gpuError.empty()) die("the GPU failed: %s", gpuError.c_str());
+    if (!gpuError.empty()) dieFatal("the GPU failed: %s", gpuError.c_str());
   }
 
   // ---- kernels
@@ -268,22 +275,22 @@ struct Device {
     o.languageVersion = MTLLanguageVersion3_0;
     if (tensor) {
       if (@available(macOS 26.0, *)) o.languageVersion = LANGUAGE4;
-      else die("compiling %s: the tensor GEMM needs macOS 26", what.c_str());
+      else dieFatal("compiling %s: the tensor GEMM needs macOS 26", what.c_str());
     }
     o.fastMathEnabled = NO;
     NSError* e = nil;
     auto t0 = std::chrono::steady_clock::now();
     id<MTLLibrary> l = [dev newLibraryWithSource:[NSString stringWithUTF8String:source.c_str()] options:o error:&e];
     stats.compileMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if (!l) die("compiling %s:\n%s", what.c_str(), e ? e.localizedDescription.UTF8String : "?");
+    if (!l) dieFatal("compiling %s:\n%s", what.c_str(), e ? e.localizedDescription.UTF8String : "?");
     return l;
   }
   id<MTLComputePipelineState> pipelineOf(id<MTLLibrary> l, const std::string& name) {
     id<MTLFunction> f = [l newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]];
-    if (!f) die("no kernel %s", name.c_str());
+    if (!f) dieFatal("no kernel %s", name.c_str());
     NSError* e = nil;
     id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:f error:&e];
-    if (!p) die("%s: %s", name.c_str(), e ? e.localizedDescription.UTF8String : "?");
+    if (!p) dieFatal("%s: %s", name.c_str(), e ? e.localizedDescription.UTF8String : "?");
     return p;
   }
   id<MTLLibrary> portLib() {

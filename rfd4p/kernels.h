@@ -14,7 +14,8 @@ struct RfdSwigluArgs { CP(float) h; DP(float) g; DP(half) gh; u64 rows; uint I, 
 struct RfdSwigluHArgs { CP(half) h; DP(half) g; u64 rows; uint I, pad; };
 // AdaptiveLayerNorm with ONE conditioning row broadcast over every row (the pair track's z_init): out = RMS(x) *
 // sigmoid(gamma) + beta, the norm fused so the normalised x is never written. gamma and beta are [C].
-struct RfdAdalnArgs { CP(float) x; DP(float) y; DP(half) yh; CP(float) gamma; CP(float) beta; u64 rows; int C; float eps; };
+struct RfdAdalnArgs { CP(float) x; DP(float) y; DP(half) yh; CP(float) gamma; CP(float) beta; u64 rows; int C; float eps;
+                      uint ln, pad; };
 // AdaptiveLayerNorm with a conditioning row PER ROW (every token layer's two adaLNs): out = RMS(x) *
 // sigmoid(gamma[r]) + beta[r], the norm fused so the normalised x is never written
 // `yh`: the result in half as well, for the GEMM that reads it next - staging an f32 operand was 205 conversion
@@ -75,17 +76,17 @@ struct RfdBiasScaleArgs { DP(half) bias; CP(float) inv; u64 rows; uint heads, pa
 // first half of linear_x's output indexed by the COLUMN, the second by the row (pair_update.py's pi / pj)
 // `z` may be `pair` itself: the write is elementwise at one index, so the pair track is updated in place and
 // the copy that followed it is gone
-struct RfdPairWriteArgs { CP(float) pair; CP(float) pij; DP(float) z; u64 rows; uint n, P; };
+struct RfdPairWriteArgs { CP(float) pair; CP(float) pij; DP(float) z; u64 rows; uint n, P, mode, pad; };
 // the triangle's operands, gated and transposed to channel-major planes in one pass:
-// aT[c][r] = aP[r][c] * sigmoid(aG[r][c]), and the same for b - what the batched contraction reads
-struct RfdTriAbArgs { CP(float) aP; CP(float) aG; CP(float) bP; CP(float) bG; DP(float) aT; DP(float) bT; u64 rows; uint T, pad; };
+// aT[c][r] = aP[r][c] * gate(aG[r][c]), and the same for b - what the batched contraction reads (gate 0: sigmoid, 1: silu)
+struct RfdTriAbArgs { CP(float) aP; CP(float) aG; CP(float) bP; CP(float) bG; DP(float) aT; DP(float) bT; u64 rows; uint T, gate; };
 // the contraction's result back to pair rows: out[r][c] = x[c][r]
 struct RfdTriGatherArgs { CP(float) x; DP(float) out; u64 rows; uint T, pad; };
-// y[i] = x[i] * sigmoid(g[i])
-struct RfdMulSigmoidArgs { CP(float) x; CP(float) g; DP(float) y; u64 n; };
+// y[i] += x[i] * gate(g[i]) (gate 0: sigmoid, 1: silu)
+struct RfdMulSigmoidArgs { CP(float) x; CP(float) g; DP(float) y; u64 n; uint gate, pad; };
 // the same, with LayerNorm in place of RMSNorm (the autoencoder's two transformers are LayerNorm throughout)
-struct RfdAdalnRowsLnArgs { CP(float) x; DP(float) y; CP(float) gamma; CP(float) beta; u64 rows; int C; float eps;
-                            int ldg; };
+struct RfdAdalnRowsLnArgs { CP(float) x; DP(float) y; DP(half) yh; CP(float) gamma; CP(float) beta; u64 rows; int C;
+                            float eps; int ldg; };
 // rows gathered by index (the attended tokens) and scattered back: out[r][c] = in[idx[r]][c], and the reverse
 struct RfdRowsArgs { CP(float) in; DP(float) out; CP(int) idx; u64 rows; int C; uint pad; };
 // the pair track's distance bins, rebuilt from the current alpha carbons each step: for every pair row the
@@ -111,15 +112,15 @@ struct RfdCenterArgs { DP(float) x; CP(float) emit; u64 tokens; uint dim, pad; }
 // time). Null where a checkpoint has no bias for that projection, as the reference's `getOptionalTensorData`
 // leaves it undefined.
 struct RfdTriAbHArgs { CP(half) aP; CP(half) aG; CP(half) bP; CP(half) bG; DP(half) aT; DP(half) bT; u64 rows;
-                       uint T, pad; CP(float) baP; CP(float) baG; CP(float) bbP; CP(float) bbG; };
+                       uint T, gate; CP(float) baP; CP(float) baG; CP(float) bbP; CP(float) bbG; };
 struct RfdTriGatherHArgs { CP(half) x; DP(half) out; u64 rows; uint T, pad; };
-// `add` folded in: y += x * sigmoid(g), which is the triangle's whole tail - the separate residual add was 9.2%
+// `add` folded in: y += x * gate(g), which is the triangle's whole tail - the separate residual add was 9.2%
 // of a step over 23 calls, and it reads and writes the pair track again for nothing
-struct RfdMulSigmoidHArgs { CP(half) x; CP(half) g; DP(float) y; u64 n; };
+struct RfdMulSigmoidHArgs { CP(half) x; CP(half) g; DP(float) y; u64 n; uint gate, pad; };
 // the pair track in half: the hadamard write, the gated add and the cycle's input, all over half buffers - the
 // track is read and written by more kernels than anything else here, so its width is the port's bandwidth
-struct RfdPairWriteHArgs { CP(half) pair; CP(float) pij; DP(half) z; u64 rows; uint n, P; };
-struct RfdMulSigmoidHHArgs { CP(half) x; CP(half) g; DP(half) y; u64 n; };
+struct RfdPairWriteHArgs { CP(half) pair; CP(float) pij; DP(half) z; u64 rows; uint n, P, mode, pad; };
+struct RfdMulSigmoidHHArgs { CP(half) x; CP(half) g; DP(half) y; u64 n; uint gate, pad; };
 struct RfdAddHArgs { CP(half) a; CP(half) b; DP(half) y; u64 n; };
 // a weight transposed once into its own buffer: core's fused gated add takes its weight as [in][out] where this
 // checkpoint stores [out][in], and a GEMM that fuses the gate and the residual is worth a 294 KB derived copy

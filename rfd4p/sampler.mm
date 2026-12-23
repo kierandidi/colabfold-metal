@@ -371,37 +371,40 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   //     O(n^2), which is why the measured growth is ~0.5 MB a design at n = 100 against the 30 MB the
   //     features cost before the hoist - small enough that it has not been worth a second bit-identity run,
   //     and large enough to say so rather than imply the residual is unavoidable.
-  float* seqF = allocT<float>((size_t)n * D_.seqDim);
-  float* pairF = allocT<float>(nn * D_.pairDim);
-  float* sAct = allocT<float>((size_t)n * D_.D);
-  // the pair track in the arm's own precision: half halves what the gated add, the transition and the row
-  // norms move, and those are three of the six most expensive dispatches of a step
+  struct BufGuard {
+    std::vector<const void*> ptrs;
+    template <class T> T* track(T* p) { ptrs.push_back(p); return p; }
+    void clear() {
+      for (const void* p : ptrs) release(p);
+      ptrs.clear();
+    }
+    ~BufGuard() { clear(); }
+  };
+  BufGuard outerBufs;
+  float* seqF = outerBufs.track(allocT<float>((size_t)n * D_.seqDim));
+  float* pairF = outerBufs.track(allocT<float>(nn * D_.pairDim));
+  float* sAct = outerBufs.track(allocT<float>((size_t)n * D_.D));
   Z zAct;
-  if (HALF) zAct.h = allocT<half>(nn * D_.P); else zAct.f = allocT<float>(nn * D_.P);
-  float* vBb = allocT<float>((size_t)n * 3);
-  float* vLl = allocT<float>((size_t)n * latent);
-  float* logits = allocT<float>((size_t)n * 147);
-  float* insertion = allocT<float>(nn);
-  // 🔴 THE STEP'S CONDITIONING IS COPIED INTO A BUFFER OF ITS OWN, NOT POINTED AT INSIDE THE BIG ONE, AND THAT
-  // IS A CORRECTNESS REQUIREMENT RATHER THAN TIDINESS. core's GEMM chooses its VECTOR EPILOGUE by the
-  // operands' ADDRESS alignment (`al4(p, ld) = p % 16 == 0 && ld % 4 == 0`, and the bias 16-byte aligned), so
-  // which kernel runs - and therefore the order the sums are stored in - depends on where a buffer happens to
-  // live. `g/cond + step * n * 609 * 4 bytes` is 8 modulo 16 on odd steps and whatever the tensor's base is
-  // modulo 16 on top of that, and Metal assigns that base per run: so the same input folded twice took
-  // different kernels from step 3 on and the designs differed in the third decimal. It showed only once the
-  // featuriser ran first in the same process, which shifts every later allocation - a difference between runs
-  // that no gate over one run could see. An allocation of its own is 256-byte aligned by construction.
-  float* cond0Buf = allocT<float>((size_t)n * D_.condDim);
-  float* cond1Buf = allocT<float>((size_t)n * D_.condDim);
-  float* pairCondBuf = allocT<float>((size_t)M.len("g/pairCond") / std::max(steps, 1));
-  float* xBb = allocT<float>((size_t)n * 3);
-  float* xLl = allocT<float>((size_t)n * latent);
-  float* x1Bb = allocT<float>((size_t)n * 3);
-  float* x1Ll = allocT<float>((size_t)n * latent);
-  float* eBb = uploadNew(emitBb, (size_t)n);
-  float* eLl = uploadNew(emitLl, (size_t)n);
+  if (HALF) zAct.h = outerBufs.track(allocT<half>(nn * D_.P));
+  else zAct.f = outerBufs.track(allocT<float>(nn * D_.P));
+  float* vBb = outerBufs.track(allocT<float>((size_t)n * 3));
+  float* vLl = outerBufs.track(allocT<float>((size_t)n * latent));
+  float* logits = outerBufs.track(allocT<float>((size_t)n * D_.types));
+  float* insertion = outerBufs.track(allocT<float>(nn));
+  float* cond0Buf = outerBufs.track(allocT<float>((size_t)n * D_.condDim));
+  float* cond1Buf = outerBufs.track(allocT<float>((size_t)n * D_.condDim));
+  float* pairCondBuf = outerBufs.track(allocT<float>((size_t)M.len("g/pairCond") / std::max(steps, 1)));
+  float* xBb = outerBufs.track(allocT<float>((size_t)n * 3));
+  float* xLl = outerBufs.track(allocT<float>((size_t)n * latent));
+  float* x1Bb = outerBufs.track(allocT<float>((size_t)n * 3));
+  float* x1Ll = outerBufs.track(allocT<float>((size_t)n * latent));
+  float* eBb = outerBufs.track(uploadNew(emitBb, (size_t)n));
+  float* eLl = outerBufs.track(uploadNew(emitLl, (size_t)n));
+  float* grpDev = grpOff >= 0 ? outerBufs.track(allocT<float>((size_t)n * 37)) : nullptr;
+  float* chirDev = chiral ? outerBufs.track(allocT<float>((size_t)n * 18)) : nullptr;
 
   for (int design = 0; design < std::max(designs, 1); ++design) {
+  BufGuard designBufs;
   // 🔴 DESIGN 0 REPLAYS THE EXPORT'S STREAM AND EVERY LATER ONE DRAWS ITS OWN. The replay is what lets a
   // trajectory be compared against the reference's; a campaign's point is different proteins, so design d is
   // seeded `seed + d` and draws in the exporter's own order.
@@ -438,18 +441,17 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
       }
     }
     const int na = (int)attn.size();
-    int* attnDev = uploadNew(attn.data(), attn.size());
-    float* ef = allocT<float>((size_t)n * ED_.feat);
+    BufGuard encBufs;
+    int* attnDev = encBufs.track(uploadNew(attn.data(), attn.size()));
+    float* ef = encBufs.track(allocT<float>((size_t)n * ED_.feat));
     encoderFeatures(n, M.hostF("e/coorsNm"), M.hostF("e/atomMask"), M.hostF("e/chainIid"), M.hostF("e/bondCounts"),
                     M.hostI("e/element"), M.hostI("e/charge"), ef);
-    float* meanDev = allocT<float>((size_t)na * latent);
-    float* lsDev = allocT<float>((size_t)na * latent);
+    float* meanDev = encBufs.track(allocT<float>((size_t)na * latent));
+    float* lsDev = encBufs.track(allocT<float>((size_t)na * latent));
     encode(ef, attnDev, na, meanDev, lsDev);
     sync();
     const float* mean = (const float*)host(meanDev);
     const float* ls = (const float*)host(lsDev);
-    // named apart from the DEVICE buffer `x1Ll` above: -Wall does not warn on a shadow, and the commit
-    // that hoisted this function's feature buffers was fixing a leak caused by exactly this pattern
     std::vector<float> x1LlHost((size_t)n * latent, 0.f);
     for (size_t e = 0; e < emitIdx.size(); ++e) {
       const int tok = emitIdx[e], row = within[e];
@@ -458,6 +460,7 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
         x1LlHost[(size_t)tok * latent + k] = (float)(m + (float)(noise[noiseAt + (size_t)tok * latent + k] * (float)std::exp(l)));
       }
     }
+    encBufs.clear();
     noiseAt += (size_t)n * latent;
     // 🔴 ONE UNRESOLVED INPUT ATOM MAKES EVERY LATENT NaN, and the run went on to write a design with no atoms and exit 0
     // (colabfold-cuda ffe58a5). Inverse folding starts its latents at t = 0 and needs only the CAs, so it goes ahead
@@ -527,7 +530,7 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   upload(xLl, ll0.data(), ll0.size() * 4);
   // the whole replayed stream on the device once, so no step issues an upload of its own
   const size_t noiseLen = design > 0 ? own.noise.size() : M.len("g/noise");
-  float* noiseDev = uploadNew(noise, noiseLen);
+  float* noiseDev = designBufs.track(uploadNew(noise, noiseLen));
 
   // the features: the sequence block with its 35 moving columns, and the pair block with its 30 - copied
   // afresh each design into the buffers allocated before the loop, because the step loop MUTATES both
@@ -624,8 +627,8 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
         const auto at = std::find(crdUniq.begin(), crdUniq.end(), g);
         rows[k] = (g == -1 || at == crdUniq.end()) ? -1.f : (float)p[at - crdUniq.begin()];
       }
-      float* dev = uploadNew(rows.data(), rows.size());
-      copy2d(seqF + grpOff, (size_t)seqDim * 4, dev, 37 * 4, 37 * 4, (size_t)n);
+      upload(grpDev, rows.data(), rows.size() * 4);
+      copy2d(seqF + grpOff, (size_t)seqDim * 4, grpDev, 37 * 4, 37 * 4, (size_t)n);
     }
 
     // 🔴 AND THE CHIRALITY, FITTED AGAINST THESE COORDINATES. The clean vectors rotated onto the directions
@@ -642,8 +645,8 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
       std::vector<float> rows((size_t)n * 18);
       for (int i = 0; i < n; ++i)
         for (int k = 0; k < 18; ++k) rows[(size_t)i * 18 + k] = chirOut[(size_t)i * 18 + k];
-      float* dev = uploadNew(rows.data(), rows.size());
-      copy2d(seqF + chirOff, (size_t)seqDim * 4, dev, 18 * 4, 18 * 4, (size_t)n);
+      upload(chirDev, rows.data(), rows.size() * 4);
+      copy2d(seqF + chirOff, (size_t)seqDim * 4, chirDev, 18 * 4, 18 * 4, (size_t)n);
     }
     // and the pair track's distance bins from the same coordinates
     RfdPairDistArgs pd{};
@@ -799,15 +802,16 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
     const float* pad = M.hostF("in/mask");
     for (int i = 0; i < n; ++i) if (pad[i] != 0 && emitBb[i] != 0) attn.push_back(i);
     const int na = (int)attn.size();
-    int* attnIdx = uploadNew(attn.data(), attn.size());
-    int* seqDev = uploadNew(seq.data(), seq.size());
+    BufGuard decBufs;
+    int* attnIdx = decBufs.track(uploadNew(attn.data(), attn.size()));
+    int* seqDev = decBufs.track(uploadNew(seq.data(), seq.size()));
 
-    float* feats = allocT<float>((size_t)n * DD_.feat);
+    float* feats = decBufs.track(allocT<float>((size_t)n * DD_.feat));
     decoderFeatures((const float*)host(xBb), (const float*)host(xLl), tokenType, (const int*)host(seqDev), pad, feats);
-    float* sd = allocT<float>((size_t)na * DD_.D);
-    float* dLogits = allocT<float>((size_t)na * DD_.types);
-    float* dCoors = allocT<float>((size_t)na * 111);
-    float* dPresence = allocT<float>((size_t)na * 37);
+    float* sd = decBufs.track(allocT<float>((size_t)na * DD_.D));
+    float* dLogits = decBufs.track(allocT<float>((size_t)na * DD_.types));
+    float* dCoors = decBufs.track(allocT<float>((size_t)na * 111));
+    float* dPresence = decBufs.track(allocT<float>((size_t)na * 37));
     decode(feats, attnIdx, na, sd, dLogits, dCoors, dPresence);
     sync();
 
@@ -815,6 +819,7 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
                                          (const float*)host(dCoors), (const float*)host(dPresence), emitBb,
                                          M.has("g/coordGroup") ? M.hostI("g/coordGroup") : nullptr, attn.data(),
                                          na);
+    decBufs.clear();
     // 🔴 THE SAMPLE, BEFORE ANY OF THE WRITER'S OWN STEPS, so the writer and the metrics can be held to the
     // page's. `processSampleToAtoms` takes exactly these - the decoded coordinates, the atom mask, the residue
     // types, the padding and the insertion head's logits - and does the grafting, the alignment and the naming

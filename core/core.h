@@ -13,12 +13,18 @@
 #include <functional>
 #include <initializer_list>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace mt {
 
+struct JobFailure : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
 [[noreturn]] void die(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+[[noreturn]] void dieFatal(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 // an output file opened, or the job ended naming it and the reason (die: a served job still writes its .done) - an
 // unchecked fopen handed fprintf a null and crashed the server (colabfold-cuda's openOut, #6)
 FILE* openOut(const std::string& path, const char* mode = "w");

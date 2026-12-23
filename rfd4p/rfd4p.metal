@@ -64,26 +64,32 @@ kernel void rfd4p_rms_norm2(constant RfdRms2Args& a [[buffer(0)]], uint3 tg [[th
 
 kernel void rfd4p_swiglu(LF_ARGS(RfdSwigluArgs)) {
   const ulong t = LF_INDEX;
-  if (t >= a.rows * a.I) return;
-  const uint r = lf_udiv((uint)(t / 1), a.I), i = (uint)(t - (ulong)r * a.I);
-  device const float* h = a.h + (ulong)r * 2 * a.I;
+  if (t >= a.rows * (ulong)a.I) return;
+  const ulong r = t / a.I, i = t - r * a.I;
+  device const float* h = a.h + r * 2 * (ulong)a.I;
   const float v = lf_silu(h[a.I + i]) * h[i];
   if (a.g) a.g[t] = v;
   if (a.gh) a.gh[t] = (half)v;
 }
 
-// a simdgroup a row: RMS(x) * sigmoid(gamma) + beta, one conditioning row over every row
+// a simdgroup a row: Norm(x) * sigmoid(gamma) + beta, one conditioning row over every row (ln 0: RMSNorm, 1: LayerNorm)
 kernel void rfd4p_adaln_bcast(constant RfdAdalnArgs& a [[buffer(0)]], uint3 tg [[threadgroup_position_in_grid]],
                               uint3 ng [[threadgroups_per_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                               uint lane [[thread_index_in_simdgroup]]) {
   const ulong row = (ulong)(tg.y * ng.x + tg.x) * 8 + sg;
   if (row >= a.rows) return;
   device const float* x = a.x + row * a.C;
+  float mean = 0.f;
+  if (a.ln != 0u) {
+    float sm = 0;
+    for (int c = lane; c < a.C; c += 32) sm += x[c];
+    mean = simd_sum(sm) / (float)a.C;
+  }
   float s = 0;
-  for (int c = lane; c < a.C; c += 32) { const float v = x[c]; s += v * v; }
+  for (int c = lane; c < a.C; c += 32) { const float v = x[c] - mean; s += v * v; }
   const float inv = rsqrt(simd_sum(s) / (float)a.C + a.eps);
   for (int c = lane; c < a.C; c += 32) {
-    const float v = x[c] * inv * lf_sigmoid(a.gamma[c]) + a.beta[c];
+    const float v = (x[c] - mean) * inv * lf_sigmoid(a.gamma[c]) + a.beta[c];
     if (a.y) a.y[row * a.C + c] = v;
     if (a.yh) a.yh[row * a.C + c] = (half)v;
   }
@@ -192,12 +198,16 @@ kernel void rfd4p_pair_write(constant RfdPairWriteArgs& a [[buffer(0)]], uint3 t
   const ulong row = (ulong)tg.y * ng.x + tg.x;
   if (row >= a.rows) return;
   const uint P = a.P;
-  const uint i = (uint)lf_udiv((uint)row, a.n), j = (uint)row - i * a.n;
-  device const float* pi = a.pij + (ulong)j * 2 * P;
-  device const float* pj = a.pij + (ulong)i * 2 * P + P;
+  const ulong i = row / a.n, j = row - i * a.n;
+  device const float* pi = a.pij + j * 2 * (ulong)P;
+  device const float* pj = a.pij + i * 2 * (ulong)P + P;
   device const float* pair = a.pair + row * P;
   device float* z = a.z + row * P;
-  for (uint c = tid; c < P; c += tpg.x) z[c] = pair[c] + pi[c] * pj[c];
+  if (a.mode == 0u) {
+    for (uint c = tid; c < P; c += tpg.x) z[c] = pair[c] + pi[c] * pj[c];
+  } else {
+    for (uint c = tid; c < P; c += tpg.x) z[c] = pair[c] + pi[c] + pj[c];
+  }
 }
 
 // a thread a (pair row, channel): the gate applied and the value transposed into its channel's plane
@@ -206,8 +216,10 @@ kernel void rfd4p_tri_ab(LF_ARGS(RfdTriAbArgs)) {
   if (t >= a.rows * (ulong)a.T) return;
   const ulong row = t / a.T, c = t - row * a.T;
   const ulong at = c * a.rows + row;
-  a.aT[at] = a.aP[t] * lf_sigmoid(a.aG[t]);
-  a.bT[at] = a.bP[t] * lf_sigmoid(a.bG[t]);
+  const float ga = a.gate != 0u ? lf_silu(a.aG[t]) : lf_sigmoid(a.aG[t]);
+  const float gb = a.gate != 0u ? lf_silu(a.bG[t]) : lf_sigmoid(a.bG[t]);
+  a.aT[at] = a.aP[t] * ga;
+  a.bT[at] = a.bP[t] * gb;
 }
 
 kernel void rfd4p_tri_gather(LF_ARGS(RfdTriGatherArgs)) {
@@ -220,7 +232,22 @@ kernel void rfd4p_tri_gather(LF_ARGS(RfdTriGatherArgs)) {
 kernel void rfd4p_mul_sigmoid(LF_ARGS(RfdMulSigmoidArgs)) {
   const ulong t = LF_INDEX;
   if (t >= a.n) return;
-  a.y[t] += a.x[t] * lf_sigmoid(a.g[t]);
+  const float gv = a.gate != 0u ? lf_silu(a.g[t]) : lf_sigmoid(a.g[t]);
+  a.y[t] += a.x[t] * gv;
+}
+
+kernel void rfd4p_mul_sigmoid_h(LF_ARGS(RfdMulSigmoidHArgs)) {
+  const ulong t = LF_INDEX;
+  if (t >= a.n) return;
+  const float g = (float)a.g[t];
+  a.y[t] += (float)a.x[t] * (a.gate != 0u ? lf_silu(g) : lf_sigmoid(g));
+}
+
+kernel void rfd4p_mul_sigmoid_hh(LF_ARGS(RfdMulSigmoidHHArgs)) {
+  const ulong t = LF_INDEX;
+  if (t >= a.n) return;
+  const float g = (float)a.g[t];
+  a.y[t] = (half)((float)a.y[t] + (float)a.x[t] * (a.gate != 0u ? lf_silu(g) : lf_sigmoid(g)));
 }
 
 // a simdgroup a row: LayerNorm(x) * sigmoid(gamma[row]) + beta[row] - the x-norm inside `adaptiveLayerNorm` has
@@ -239,7 +266,11 @@ kernel void rfd4p_adaln_rows_ln(constant RfdAdalnRowsLnArgs& a [[buffer(0)]], ui
   float var = 0;
   for (int c = lane; c < a.C; c += 32) { const float d = x[c] - mean; var += d * d; }
   const float inv = rsqrt(simd_sum(var) / (float)a.C + a.eps);
-  for (int c = lane; c < a.C; c += 32) a.y[row * a.C + c] = (x[c] - mean) * inv * lf_sigmoid(gm[c]) + bt[c];
+  for (int c = lane; c < a.C; c += 32) {
+    const float v = (x[c] - mean) * inv * lf_sigmoid(gm[c]) + bt[c];
+    if (a.y) a.y[row * a.C + c] = v;
+    if (a.yh) a.yh[row * a.C + c] = (half)v;
+  }
 }
 
 kernel void rfd4p_gather_rows(LF_ARGS(RfdRowsArgs)) {
@@ -277,7 +308,6 @@ kernel void rfd4p_pair_dists(LF_ARGS(RfdPairDistArgs)) {
 kernel void rfd4p_sim_step(LF_ARGS(RfdStepArgs)) {
   const ulong t = LF_INDEX;
   if (t >= a.n) return;
-  const uint tok = lf_udiv((uint)(t / a.dim), 1);
   const ulong token = t / a.dim;
   const float live = a.emit[token] != 0.f ? 1.f : 0.f;
   const float x = a.x[t], v = a.v[t];
@@ -305,7 +335,6 @@ kernel void rfd4p_sim_step(LF_ARGS(RfdStepArgs)) {
     }
   }
   a.x[t] = live != 0.f ? x + delta : 0.f;
-  (void)tok;
 }
 
 // a threadgroup a channel: the channel's mean over the emitted tokens, subtracted. One group touches one channel
@@ -314,8 +343,8 @@ kernel void rfd4p_center(constant RfdCenterArgs& a [[buffer(0)]], uint3 tg [[thr
                          uint tid [[thread_index_in_threadgroup]], uint3 tpg [[threads_per_threadgroup]]) {
   const uint c = tg.x;
   if (c >= a.dim) return;
-  threadgroup float red[8];
-  threadgroup float cnt[8];
+  threadgroup float red[32];
+  threadgroup float cnt[32];
   float sum = 0, count = 0;
   for (ulong t = tid; t < a.tokens; t += tpg.x) {
     if (a.emit[t] == 0.f) continue;
@@ -324,8 +353,8 @@ kernel void rfd4p_center(constant RfdCenterArgs& a [[buffer(0)]], uint3 tg [[thr
   }
   sum = simd_sum(sum);
   count = simd_sum(count);
-  const uint sgs = tpg.x / 32;
-  if (tid % 32 == 0) { red[tid / 32] = sum; cnt[tid / 32] = count; }
+  const uint sgs = min(max(1u, (tpg.x + 31u) / 32u), 32u);
+  if (tid % 32 == 0 && (tid / 32) < sgs) { red[tid / 32] = sum; cnt[tid / 32] = count; }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float total = 0, n = 0;
   for (uint s = 0; s < sgs; ++s) { total += red[s]; n += cnt[s]; }
@@ -342,42 +371,44 @@ kernel void rfd4p_tri_ab_hm(LF_ARGS(RfdTriAbHArgs)) {
   a.bT[t] = (half)((float)a.bP[t] * lf_sigmoid((float)a.bG[t]));
 }
 
-// the same gate with the projections' biases, as a SEPARATE kernel so the common path pays nothing: a channel
-// index costs an integer division by a runtime value, and no released checkpoint has these tensors
-// (`tri_mult_bias: false`), so the variant may be the slow one as long as it is the right one
+// the same gate with optional biases and/or SiLU gate, as a SEPARATE kernel so the common path pays nothing
 kernel void rfd4p_tri_ab_hmb(LF_ARGS(RfdTriAbHArgs)) {
   const ulong t = LF_INDEX;
   if (t >= a.rows * (ulong)a.T) return;
-  const uint c = (uint)(t / a.rows);        // channel-major: the plane this element is in
+  const ulong c = t / a.rows;        // channel-major: the plane this element is in
   const float ap = (float)a.aP[t] + (a.baP ? a.baP[c] : 0.f);
   const float ag = (float)a.aG[t] + (a.baG ? a.baG[c] : 0.f);
   const float bp = (float)a.bP[t] + (a.bbP ? a.bbP[c] : 0.f);
   const float bg = (float)a.bG[t] + (a.bbG ? a.bbG[c] : 0.f);
-  a.aT[t] = (half)(ap * lf_sigmoid(ag));
-  a.bT[t] = (half)(bp * lf_sigmoid(bg));
+  a.aT[t] = (half)(ap * (a.gate != 0u ? lf_silu(ag) : lf_sigmoid(ag)));
+  a.bT[t] = (half)(bp * (a.gate != 0u ? lf_silu(bg) : lf_sigmoid(bg)));
 }
 
 kernel void rfd4p_swiglu_h(LF_ARGS(RfdSwigluHArgs)) {
   const ulong t = LF_INDEX;
   if (t >= a.rows * (ulong)a.I) return;
-  const uint r = lf_udiv((uint)(t / a.I), 1), i = (uint)(t - (ulong)r * a.I);
-  device const half* h = a.h + (ulong)r * 2 * a.I;
+  const ulong r = t / a.I, i = t - r * a.I;
+  device const half* h = a.h + r * 2 * (ulong)a.I;
   a.g[t] = (half)(lf_silu((float)h[a.I + i]) * (float)h[i]);
 }
 
-// the hadamard pair write over a half track (see rfd4p_pair_write for why the row is the threadgroup's)
+// the hadamard / outer-sum pair write over a half track (see rfd4p_pair_write for why the row is the threadgroup's)
 kernel void rfd4p_pair_write_h(constant RfdPairWriteHArgs& a [[buffer(0)]], uint3 tg [[threadgroup_position_in_grid]],
                                uint3 ng [[threadgroups_per_grid]], uint tid [[thread_index_in_threadgroup]],
                                uint3 tpg [[threads_per_threadgroup]]) {
   const ulong row = (ulong)tg.y * ng.x + tg.x;
   if (row >= a.rows) return;
   const uint P = a.P;
-  const uint i = (uint)lf_udiv((uint)row, a.n), j = (uint)row - i * a.n;
-  device const float* pi = a.pij + (ulong)j * 2 * P;
-  device const float* pj = a.pij + (ulong)i * 2 * P + P;
+  const ulong i = row / a.n, j = row - i * a.n;
+  device const float* pi = a.pij + j * 2 * (ulong)P;
+  device const float* pj = a.pij + i * 2 * (ulong)P + P;
   device const half* pair = a.pair + row * P;
   device half* z = a.z + row * P;
-  for (uint c = tid; c < P; c += tpg.x) z[c] = (half)((float)pair[c] + pi[c] * pj[c]);
+  if (a.mode == 0u) {
+    for (uint c = tid; c < P; c += tpg.x) z[c] = (half)((float)pair[c] + pi[c] * pj[c]);
+  } else {
+    for (uint c = tid; c < P; c += tpg.x) z[c] = (half)((float)pair[c] + pi[c] + pj[c]);
+  }
 }
 
 kernel void rfd4p_add_h(LF_ARGS(RfdAddHArgs)) {

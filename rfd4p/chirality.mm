@@ -84,6 +84,7 @@ void alignChirality(int n, const float* caNm, const float* chirClean, const int*
   const int S = 6;                       // MAX_CHIRAL_SLOTS
   const int K = frameWidth - 2;          // the neighbours a frame names
   const int W = 18;                      // the packed vectors a token: S slots of three
+  const int maxOwners = n * S;
   std::vector<double> rot((size_t)n * S * 9, 0.0);
   std::vector<uint8_t> have((size_t)n * S, 0);
   for (int ci = 0; ci < n; ++ci) {
@@ -92,13 +93,14 @@ void alignChirality(int n, const float* caNm, const float* chirClean, const int*
       const size_t fr = ((size_t)ci * S + b) * frameWidth;
       if (frames[fr] < 0) continue;
       const int o0 = frames[fr], o1 = frames[fr + 1];
+      if (o0 < 0 || o0 >= n || o1 < 0 || o1 >= n) continue;
       const double ox = ((double)caNm[o0 * 3] + caNm[o1 * 3]) / 2;
       const double oy = ((double)caNm[o0 * 3 + 1] + caNm[o1 * 3 + 1]) / 2;
       const double oz = ((double)caNm[o0 * 3 + 2] + caNm[o1 * 3 + 2]) / 2;
       double C[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
       for (int k = 0; k < K; ++k) {
         const int nb = frames[fr + 2 + k];
-        if (nb < 0) continue;
+        if (nb < 0 || nb >= n) continue;
         const double sv[3] = {chirClean[(size_t)nb * W + b * 3], chirClean[(size_t)nb * W + b * 3 + 1],
                               chirClean[(size_t)nb * W + b * 3 + 2]};
         double t[3] = {caNm[nb * 3] - ox, caNm[nb * 3 + 1] - oy, caNm[nb * 3 + 2] - oz};
@@ -116,7 +118,7 @@ void alignChirality(int n, const float* caNm, const float* chirClean, const int*
       const int owner = owners[(size_t)i * S + s];
       // 🔴 A SLOT WITH NO OWNER KEEPS THE CLEAN VECTOR, and a padded token keeps zeros: the reference starts from
       // a copy of the clean array and overwrites only the slots a frame owns.
-      if (owner < 0 || !have[(size_t)owner]) continue;
+      if (owner < 0 || owner >= maxOwners || !have[(size_t)owner]) continue;
       const double* R = rot.data() + (size_t)owner * 9;
       const size_t o = (size_t)i * W + s * 3;
       const double v[3] = {chirClean[o], chirClean[o + 1], chirClean[o + 2]};

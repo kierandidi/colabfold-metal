@@ -1,12 +1,19 @@
 // Host pieces every native port's driver shares: a file written whole, the frames' superposition, and the resident
 // --serve mode the worker drives.
 #pragma once
+#include <climits>
+#include <cstdint>
 #include <cstdio>
 #include <functional>
 #include <string>
 #include <vector>
 
 namespace mt {
+// strict CLI numeric parsers: reject empty, NaN/Inf, out-of-range, and trailing characters
+bool parseStrictInt(const char* flag, const char* s, int minVal, int maxVal, int& out);
+bool parseStrictU64(const char* flag, const char* s, uint64_t& out);
+bool parseStrictDouble(const char* flag, const char* s, double minVal, bool inclusive, double& out);
+bool parseScheduleSplit(const char* s, double& splitAt, int& splitAbove);
 // written to <path>.tmp and renamed into place: a reader never sees part of it
 void writeWhole(const std::string& path, const void* data, size_t bytes);
 // --frames=<dir>: made (and its parents) where it is not there, refused by name where it cannot be (cuda/'s framesDirReady)

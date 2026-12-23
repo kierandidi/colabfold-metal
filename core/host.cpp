@@ -1,21 +1,102 @@
 // core/host.h
 #include "host.h"
+#include "core.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
+#include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 
 namespace mt {
+bool parseStrictInt(const char* flag, const char* s, int minVal, int maxVal, int& out) {
+  if (!s || !*s || s[0] == '+' || s[0] == ' ' || s[0] == '\t') {
+    fprintf(stderr, "%s=%s: expected integer\n", flag, s ? s : "");
+    return false;
+  }
+  errno = 0;
+  char* end = nullptr;
+  const long v = strtol(s, &end, 10);
+  if (errno == ERANGE || end == s || *end != '\0' || v < minVal || v > maxVal) {
+    if (maxVal == INT_MAX) fprintf(stderr, "%s=%s: expected integer >= %d\n", flag, s, minVal);
+    else fprintf(stderr, "%s=%s: expected integer in [%d, %d]\n", flag, s, minVal, maxVal);
+    return false;
+  }
+  out = (int)v;
+  return true;
+}
+bool parseStrictU64(const char* flag, const char* s, uint64_t& out) {
+  if (!s || !*s || s[0] == '-' || s[0] == '+' || s[0] == ' ' || s[0] == '\t') {
+    fprintf(stderr, "%s=%s: expected non-negative integer\n", flag, s ? s : "");
+    return false;
+  }
+  errno = 0;
+  char* end = nullptr;
+  const unsigned long long v = strtoull(s, &end, 10);
+  if (errno == ERANGE || end == s || *end != '\0') {
+    fprintf(stderr, "%s=%s: expected non-negative integer\n", flag, s);
+    return false;
+  }
+  out = (uint64_t)v;
+  return true;
+}
+bool parseStrictDouble(const char* flag, const char* s, double minVal, bool inclusive, double& out) {
+  if (!s || !*s || s[0] == '+' || s[0] == ' ' || s[0] == '\t') {
+    fprintf(stderr, "%s=%s: expected finite number\n", flag, s ? s : "");
+    return false;
+  }
+  errno = 0;
+  char* end = nullptr;
+  const double v = strtod(s, &end);
+  const bool ok = inclusive ? (v >= minVal) : (v > minVal);
+  if (errno == ERANGE || end == s || *end != '\0' || !std::isfinite(v) || !ok) {
+    fprintf(stderr, "%s=%s: expected finite number %s %.6g\n", flag, s, inclusive ? ">=" : ">", minVal);
+    return false;
+  }
+  out = v;
+  return true;
+}
+bool parseScheduleSplit(const char* s, double& splitAt, int& splitAbove) {
+  if (!s || !*s) { fprintf(stderr, "--schedule-split=<A>:<steps above>, not empty\n"); return false; }
+  const char* colon = strchr(s, ':');
+  if (!colon || colon == s || !colon[1]) {
+    fprintf(stderr, "--schedule-split=<A>:<steps above>, not %s\n", s);
+    return false;
+  }
+  std::string aStr(s, (size_t)(colon - s));
+  double a = 0; int k = 0;
+  char* endA = nullptr; errno = 0;
+  a = strtod(aStr.c_str(), &endA);
+  char* endK = nullptr;
+  const long kl = strtol(colon + 1, &endK, 10);
+  if (errno == ERANGE || endA == aStr.c_str() || *endA != '\0' || !std::isfinite(a) || a <= 0.0 ||
+      endK == colon + 1 || *endK != '\0' || kl < 1 || kl > INT_MAX) {
+    fprintf(stderr, "--schedule-split=<A>:<steps above>, not %s\n", s);
+    return false;
+  }
+  k = (int)kl;
+  splitAt = a;
+  splitAbove = k;
+  return true;
+}
 void writeWhole(const std::string& path, const void* data, size_t bytes) {
-  FILE* f = fopen((path + ".tmp").c_str(), "wb");
-  if (!f) return;
-  fwrite(data, 1, bytes, f); fclose(f);
-  rename((path + ".tmp").c_str(), path.c_str());
+  if (path == "/dev/null") return;
+  const std::string tmp = path + ".tmp";
+  FILE* f = fopen(tmp.c_str(), "wb");
+  if (!f) die("cannot write %s: %s", path.c_str(), strerror(errno));
+  const bool wrote = bytes == 0 || fwrite(data, 1, bytes, f) == bytes;
+  const int closed = fclose(f);
+  if (!wrote || closed != 0 || rename(tmp.c_str(), path.c_str()) != 0) {
+    const int err = errno;
+    unlink(tmp.c_str());
+    die("cannot write %s: %s", path.c_str(), strerror(err ? err : EIO));
+  }
 }
 bool framesDirReady(const std::string& dir) {
   for (size_t at = 1; at <= dir.size(); ++at)
@@ -32,15 +113,25 @@ FILE* openNpy(const std::string& path, const std::vector<size_t>& shape) {
   for (size_t k = 0; k < shape.size(); ++k) dims += std::to_string(shape[k]) + (shape.size() == 1 || k + 1 < shape.size() ? "," : "");
   std::string header = "{'descr': '<f4', 'fortran_order': False, 'shape': (" + dims + "), }";
   header += std::string((64 - (10 + header.size() + 1) % 64) % 64, ' ') + "\n";
-  FILE* f = fopen((path + ".tmp").c_str(), "wb");
-  if (!f) { fprintf(stderr, "cannot write %s\n", path.c_str()); exit(1); }
+  const std::string tmp = path + ".tmp";
+  FILE* f = fopen(tmp.c_str(), "wb");
+  if (!f) die("cannot write %s: %s", path.c_str(), strerror(errno));
   const unsigned short len = (unsigned short)header.size();
-  fwrite("\x93NUMPY\x01\x00", 1, 8, f); fwrite(&len, 2, 1, f); fwrite(header.data(), 1, header.size(), f);
+  if (fwrite("\x93NUMPY\x01\x00", 1, 8, f) != 8 || fwrite(&len, 2, 1, f) != 1 || fwrite(header.data(), 1, header.size(), f) != header.size()) {
+    const int err = errno;
+    fclose(f);
+    unlink(tmp.c_str());
+    die("cannot write %s: %s", path.c_str(), strerror(err ? err : EIO));
+  }
   return f;
 }
 void closeNpy(FILE* f, const std::string& path) {
-  // (and a rename that fails - the path a directory, say - is one too: it left <path>.tmp and said nothing)
-  if (fclose(f) != 0 || rename((path + ".tmp").c_str(), path.c_str()) != 0) { fprintf(stderr, "cannot write %s\n", path.c_str()); exit(1); }
+  const std::string tmp = path + ".tmp";
+  if (fclose(f) != 0 || rename(tmp.c_str(), path.c_str()) != 0) {
+    const int err = errno;
+    unlink(tmp.c_str());
+    die("cannot write %s: %s", path.c_str(), strerror(err ? err : EIO));
+  }
 }
 void softmaxRows(float* rows, size_t count, int bins) {
   for (size_t q = 0; q < count; ++q) {
@@ -107,13 +198,28 @@ void serveJobs(const char* port, const std::string& dir,
     if (input == "quit") { printf("%s: stopped\n", port); return; }
     fflush(stdout); fflush(stderr);
     int saved = dup(1), savedErr = dup(2), log = open((base + ".log").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    dup2(log, 1); dup2(log, 2); close(log);
+    if (log >= 0) { dup2(log, 1); dup2(log, 2); close(log); }
     SERVE_DONE_PATH = base + ".done";
-    int code = fold(input, flags);
+    int code = 1;
+    try {
+      code = fold(input, flags);
+    } catch (const JobFailure&) {
+      code = 1;
+      mt::sync();
+      mt::releaseScratch();
+    } catch (const std::exception& e) {
+      fprintf(stderr, "localfold-metal: %s\n", e.what());
+      code = 1;
+      mt::sync();
+      mt::releaseScratch();
+    }
     SERVE_DONE_PATH.clear();
     fflush(stdout); fflush(stderr); dup2(saved, 1); dup2(savedErr, 2); close(saved); close(savedErr);
-    FILE* df = fopen((base + ".done.tmp").c_str(), "w"); fprintf(df, "%d\n", code); fclose(df);
-    rename((base + ".done.tmp").c_str(), (base + ".done").c_str());
+    if (FILE* df = fopen((base + ".done.tmp").c_str(), "w")) {
+      fprintf(df, "%d\n", code);
+      fclose(df);
+      rename((base + ".done.tmp").c_str(), (base + ".done").c_str());
+    }
   }
 }
 }  // namespace mt

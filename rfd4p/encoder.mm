@@ -20,43 +20,78 @@
 EncDims ED_;
 
 void checkEncoderDims() {
-  auto dim = [](const char* name, int k) { return (int)M.dim(std::string("w/autoencoder.encoder.") + name, k); };
-  const EncDims want;
+  auto dim = [](const std::string& name, int k) { return (int)M.dim("w/autoencoder.encoder." + name, k); };
   ED_.D = dim("init_repr_factory.linear_out.weight", 0);
   ED_.feat = dim("init_repr_factory.linear_out.weight", 1);
   ED_.latent = dim("latent_decoder_mean_n_log_scale.1.weight", 0) / 2;
   ED_.C = dim("transformer_layers.0.mhba.adaln.to_gamma.0.weight", 1);
+  ED_.H = M.has("w/autoencoder.encoder.transformer_layers.0.mhba.mha.to_bias.weight")
+              ? dim("transformer_layers.0.mhba.mha.to_bias.weight", 0)
+              : (ED_.D % 64 == 0 ? ED_.D / 64 : 12);
   int layers = 0;
-  while (M.has("w/autoencoder.encoder.transformer_layers." + std::to_string(layers) + ".mhba.mha.to_qkv.weight")) layers += 1;
+  while (M.has("w/autoencoder.encoder.transformer_layers." + std::to_string(layers) + ".mhba.mha.to_qkv.weight"))
+    layers += 1;
   ED_.layers = layers;
-  if (ED_.D != want.D || ED_.C != want.C || ED_.feat != want.feat || ED_.latent != want.latent || ED_.layers != want.layers)
-    die("rfd4p encoder: this bundle is D=%d C=%d feat=%d latent=%d over %d layers; these kernels are built for "
-        "%d/%d/%d/%d over %d", ED_.D, ED_.C, ED_.feat, ED_.latent, ED_.layers, want.D, want.C, want.feat,
-        want.latent, want.layers);
+  const int trans2 = dim("transformer_layers.0.transition.transition.swish_linear.0.weight", 0);
+  if (ED_.D <= 0 || ED_.H <= 0 || ED_.D % ED_.H != 0 || ED_.C <= 0 || ED_.feat <= 0 || ED_.latent <= 0 ||
+      ED_.layers <= 0 || trans2 <= 0 || trans2 % (2 * ED_.D) != 0)
+    die("rfd4p encoder: invalid tensor dimensions D=%d C=%d H=%d feat=%d latent=%d layers=%d",
+        ED_.D, ED_.C, ED_.H, ED_.feat, ED_.latent, ED_.layers);
+  ED_.transExp = trans2 / (2 * ED_.D);
+  ED_.ln = M.has("w/autoencoder.encoder.transformer_layers.0.mhba.mha.node_norm.bias") ||
+           M.has("w/autoencoder.encoder.latent_decoder_mean_n_log_scale.0.bias");
+  ED_.hasPair = M.has("w/autoencoder.encoder.pair_repr_builder.init_repr_factory.linear_out.weight");
+  ED_.hasPairUpdate.assign((size_t)layers, 0);
+  ED_.P = 0;
+  ED_.T = 0;
+  if (ED_.hasPair) {
+    ED_.P = dim("pair_repr_builder.init_repr_factory.linear_out.weight", 0);
+    ED_.pairFeat = dim("pair_repr_builder.init_repr_factory.linear_out.weight", 1);
+    ED_.pairCond = M.has("w/autoencoder.encoder.pair_repr_builder.cond_factory.linear_out.weight")
+                       ? dim("pair_repr_builder.cond_factory.linear_out.weight", 1)
+                       : 0;
+    for (int l = 0; l < layers; ++l) {
+      const std::string q = "pair_update_layers." + std::to_string(l) + ".";
+      if (M.has("w/autoencoder.encoder." + q + "linear_x.weight")) {
+        ED_.hasPairUpdate[(size_t)l] = 1;
+        if (ED_.T == 0 && M.has("w/autoencoder.encoder." + q + "tri_mult_out.linear_a_p.weight"))
+          ED_.T = dim(q + "tri_mult_out.linear_a_p.weight", 0);
+      }
+    }
+  }
 }
 
 void encoderFeatures(int n, const float* coorsNm, const float* atomMask, const float* chainIid,
                      const float* bondCounts, const int* element, const int* charge, float* feats) {
   const int fdim = ED_.feat;
-  // The block offsets, read off the input's metadata because they are DERIVED FROM `feats_seq` and not a layout
-  // anybody chose: reordering that list moves every block, and the exporter writes the offsets it used.
   const int ttDim = (int)M.meta("meta/encTtDim", 32), chDim = (int)M.meta("meta/encChargeDim", 16);
   const int oAbs = (int)M.meta("meta/encOffAbs", 32), oRel = (int)M.meta("meta/encOffRel", 180);
   const int oChain = (int)M.meta("meta/encOffChain", 328), oBonds = (int)M.meta("meta/encOffBonds", 329);
   const int oElCh = (int)M.meta("meta/encOffElCh", 699);
   const int ttCreator = (int)M.meta("meta/encTtCreator", 0), elChCreator = (int)M.meta("meta/encElChCreator", 5);
-  const int slot = 8 + chDim;
   const std::string P = "autoencoder.encoder.init_repr_factory.feat_creators.";
-  const float* ttTab = M.hostF("w/" + P + std::to_string(ttCreator) + ".embedding.weight");
-  const float* elTab = M.hostF("w/" + P + std::to_string(elChCreator) + ".element_embedding.weight");
-  const float* chTab = M.hostF("w/" + P + std::to_string(elChCreator) + ".charge_embedding.weight");
+  const std::string ttName = "w/" + P + std::to_string(ttCreator) + ".embedding.weight";
+  const std::string elName = "w/" + P + std::to_string(elChCreator) + ".element_embedding.weight";
+  const std::string chName = "w/" + P + std::to_string(elChCreator) + ".charge_embedding.weight";
+  const float* ttTab = M.hostF(ttName);
+  const float* elTab = M.hostF(elName);
+  const float* chTab = M.hostF(chName);
+  const int ttRows = (int)M.dim(ttName, 0);
+  const int elRows = (int)M.dim(elName, 0), elDim = (int)M.dim(elName, 1);
+  const int chRows = (int)M.dim(chName, 0);
+  const int slot = elDim + chDim;
+  if (ttDim < 0 || oAbs < 0 || oAbs + 148 > fdim || oRel < 0 || oRel + 148 > fdim || oChain < 0 || oChain >= fdim ||
+      oBonds < 0 || oBonds + 370 > fdim || oElCh < 0 || oElCh + 37 * slot > fdim)
+    die("rfd4p encoder: feature block offsets out of bounds for width %d", fdim);
   const int* tokenType = M.hostI("in/tokenType");
 
   std::vector<float> out((size_t)n * fdim, 0.f);
   for (int i = 0; i < n; ++i) {
     float* o = out.data() + (size_t)i * fdim;
-    for (int k = 0; k < ttDim; ++k) o[k] = ttTab[(size_t)tokenType[i] * ttDim + k];
-    // the alpha carbon, if it is modelled: the relative block is measured from it
+    const int tt = tokenType[i];
+    if (tt < 0 || tt >= ttRows)
+      die("rfd4p encoder: token_type %d out of range [0, %d)", tt, ttRows);
+    for (int k = 0; k < ttDim; ++k) o[k] = ttTab[(size_t)tt * ttDim + k];
     const bool caPlaced = atomMask[i * 37 + 1] != 0;
     const float ca[3] = {caPlaced ? coorsNm[(i * 37 + 1) * 3] : 0.f, caPlaced ? coorsNm[(i * 37 + 1) * 3 + 1] : 0.f,
                          caPlaced ? coorsNm[(i * 37 + 1) * 3 + 2] : 0.f};
@@ -72,16 +107,16 @@ void encoderFeatures(int n, const float* coorsNm, const float* atomMask, const f
           o[oRel + a * 3 + k] = (float)(v - ca[k]);
         }
         const int el = element[at];
-        const int ch = std::min(10, std::max(0, charge[at] + 4));
-        for (int k = 0; k < 8; ++k) o[oElCh + a * slot + k] = elTab[(size_t)el * 8 + k];
-        for (int k = 0; k < chDim; ++k) o[oElCh + a * slot + 8 + k] = chTab[(size_t)ch * chDim + k];
+        if (el < 0 || el >= elRows)
+          die("rfd4p encoder: element %d out of range [0, %d)", el, elRows);
+        const int ch = std::min(chRows - 1, std::max(0, charge[at] + 4));
+        for (int k = 0; k < elDim; ++k) o[oElCh + a * slot + k] = elTab[(size_t)el * elDim + k];
+        for (int k = 0; k < chDim; ++k) o[oElCh + a * slot + elDim + k] = chTab[(size_t)ch * chDim + k];
       }
     }
     o[oChain] = chainIid[i];
     for (int k = 0; k < 370; ++k) o[oBonds + k] = bondCounts[(size_t)i * 370 + k];
   }
-  // 🔴 UPLOADED, NOT WRITTEN THROUGH `host()`. `host()` hands back the CPU side of a shared buffer and says
-  // "read them after a sync"; `upload` is in stream order, which is what a buffer a queued kernel will read needs.
   upload(feats, out.data(), out.size() * 4);
 }
 
@@ -91,18 +126,29 @@ void encode(const float* feats, const int* attnIdx, int na, float* mean, float* 
   float* fg = scratch<float>("enc.fg", (size_t)na * fdim);
   gatherRows(feats, fg, attnIdx, na, fdim);
   float* c = scratch<float>("enc.c", (size_t)na * C);
-  fill(c, 0, (size_t)na * C * 4);   // identically zero, as in the decoder
+  fill(c, 0, (size_t)na * C * 4);
+
+  Z z{};
+  if (ED_.hasPair && ED_.P > 0) {
+    const size_t nn = (size_t)na * na;
+    z.f = scratch<float>("enc.z", nn * ED_.P);
+    fill(z.f, 0, nn * ED_.P * 4);
+  }
 
   float* s = scratch<float>("enc.s", (size_t)na * D);
-  lin(fg, P + "init_repr_factory.linear_out.weight", s, na, fdim, D);
-  for (int l = 0; l < ED_.layers; ++l) aeLayer(P, l, s, c, na);
+  lin(fg, P + "init_repr_factory.linear_out.weight", s, na, fdim, D, opt(P + "init_repr_factory.linear_out.bias"));
+  for (int l = 0; l < ED_.layers; ++l) {
+    aeLayer(P, ED_, l, s, c, na, z);
+    if (z.f && l < (int)ED_.hasPairUpdate.size() && ED_.hasPairUpdate[(size_t)l] && ED_.T > 0)
+      pairUpdateAt(P + "pair_update_layers.", l, s, z, na, D, ED_.P, ED_.T, D_.pairWriteMode, D_.triGate);
+  }
 
   float* hn = scratch<float>("enc.hn", (size_t)na * D);
-  layerNorm(s, hn, na, D, M.f("w/" + P + "latent_decoder_mean_n_log_scale.0.weight"),
-            M.f("w/" + P + "latent_decoder_mean_n_log_scale.0.bias"));
+  normRows(s, hn, na, D, M.f("w/" + P + "latent_decoder_mean_n_log_scale.0.weight"),
+           opt(P + "latent_decoder_mean_n_log_scale.0.bias"), ED_.ln);
   float* flat = scratch<float>("enc.flat", (size_t)na * 2 * L);
-  lin(hn, P + "latent_decoder_mean_n_log_scale.1.weight", flat, na, D, 2 * L);
-  // the head's two halves, column blocks of one row: a strided copy rather than a kernel
+  lin(hn, P + "latent_decoder_mean_n_log_scale.1.weight", flat, na, D, 2 * L,
+      opt(P + "latent_decoder_mean_n_log_scale.1.bias"));
   copy2d(mean, L * 4, flat, 2 * L * 4, L * 4, na);
   copy2d(logScale, L * 4, flat + L, 2 * L * 4, L * 4, na);
 }

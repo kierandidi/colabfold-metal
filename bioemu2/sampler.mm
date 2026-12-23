@@ -157,6 +157,8 @@ void writePdb(const std::string& templatePath, const std::string& out, const std
   while (std::getline(in, line)) {
     if ((line.rfind("ATOM", 0) == 0 || line.rfind("HETATM", 0) == 0) && line.size() >= 66) {
       int atom = (int)lround(atof(line.substr(30, 8).c_str())) * 1000 + (int)lround(atof(line.substr(38, 8).c_str()));
+      if (atom < 0 || (size_t)atom * 3 + 2 >= x.size())
+        die("pdb.template atom index %d out of range for %zu atoms", atom, x.size() / 3);
       char coords[64];
       snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f", x[atom * 3], x[atom * 3 + 1], x[atom * 3 + 2]);
       line = line.substr(0, 30) + coords + line.substr(54);

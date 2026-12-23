@@ -21,6 +21,8 @@
 int sequenceForDecoder(int n, const float* logits, const int* condSeq, const int* tokenType, const float* emit,
                        int* seq) {
   int filled = 0;
+  const int stride = D_.types > 0 ? D_.types : rfd4p::tables::N_TOKENS;
+  const int nAllowed = std::min(stride, rfd4p::tables::N_TOKENS);
   for (int i = 0; i < n; ++i) {
     seq[i] = condSeq[i];
     // 🔴 ONLY AN EMITTED TOKEN WITH NO CONDITIONED RESIDUE TAKES THE ARGMAX, and the argmax is over the token
@@ -29,9 +31,9 @@ int sequenceForDecoder(int n, const float* logits, const int* condSeq, const int
     const int tt = std::max(0, std::min(rfd4p::tables::N_TOKEN_TYPES - 2, tokenType[i]));
     int best = 0;
     float bestV = -INFINITY;
-    for (int r = 0; r < rfd4p::tables::N_TOKENS; ++r) {
+    for (int r = 0; r < nAllowed; ++r) {
       if (!rfd4p::tables::ALLOWED_RESIDUE_TYPES[(size_t)tt * rfd4p::tables::N_TOKENS + r]) continue;
-      const float v = logits[(size_t)i * rfd4p::tables::N_TOKENS + r];
+      const float v = logits[(size_t)i * stride + r];
       if (v > bestV) { bestV = v; best = r; }
     }
     seq[i] = best;
@@ -49,16 +51,16 @@ rfd4p::GenOut decoderPostprocess(int n, const float* caNm, const int* seq, const
   out.residueType.assign((size_t)n, -1);
   // the decoder's rows are the ATTENDED ones; its outputs are read here against the token they came from
   std::vector<int> rowOf((size_t)n, -1);
-  for (int k = 0; k < na; ++k) rowOf[(size_t)attnIdx[k]] = k;
+  for (int k = 0; k < na; ++k) {
+    const int idx = attnIdx[k];
+    if (idx < 0 || idx >= n) die("rfd4p: decoder attention index %d out of range [0, %d)", idx, n);
+    rowOf[(size_t)idx] = k;
+  }
+  const int stride = DD_.types > 0 ? DD_.types : rfd4p::tables::N_TOKENS;
+  const int nAllowed = std::min(stride, rfd4p::tables::N_TOKENS);
   const float* pad = M.hostF("in/mask");
   for (int i = 0; i < n; ++i) {
     if (rowOf[(size_t)i] < 0) {
-      // 🔴 A TOKEN THAT IS PADDED AWAY GETS NO ATOM AT ALL, where one merely not emitted keeps its sampled
-      // alpha carbon (`formatSampleLocalLatents`). This marked the CA for both, and the mask is what
-      // `alignToInputFrame` reads to decide which atoms ANCHOR the fit onto the input - so a padded token with
-      // a conditioned coordinate became an anchor the page does not have, and the whole design came out in a
-      // frame a thousandth of an angstrom off the page's, visible in the third decimal of every coordinate.
-      // Inert until this port aligned anything: the old records skipped a token with no residue type.
       if (pad[i] != 0) {
         out.atomMask[(size_t)i * 37 + 1] = 1;
         for (int k = 0; k < 3; ++k) out.coors[(size_t)i * 111 + 3 + k] = (float)(caNm[i * 3 + k] * 10);
@@ -69,12 +71,14 @@ rfd4p::GenOut decoderPostprocess(int n, const float* caNm, const int* seq, const
     const int tt = std::max(0, std::min(rfd4p::tables::N_TOKEN_TYPES - 2, M.hostI("in/tokenType")[i]));
     int best = 0;
     float bestV = -INFINITY;
-    for (int r = 0; r < rfd4p::tables::N_TOKENS; ++r) {
+    for (int r = 0; r < nAllowed; ++r) {
       if (!rfd4p::tables::ALLOWED_RESIDUE_TYPES[(size_t)tt * rfd4p::tables::N_TOKENS + r]) continue;
-      const float v = logits[(size_t)row * rfd4p::tables::N_TOKENS + r];
+      const float v = logits[(size_t)row * stride + r];
       if (v > bestV) { bestV = v; best = r; }
     }
     const int rt = seq[i] != 0 ? seq[i] : best;
+    if (rt < 0 || rt >= rfd4p::tables::N_TOKENS)
+      die("rfd4p: residue type %d out of range [0, %d)", rt, rfd4p::tables::N_TOKENS);
     out.residueType[i] = rt;
     for (int a = 0; a < 37; ++a) {
       const bool legal = rfd4p::tables::RESTYPE_ATOM37_MASK[(size_t)rt * 37 + a] != 0;

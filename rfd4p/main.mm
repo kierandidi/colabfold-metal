@@ -523,6 +523,8 @@
 #include <fstream>
 #include <filesystem>
 #include <cerrno>
+#include <climits>
+#include <cstdlib>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -588,6 +590,16 @@ void memReport(const char* at) {
   printf("  memory %-22s %6.2f GB held (scratch %.2f, weights %.2f)\n", at, allocated() / 1e9, scratchHeld() / 1e9, M.weightBytes() / 1e9);
 }
 
+int parseStrictInt(const char* flag, const char* s, int minVal) {
+  if (!s || !*s || s[0] == '+' || s[0] == ' ' || s[0] == '\t') die("%s=%s: expected integer >= %d", flag, s ? s : "", minVal);
+  errno = 0;
+  char* end = nullptr;
+  const long v = strtol(s, &end, 10);
+  if (errno == ERANGE || end == s || *end != '\0' || v < minVal || v > INT_MAX)
+    die("%s=%s: expected integer >= %d", flag, s, minVal);
+  return (int)v;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -608,20 +620,17 @@ int main(int argc, char** argv) {
     else if (!strncmp(a, "--out=", 6)) outPath = a + 6;
     else if (!strncmp(a, "--job=", 6)) job = a + 6;
     else if (!strncmp(a, "--work-dir=", 11)) workDir = a + 11;
-    else if (!strncmp(a, "--seed=", 7)) seed = a + 7;
-    else if (!strncmp(a, "--designs=", 10)) designs = atoi(a + 10);
+    else if (!strncmp(a, "--seed=", 7)) {
+      parseStrictInt("--seed", a + 7, 0);
+      seed = a + 7;
+    }
+    else if (!strncmp(a, "--designs=", 10)) designs = parseStrictInt("--designs", a + 10, 1);
     else if (!strncmp(a, "--metrics=", 10)) metricsPath = a + 10;
     else if (!strncmp(a, "--dump-sample=", 14)) dumpSample = a + 14;
-    // 🔴 `--refold[=af3|af2]`: UPSTREAM'S REFOLDING ORACLE, which needs no change to the oracle ports at all -
-    // af3/, af2/ and ef2/ all take `--job=` through `lf::standalone::main`, and `--model=`,
-    // `--msa-mask=` and `--template-pad=` are featuriser flags that layer already forwards. `--refold=af2`
-    // additionally wants `--raw-confidences` - the PAE head's logits at full precision, which the oracle
-    // reduces per chain pair - and af2/ has that now, so both oracles run.
     else if (!strcmp(a, "--refold")) refold = "af3";
     else if (!strncmp(a, "--refold=", 9)) refold = a + 9;
-    // cuda/rfd4p's own flags, so a command that drives one port drives the other
-    else if (!strncmp(a, "--recycles=", 11)) recycles = atoi(a + 11);
-    else if (!strncmp(a, "--repeat=", 9)) repeat = atoi(a + 9);
+    else if (!strncmp(a, "--recycles=", 11)) recycles = parseStrictInt("--recycles", a + 11, 1);
+    else if (!strncmp(a, "--repeat=", 9)) repeat = parseStrictInt("--repeat", a + 9, 0);
     else if (!strcmp(a, "--no-insertion")) NO_INSERTION = true;
     // 🔴 ...AND THE FEATURISER'S OWN, FORWARDED RATHER THAN REFUSED. `--config=` and `--example=` are read by
     // the featuriser and by nothing in this port, which is why cuda/rfd4p keeps a FEATURISER_ONLY list: a flag
@@ -757,8 +766,8 @@ int main(int argc, char** argv) {
   // `shared/rfd4p/features.js` through the input directory; nothing about a molecule is decided here yet.
   const float* seqF = M.f("in/seq");
   const float* cond0 = M.f("in/cond0");
-  const float* pairF = M.f("in/pair");
-  const float* pairCondF = M.f("in/pairCond");
+  const float* pairF = (D_.P > 0 && M.has("in/pair")) ? M.f("in/pair") : nullptr;
+  const float* pairCondF = (D_.P > 0 && M.has("in/pairCond")) ? M.f("in/pairCond") : nullptr;
 
   // the attended tokens, as indices: `attn = padding_mask & ~is_in_context_conditioning`, which the input dir
   // carries ready-made. The autoencoder runs over these rows and nothing else.
@@ -777,22 +786,26 @@ int main(int argc, char** argv) {
   // 🔴 THE GATE KEEPS THE TRACK IN THE ARM'S OWN PRECISION, so what it holds is what ships: under `--f16` the
   // pair track is half here too, and the comparisons go through a float copy rather than a float track.
   Z zInit;
-  if (HALF) zInit.h = allocT<half>(nn * D_.P); else zInit.f = allocT<float>(nn * D_.P);
-  float* zCmp = allocT<float>(nn * D_.P);
-  auto asFloat = [&](Z zz) {
+  float* zCmp = nullptr;
+  if (D_.P > 0) {
+    if (HALF) zInit.h = allocT<half>(nn * D_.P); else zInit.f = allocT<float>(nn * D_.P);
+    zCmp = allocT<float>(nn * D_.P);
+  }
+  auto asFloat = [&](Z zz) -> float* {
+    if (D_.P <= 0 || !zz.any()) return nullptr;
     if (!zz.h) return zz.f;
     toFloat(zz.h, zCmp, nn * D_.P);
     return zCmp;
   };
   float* c1 = allocT<float>((size_t)n * D_.C);
   float* bbCaS = allocT<float>((size_t)n * 3);
-  float* latentsS = allocT<float>((size_t)n * 32);
-  float* logitsS = allocT<float>((size_t)n * 147);
-  float* insertionS = allocT<float>(nn);
+  float* latentsS = allocT<float>((size_t)n * D_.latent);
+  float* logitsS = (D_.hasSeqReadout && D_.types > 0) ? allocT<float>((size_t)n * D_.types) : nullptr;
+  float* insertionS = D_.hasInsertion ? allocT<float>(nn) : nullptr;
 
   condC(cond0, c, n);
   initSingle(seqF, sInit);
-  initPair(pairF, pairCondF, zInit);
+  if (D_.P > 0 && pairF) initPair(pairF, pairCondF, zInit);
 
   // 🔴 `--repeat=N`: THE TRUNK ON A CLOCK, as cuda/rfd4p's own arm is - it compares nothing and gates nothing,
   // it prices a pass. The state is re-zeroed every time because the first cycle's input IS the init product
@@ -800,14 +813,16 @@ int main(int argc, char** argv) {
   if (repeat > 0) {
     float* rs = allocT<float>((size_t)n * D_.D);
     Z rz;
-    if (HALF) rz.h = allocT<half>(nn * D_.P); else rz.f = allocT<float>(nn * D_.P);
+    if (D_.P > 0) {
+      if (HALF) rz.h = allocT<half>(nn * D_.P); else rz.f = allocT<float>(nn * D_.P);
+    }
     float* rbb = allocT<float>((size_t)n * 3);
-    float* rll = allocT<float>((size_t)n * 32);
-    float* rlg = allocT<float>((size_t)n * 147);
+    float* rll = allocT<float>((size_t)n * D_.latent);
+    float* rlg = (D_.hasSeqReadout && D_.types > 0) ? allocT<float>((size_t)n * D_.types) : nullptr;
     double ms = 0;
     for (int i = 0; i < repeat; ++i) {
       fill(rs, 0, (size_t)n * D_.D * 4);
-      fill(rz.h ? (void*)rz.h : (void*)rz.f, 0, nn * D_.P * (rz.h ? 2 : 4));
+      if (D_.P > 0 && rz.any()) fill(rz.h ? (void*)rz.h : (void*)rz.f, 0, nn * D_.P * (rz.h ? 2 : 4));
       mt::sync();
       const double t0 = now();
       trunkForward(seqF, cond0, M.has("in/cond1") ? M.f("in/cond1") : cond0, pairF, pairCondF, D_.nRecycle,
@@ -880,56 +895,37 @@ int main(int argc, char** argv) {
     // layer 11 stops being indistinguishable from drift, and is what bioemu2's oracle arm does.
     {
       const float* cc = D_.nRecycle > 1 ? (condC(M.f("in/cond1"), c1, n), c1) : c;
-      const char* zFrom = "zInit";
-      // 🔴 LAYER 0 IS HELD ONLY AT ONE RECYCLE, AND THE REASON IS THE ORACLE'S AND NOT THIS PORT'S: the stages
-      // it records are the LAST cycle's, and that cycle's layer 0 reads s_init + Lin(RMSNorm(s of the cycle
-      // before)) rather than s_init itself. Nothing in the dump is that tensor, so feeding this arm `o/sInit` at
-      // two recycles compares the right kernel against the wrong input - measured 1.8e-1, which is what said so.
-      // The chained arm holds it instead, and s1 onwards are held here either way.
+      std::string zFrom = "zInit";
       const int first = D_.nRecycle > 1 ? 1 : 0;
       if (first) printf("  %-24s (the oracle records the last cycle only - held by the chained arm)\n", "stage s0, z0");
       if (first) { zFrom = "z0"; }
       for (int i = first; i < D_.layers; ++i) {
         const std::string sFrom = i == 0 ? "o/sInit" : "o/s" + std::to_string(i - 1);
         copy(s, M.f(sFrom), (size_t)n * D_.D * 4);
-        loadZ(std::string("o/") + zFrom);
+        loadZ("o/" + zFrom);
         tokenLayer(i, s, z, cc);
         check(("stage s" + std::to_string(i)).c_str(), "s" + std::to_string(i), s, (size_t)n * D_.D, bound);
-        if (i < D_.layers - 1 && i % 2 == 0) {
+        if (i < (int)D_.hasPairUpdate.size() && D_.hasPairUpdate[(size_t)i]) {
           copy(s, M.f("o/s" + std::to_string(i)), (size_t)n * D_.D * 4);
           pairUpdate(i, s, z);
           check(("stage z" + std::to_string(i)).c_str(), "z" + std::to_string(i), asFloat(z), nn * D_.P, bound);
-          zFrom = strdup(("z" + std::to_string(i)).c_str());
+          zFrom = "z" + std::to_string(i);
         }
       }
       copy(s, M.f("o/s"), (size_t)n * D_.D * 4);
       heads(s, bbCaS, latentsS, logitsS, insertionS);
       check("stage bb_ca", "bbCa", bbCaS, (size_t)n * 3, bound);
-      check("stage local_latents", "localLatents", latentsS, (size_t)n * 32, bound);
-      check("stage logits", "logits", logitsS, (size_t)n * 147, bound);
+      check("stage local_latents", "localLatents", latentsS, (size_t)n * D_.latent, bound);
+      check("stage logits", "logits", logitsS, (size_t)n * D_.types, bound);
       check("stage insertion", "insertion", insertionS, nn, bound);
     }
 
     // ---- arm 2: the whole trunk, chained -------------------------------------------------------------------
-    // 🔴 EVERY CYCLE BUT THE LAST IS RUN WITHOUT COMPARING ANYTHING, because the oracle records the LAST cycle's
-    // stages: a two-recycle run writes one s0..s13 and it is the second pass's. So the stages of the earlier
-    // cycles are held only by the one they produce - which is why `--recycles=2` is the arm that exercises the
-    // cycle projections and the second conditioning at all, and why cuda/rfd4p runs both.
-    // 🔴 ITS OWN BUFFERS, ZEROED BY THE ALLOCATOR, AND NOT ARM 1'S ZEROED AGAIN. The first cycle's answer is a
-    // property of the state being zero (RMSNorm(0) is 0 and the projections have no bias, so the cycle's input
-    // IS the init product), and arm 1 leaves its own s and z in those buffers - which is how this read relRMS
-    // 1.9e-1 once, a plausible structure with every stage wrong and nothing in the recycle code touched.
-    // 🔴 AND ZEROING THEM WITH `fill` IS NOT THE FIX, WHICH COST AN HOUR TO SEE: `fill` memsets on the HOST
-    // when the device looks idle, so it can land while the dispatches that wrote those buffers are still in
-    // flight - the GPU's writes then arrive AFTER the zeroing and the state is not zero at all. It showed as a
-    // chained trunk that was right seven runs in eight and 7.2e-5 in the eighth, from the same bytes: a
-    // difference between runs is a race, never a precision question. A fresh allocation cannot be raced.
     float* sc = allocT<float>((size_t)n * D_.D);
     s = sc;
     if (z.h) z.h = allocT<half>(nn * D_.P); else z.f = allocT<float>(nn * D_.P);
     for (int cycle = 0; cycle < D_.nRecycle; ++cycle) {
       recycleIn(sInit, zInit, s, z);
-      // the conditioning of every cycle after the first is built from the `recycleRemaining` features
       const float* cc = c;
       if (cycle > 0) {
         if (!M.has("in/cond1")) die("a %d-recycle input with no in/cond1", D_.nRecycle);
@@ -940,20 +936,20 @@ int main(int argc, char** argv) {
       for (int i = 0; i < D_.layers; ++i) {
         tokenLayer(i, s, z, cc);
         if (last) check(("chained s" + std::to_string(i)).c_str(), "s" + std::to_string(i), s, (size_t)n * D_.D, chainedBound);
-        if (i < D_.layers - 1 && i % 2 == 0) {
+        if (i < (int)D_.hasPairUpdate.size() && D_.hasPairUpdate[(size_t)i]) {
           pairUpdate(i, s, z);
           if (last) check(("chained z" + std::to_string(i)).c_str(), "z" + std::to_string(i), asFloat(z), nn * D_.P, chainedBound);
         }
       }
     }
     float* bbCa = allocT<float>((size_t)n * 3);
-    float* latents = allocT<float>((size_t)n * 32);
-    float* logits = allocT<float>((size_t)n * 147);
+    float* latents = allocT<float>((size_t)n * D_.latent);
+    float* logits = allocT<float>((size_t)n * D_.types);
     float* insertion = allocT<float>(nn);
     heads(s, bbCa, latents, logits, insertion);
     check("chained bb_ca", "bbCa", bbCa, (size_t)n * 3, chainedBound);
-    check("chained local_latents", "localLatents", latents, (size_t)n * 32, chainedBound);
-    check("chained logits", "logits", logits, (size_t)n * 147, chainedBound);
+    check("chained local_latents", "localLatents", latents, (size_t)n * D_.latent, chainedBound);
+    check("chained logits", "logits", logits, (size_t)n * D_.types, chainedBound);
     // 🔴 REPORTED, NOT GATED, AND THE ARM BELOW IS WHAT GATES IT. Measured: fed the reference's own single
     // track this head reads 4.8e-7, and fed ours it reads 1.5e-6 - a dot product over 768 channels of a track
     // carrying 6.3e-7, with the cancellation a difference of large sums brings, so it amplifies its input about
@@ -1010,14 +1006,12 @@ int main(int argc, char** argv) {
         }
       }
 
-      float* full = allocT<float>((size_t)n * DD_.D);
       auto scattered = [&](const float* src, int width) {
         float* out = scratch<float>("gate.scatter", (size_t)n * width);
         fill(out, 0, (size_t)n * width * 4);
         scatterRows(src, out, attnIdx, na, width);
         return out;
       };
-      (void)full;
       check("decoder s_init", "d/sInit", scattered(sInitD, DD_.D), (size_t)n * DD_.D, decBound);
       // layer 0's two internals: its input is the exact s_init, so these are per-stage numbers too
       check("decoder ada0", "d/ada0", scattered(ada0, DD_.D), (size_t)n * DD_.D, decBound);

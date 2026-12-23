@@ -313,7 +313,7 @@ std::string EF2_MSA_DRAW = "slot";
 bool msaDrawFlag(const char* f) {
   if (strncmp(f, "--msa-draw=", 11)) return false;
   std::string v = f + 11;
-  if (v != "slot" && v != "native") throw std::runtime_error("--msa-draw=" + v + ": not slot or native");
+  if (v != "slot" && v != "native") die("--msa-draw=%s: not slot or native", v.c_str());
   EF2_MSA_DRAW = v;
   return true;
 }
