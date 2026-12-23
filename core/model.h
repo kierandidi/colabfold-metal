@@ -3,13 +3,33 @@
 // names a weight walk gives them ("f/...", "c/..."), the input's as they are named, metadata as "meta/<key>".
 #pragma once
 #include "core.h"
+#include <cctype>
+#include <cstdlib>
 #include <functional>
+#include <istream>
 #include <map>
 #include <set>
 #include <string>
 #include <vector>
 
 namespace mt {
+
+// Strictly parse a `model.idx` metadata value token (rejecting trailing garbage such as "1x").
+inline bool parseMetaDouble(const std::string& raw, double& out) {
+  if (raw.empty() || std::isspace((unsigned char)raw[0])) return false;
+  char* end = nullptr;
+  const double v = std::strtod(raw.c_str(), &end);
+  if (end != raw.c_str() + raw.size()) return false;
+  out = v;
+  return true;
+}
+
+// Parse the single value token of a `m <name> <val>` metadata line, rejecting missing or extra tokens.
+inline bool parseMetaValueFromStream(std::istream& ls, std::string& raw, double& out) {
+  std::string extra;
+  if (!(ls >> raw) || (ls >> extra)) return false;
+  return parseMetaDouble(raw, out);
+}
 struct Tensor {
   float* f32 = nullptr; half* f16 = nullptr; int* i32 = nullptr;
   std::vector<int64_t> shape;
@@ -50,6 +70,10 @@ class Model {
   bool has(const std::string& name) const { return t.count(name) || metaV.count(name); }
   double meta(const std::string& name) const;
   double meta(const std::string& name, double fallback) const { auto it = metaV.find(name); return it == metaV.end() ? fallback : it->second; }
+  const std::string* metaRawToken(const std::string& name) const {
+    auto it = metaRaw.find(name);
+    return it == metaRaw.end() ? nullptr : &it->second;
+  }
   // a tensor as float32 / float16 (made from the other once and kept), an input's integers
   const float* f(const std::string& name);
   const half* h(const std::string& name);
@@ -77,7 +101,7 @@ class Model {
   // every entry `from<k>` exchanged with `to<k>` (moved where there is no `to<k>`): one batch put in place of another
   // (OpenDDE's structural tokens: sbatch.* for batch.* and back)
   void swapPrefix(const std::string& to, const std::string& from);
-  std::set<std::string> swapMovedT, swapMovedM;     // (what the last swapPrefix moved for want of a `to<k>`: put back by the next)
+  std::set<std::string> swapMovedT, swapMovedM, swapMovedMRaw;     // (what the last swapPrefix moved for want of a `to<k>`: put back by the next)
   // the float32 copies of half tensors made on demand: dropped (a stage that read them is done)
   void dropFloatCopies(const std::string& prefix);
   // the weights whose names `want` picks and whose every element is exactly zero (a NaN is not zero): read on the host
@@ -95,6 +119,7 @@ class Model {
   std::vector<void*> residentMaps;      // (the shards the resident matrices are read from, mapped for the process)
   std::set<std::string> retired;
   std::map<std::string, double> metaV;
+  std::map<std::string, std::string> metaRaw;
   std::map<std::string, void*> derivedW;
   std::vector<void*> inputBuffers;
   std::vector<std::string> inputNames;

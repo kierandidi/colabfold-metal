@@ -170,7 +170,7 @@ void Model::swapPrefix(const std::string& to, const std::string& from) {
       else std::swap(a->second, b->second);
     }
   };
-  swapIn(t, swapMovedT); swapIn(metaV, swapMovedM);
+  swapIn(t, swapMovedT); swapIn(metaV, swapMovedM); swapIn(metaRaw, swapMovedMRaw);
 }
 void Model::dropFloatCopies(const std::string& prefix) {
   for (auto& [name, x] : t)
@@ -493,7 +493,14 @@ void Model::loadBundleWalk(const std::string& dir, const std::vector<std::string
   };
   for (const std::string& line : lines) {
     std::istringstream in(line); char kind; std::string name; in >> kind >> name;
-    if (kind == 'm') { double v; in >> v; metaV[name] = v; continue; }
+    if (kind == 'm') {
+      std::string raw; double v = 0.0;
+      if (!parseMetaValueFromStream(in, raw, v))
+        die("the weight walk: malformed metadata line for %s", name.c_str());
+      metaV[name] = v;
+      metaRaw[name] = raw;
+      continue;
+    }
     if (kind == 'b') {
       std::string from; size_t first, n; in >> from >> first >> n;
       auto it = src.find(from);
@@ -640,8 +647,17 @@ void Model::loadInput(const std::string& dir) {
   close(fd);
   std::string line;
   while (std::getline(idx, line)) {
-    std::istringstream ls(line); char kind; std::string name; ls >> kind >> name;
-    if (kind == 'm') { double v; ls >> v; metaV[name] = v; inputNames.push_back(name); continue; }
+    std::istringstream ls(line); char kind; std::string name;
+    if (!(ls >> kind >> name)) continue;
+    if (kind == 'm') {
+      std::string raw; double v = 0.0;
+      if (!parseMetaValueFromStream(ls, raw, v))
+        die("%s/model.idx: invalid metadata line for %s", dir.c_str(), name.c_str());
+      metaV[name] = v;
+      metaRaw[name] = raw;
+      inputNames.push_back(name);
+      continue;
+    }
     size_t off, n; ls >> off >> n;
     if ((off + n) * 4 > bytes) die("%s/model.bin is shorter than its index", dir.c_str());
     Tensor x; x.n = n; x.shape = {(int64_t)n}; x.segment = 0;
@@ -660,6 +676,7 @@ void Model::unloadInput() {
       t.erase(it);
     }
     metaV.erase(n);
+    metaRaw.erase(n);
   }
   inputNames.clear();
   for (void* b : inputBuffers) release(b);

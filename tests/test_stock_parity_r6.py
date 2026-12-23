@@ -127,6 +127,8 @@ def _read(rel: str) -> str:
                 "const double t = m.ts[(size_t)st]",
                 "rfd4p_policy::scaleTsrGt(",
                 "rfd4p_policy::validChiralSpan(",
+                "rfd4p_policy::parseExactIntMetaString(",
+                "M.metaRawToken(key)",
                 "rfd4p_policy::computeSimStepCoefs(",
                 "a.alphaX = (float)sc.alphaX;",
                 "a.alphaV = (float)sc.alphaV;",
@@ -140,6 +142,23 @@ def _read(rel: str) -> str:
                 'exactIntMeta("meta/chirOff", -1)',
                 'exactIntMetaRequired("meta/steps")',
                 "a.param = (uint)m.outputParam;",
+            ],
+        ),
+        (
+            "core/model.h",
+            [
+                "parseMetaDouble(",
+                "parseMetaValueFromStream(",
+                "metaRawToken(",
+                "std::map<std::string, std::string> metaRaw;",
+            ],
+        ),
+        (
+            "core/model.cpp",
+            [
+                "parseMetaValueFromStream(ls, raw, v)",
+                "metaRaw[name] = raw;",
+                "metaRaw.erase(n);",
             ],
         ),
         (
@@ -290,6 +309,7 @@ def test_stock_parity_static_markers(rel: str, required: list[str]) -> None:
 # ------------------------------------------------------------------ 2. Full clang++ C++17 syntax check
 
 MODIFIED_MM_FILES: list[tuple[str, str]] = [
+    ("core", "core/model.cpp"),
     ("af2", "af2/main.mm"),
     ("af2", "af2/templates.mm"),
     ("af3", "af3/atom.mm"),
@@ -367,10 +387,12 @@ HOST_HARNESS_SRC = r"""
 #include <fstream>
 #include <map>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "core/model.h"
 #include "af2/score_policy.h"
 #include "af3/cyclic_policy.h"
 #include "ef2/walks.inc"
@@ -692,9 +714,28 @@ static void test_rfd4p() {
       const double gtK16 = rfd4p_policy::scaleTsrGt(baseGt[18], td, 16.0, 1e145);
       assert(approx(gtK16, baseGt[18] / 256.0, 1e-12));
     }
-    // v4/v5/v6 Finding 2: non-integer / non-finite metadata floats (e.g. -0.5 on chirOff, 0.5 on sampBbCenter)
-    // rejected before int/bool conversion, and chirOff = INT_MAX rejected without signed overflow
+    // v4/v5/v6/v7 Finding 2: strict model.idx token parsing (reject "1x", missing/extra tokens),
+    // exact decimal integer token check (reject "1.00000000000000001", accept "1", "-1", "1.0", "1e2", "0"),
+    // non-integer / non-finite metadata floats rejected, and chirOff = INT_MAX rejected without signed overflow
     {
+      double md = 0.0;
+      std::string rawTok;
+      assert(!mt::parseMetaDouble("1x", md));
+      assert(!mt::parseMetaDouble("", md));
+      assert(!mt::parseMetaDouble(" 1", md));
+      assert(mt::parseMetaDouble("1", md) && md == 1.0);
+      assert(mt::parseMetaDouble("1.00000000000000001", md) && md == 1.0);
+      {
+        std::istringstream bad1("1x");
+        assert(!mt::parseMetaValueFromStream(bad1, rawTok, md));
+        std::istringstream bad2("1 2");
+        assert(!mt::parseMetaValueFromStream(bad2, rawTok, md));
+        std::istringstream bad3("");
+        assert(!mt::parseMetaValueFromStream(bad3, rawTok, md));
+        std::istringstream ok1("1.00000000000000001");
+        assert(mt::parseMetaValueFromStream(ok1, rawTok, md) && rawTok == "1.00000000000000001");
+      }
+
       int parsed = 99;
       assert(!rfd4p_policy::parseExactIntMeta(-0.5, parsed));
       assert(!rfd4p_policy::parseExactIntMeta(0.5, parsed));
@@ -706,6 +747,27 @@ static void test_rfd4p() {
       assert(rfd4p_policy::parseExactIntMeta(-1.0, parsed) && parsed == -1);
       assert(rfd4p_policy::parseExactIntMeta(30.0, parsed) && parsed == 30);
 
+      assert(!rfd4p_policy::parseExactIntMetaString("1.00000000000000001", parsed));
+      assert(!rfd4p_policy::parseExactIntMetaString("1x", parsed));
+      assert(!rfd4p_policy::parseExactIntMetaString("-0.5", parsed));
+      assert(!rfd4p_policy::parseExactIntMetaString("0.5", parsed));
+      assert(!rfd4p_policy::parseExactIntMetaString("2147483648", parsed));
+      assert(!rfd4p_policy::parseExactIntMetaString("-2147483649", parsed));
+      assert(!rfd4p_policy::parseExactIntMetaString("nan", parsed));
+      assert(!rfd4p_policy::parseExactIntMetaString("inf", parsed));
+      assert(!rfd4p_policy::parseExactIntMetaString("1e20", parsed));
+      assert(!rfd4p_policy::parseExactIntMetaString("100e-3", parsed));
+      assert(rfd4p_policy::parseExactIntMetaString("1", parsed) && parsed == 1);
+      assert(rfd4p_policy::parseExactIntMetaString("-1", parsed) && parsed == -1);
+      assert(rfd4p_policy::parseExactIntMetaString("1.0", parsed) && parsed == 1);
+      assert(rfd4p_policy::parseExactIntMetaString("1e2", parsed) && parsed == 100);
+      assert(rfd4p_policy::parseExactIntMetaString("0", parsed) && parsed == 0);
+      assert(rfd4p_policy::parseExactIntMetaString("-0.0", parsed) && parsed == 0);
+      assert(rfd4p_policy::parseExactIntMetaString("100e-2", parsed) && parsed == 1);
+      assert(rfd4p_policy::parseExactIntMetaString("1.5e1", parsed) && parsed == 15);
+      assert(rfd4p_policy::parseExactIntMetaString("2147483647", parsed) && parsed == INT_MAX);
+      assert(rfd4p_policy::parseExactIntMetaString("-2147483648", parsed) && parsed == INT_MIN);
+
       assert(!rfd4p_policy::validChiralSpan(897, INT_MAX, 8, 100u));
       assert(!rfd4p_policy::validChiralSpan(897, INT_MAX - 10, 8, 100u));
       assert(!rfd4p_policy::validChiralSpan(897, -1, 8, 100u));
@@ -713,8 +775,8 @@ static void test_rfd4p() {
       assert(!rfd4p_policy::validChiralSpan(897, 0, 2, 100u));
       assert(rfd4p_policy::validChiralSpan(897, 879, 8, 100u));
     }
-    // v5/v6 Finding 3: --job spec pre-validation rejects vf_tsr tsr_k <= 0 / tsr_sigma < 0 and YAML string
-    // scalars (.nan, .inf, -.inf, -1e-3, 1e400, non-numeric) before featurise::run
+    // v5/v6/v7 Finding 3: --job spec pre-validation rejects vf_tsr tsr_k <= 0 / tsr_sigma < 0 and ALL
+    // string-typed YAML scalars (including 1e-3, 0e0, .nan, .inf, -.inf, -1e-3) before featurise::run
     {
       const std::string badJson =
           "{\"contig\":\"50\",\"sampling\":{\"bb_ca\":{\"simulation_step_params\":"
@@ -729,24 +791,28 @@ static void test_rfd4p() {
           "      tsr_k: -2\n";
       assert(!rfd4p_policy::validateJobSpecTsrParams(badYaml).empty());
 
-      for (const char* badScalar : {".nan", ".NaN", ".inf", "+.inf", "-.inf", "-1e-3", "0e0", "1e400", "abc", "true"}) {
+      for (const char* badScalar :
+           {"1e-3", "0e0", ".nan", ".NaN", ".inf", "+.inf", "-.inf", "-1e-3", "1e400", "abc", "\"0.001\"", "true"}) {
         const std::string yK =
             std::string("contig: \"50\"\nsampling:\n  bb_ca:\n    step:\n      tsr_k: ") + badScalar + "\n";
-        assert(!rfd4p_policy::validateJobSpecTsrParams(yK).empty());
+        const std::string errK = rfd4p_policy::validateJobSpecTsrParams(yK);
+        assert(!errK.empty() && errK.find("plain numeric literal") != std::string::npos);
       }
-      for (const char* badSigma : {".nan", ".inf", "-.inf", "-1e-3", "1e400", "abc", "false"}) {
+      for (const char* badSigma :
+           {"1e-3", "0e0", ".nan", ".inf", "-.inf", "-1e-3", "1e400", "abc", "\"0.001\"", "false"}) {
         const std::string yS =
             std::string("contig: \"50\"\nsampling:\n  bb_ca:\n    step:\n      tsr_sigma: ") + badSigma + "\n";
-        assert(!rfd4p_policy::validateJobSpecTsrParams(yS).empty());
+        const std::string errS = rfd4p_policy::validateJobSpecTsrParams(yS);
+        assert(!errS.empty() && errS.find("plain numeric literal") != std::string::npos);
       }
-      const std::string goodYamlSci =
+      const std::string goodYamlPlain =
           "contig: \"50\"\n"
           "sampling:\n"
           "  bb_ca:\n"
           "    step:\n"
-          "      tsr_k: 1e-3\n"
-          "      tsr_sigma: 0e0\n";
-      assert(rfd4p_policy::validateJobSpecTsrParams(goodYamlSci).empty());
+          "      tsr_k: 0.001\n"
+          "      tsr_sigma: 0.0\n";
+      assert(rfd4p_policy::validateJobSpecTsrParams(goodYamlPlain).empty());
 
       const std::string badNegSigma =
           "{\"contig\":\"50\",\"sampling\":{\"bb_ca\":{\"step\":{\"tsr_sigma\":-0.1}}}}";
@@ -1048,10 +1114,12 @@ def test_cpp17_host_harnesses(tmp_path: Path) -> None:
     src = tmp_path / "harness.cpp"
     exe = tmp_path / "harness"
     src.write_text(HOST_HARNESS_SRC, encoding="utf-8")
+    extra = [] if sys.platform == "darwin" else ["-D_Float16=__fp16"]
     comp = subprocess.run(
         [
-            "clang++", "-std=c++17", "-Wall", "-Wno-unused-function",
+            "clang++", "-std=c++17", *extra, "-Wall", "-Wno-unused-function",
             "-I", str(ROOT),
+            "-I", str(ROOT / "core"),
             "-I", str(ROOT / "cpp"),
             "-I", str(ROOT / "cpp" / "featurise"),
             str(src), "-o", str(exe), "-pthread",

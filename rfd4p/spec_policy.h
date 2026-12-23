@@ -4,57 +4,17 @@
 
 #include "policy.h"
 #include "rfd4p/featurise/yaml.h"
-#include <cctype>
-#include <cerrno>
-#include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace rfd4p_policy {
 
-// Strictly parse a decimal (optionally scientific-notation) finite floating-point scalar
-// delivered as a string by yaml.h (e.g. "-1e-3", "1e-3"), rejecting ".nan", ".inf", "-.inf",
-// non-numeric strings, and out-of-range values.
-inline bool parseStrictFiniteDouble(const std::string& raw, double& out) {
-  size_t a = 0, b = raw.size();
-  while (a < b && std::isspace((unsigned char)raw[a])) ++a;
-  while (b > a && std::isspace((unsigned char)raw[b - 1])) --b;
-  if (a == b) return false;
-  const std::string s = raw.substr(a, b - a);
-  size_t i = 0;
-  if (s[i] == '+' || s[i] == '-') ++i;
-  const size_t intStart = i;
-  while (i < s.size() && std::isdigit((unsigned char)s[i])) ++i;
-  const bool hasInt = i > intStart;
-  bool hasFrac = false;
-  if (i < s.size() && s[i] == '.') {
-    ++i;
-    const size_t fracStart = i;
-    while (i < s.size() && std::isdigit((unsigned char)s[i])) ++i;
-    hasFrac = i > fracStart;
-  }
-  if (!hasInt && !hasFrac) return false;
-  if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
-    ++i;
-    if (i < s.size() && (s[i] == '+' || s[i] == '-')) ++i;
-    const size_t expStart = i;
-    while (i < s.size() && std::isdigit((unsigned char)s[i])) ++i;
-    if (i == expStart) return false;
-  }
-  if (i != s.size()) return false;
-  errno = 0;
-  char* end = nullptr;
-  const double val = std::strtod(s.c_str(), &end);
-  if (end != s.c_str() + s.size() || errno == ERANGE || !std::isfinite(val)) return false;
-  out = val;
-  return true;
-}
-
 // Validate vf_tsr parameters in a JSON/YAML job spec before invoking rfd4p::featurise::run,
-// so invalid tsr_k <= 0 or tsr_sigma < 0 fail fast before buildSchedule computes gt = inf/NaN.
+// so invalid tsr_k <= 0, tsr_sigma < 0, or string-typed YAML scalars (e.g. "1e-3", ".nan", ".inf",
+// "-1e-3" which featurise.cpp would silently ignore and replace with defaults) fail fast before
+// buildSchedule computes gt = inf/NaN or drops user settings.
 // Returns an empty string when valid (or when the spec is syntactically invalid and should be
 // diagnosed by the featuriser itself).
 inline std::string validateJobSpecTsrParams(const std::string& specText, const std::string& exampleId = "") {
@@ -117,15 +77,12 @@ inline std::string validateJobSpecTsrParams(const std::string& specText, const s
         return true;
       }
       if (v->isString()) {
-        double parsed = 0.0;
-        if (!parseStrictFiniteDouble(v->s, parsed)) {
-          err = std::string("invalid ") + name + " vf_tsr parameter " + key + " in job spec (got \"" + v->s + "\")";
-          return false;
-        }
-        out = parsed;
-        return true;
+        err = std::string("invalid ") + name + " vf_tsr parameter " + key + " in job spec (got string \"" + v->s +
+              "\"; a plain numeric literal such as 0.001 is required)";
+        return false;
       }
-      err = std::string("invalid ") + name + " vf_tsr parameter " + key + " in job spec (expected finite number)";
+      err = std::string("invalid ") + name + " vf_tsr parameter " + key +
+            " in job spec (a plain numeric literal such as 0.001 is required)";
       return false;
     };
     std::string parseErr;

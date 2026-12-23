@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <climits>
 #include <cmath>
 #include <cstddef>
@@ -296,6 +297,84 @@ inline bool parseExactIntMeta(double v, int& out) {
   if (!std::isfinite(v) || std::floor(v) != v) return false;
   if (v < (double)INT_MIN || v > (double)INT_MAX) return false;
   out = (int)v;
+  return true;
+}
+
+// Validate a raw decimal metadata token (with optional decimal point and base-10 exponent)
+// as an exact mathematical integer in [INT_MIN, INT_MAX] without IEEE-754 double rounding:
+// rejects "1.00000000000000001" and "1x" while accepting "1", "-1", "1.0", "1e2", "0".
+inline bool parseExactIntMetaString(const std::string& raw, int& out) {
+  if (raw.empty()) return false;
+  size_t i = 0;
+  bool neg = false;
+  if (raw[i] == '+' || raw[i] == '-') {
+    neg = raw[i] == '-';
+    ++i;
+  }
+  const size_t intStart = i;
+  while (i < raw.size() && std::isdigit((unsigned char)raw[i])) ++i;
+  const size_t intLen = i - intStart;
+  size_t fracStart = i, fracLen = 0;
+  if (i < raw.size() && raw[i] == '.') {
+    ++i;
+    fracStart = i;
+    while (i < raw.size() && std::isdigit((unsigned char)raw[i])) ++i;
+    fracLen = i - fracStart;
+  }
+  if (intLen == 0u && fracLen == 0u) return false;
+  int64_t expVal = 0;
+  if (i < raw.size() && (raw[i] == 'e' || raw[i] == 'E')) {
+    ++i;
+    bool expNeg = false;
+    if (i < raw.size() && (raw[i] == '+' || raw[i] == '-')) {
+      expNeg = raw[i] == '-';
+      ++i;
+    }
+    const size_t expStart = i;
+    constexpr int64_t kMaxExp = 1000000000000000LL;  // 1e15
+    while (i < raw.size() && std::isdigit((unsigned char)raw[i])) {
+      if (expVal < kMaxExp) expVal = expVal * 10 + (int64_t)(raw[i] - '0');
+      ++i;
+    }
+    if (i == expStart) return false;
+    if (expNeg) expVal = -expVal;
+  }
+  if (i != raw.size()) return false;
+
+  std::string digits;
+  digits.reserve(intLen + fracLen);
+  digits.append(raw, intStart, intLen);
+  digits.append(raw, fracStart, fracLen);
+  size_t firstNz = digits.size();
+  size_t lastNz = 0u;
+  for (size_t k = 0; k < digits.size(); ++k) {
+    if (digits[k] != '0') {
+      if (firstNz == digits.size()) firstNz = k;
+      lastNz = k;
+    }
+  }
+  if (firstNz == digits.size()) {
+    out = 0;
+    return true;
+  }
+  const int64_t minPow = (int64_t)intLen - 1 - (int64_t)lastNz + expVal;
+  if (minPow < 0) return false;
+  const int64_t maxPow = (int64_t)intLen - 1 - (int64_t)firstNz + expVal;
+  if (maxPow > 9) return false;
+
+  const uint64_t limit = neg ? ((uint64_t)INT_MAX + 1u) : (uint64_t)INT_MAX;
+  uint64_t mag = 0u;
+  for (size_t k = firstNz; k <= lastNz; ++k) {
+    mag = mag * 10u + (uint64_t)(digits[k] - '0');
+    if (mag > limit) return false;
+  }
+  for (int64_t p = 0; p < minPow; ++p) {
+    if (mag > limit / 10u) return false;
+    mag *= 10u;
+  }
+  if (mag > limit) return false;
+  if (neg) out = (mag == (uint64_t)INT_MAX + 1u) ? INT_MIN : -(int)mag;
+  else out = (int)mag;
   return true;
 }
 
