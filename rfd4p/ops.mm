@@ -57,6 +57,20 @@ void swiglu(const float* h, float* g, size_t rows, int I) {
   run1d("rfd4p_swiglu", rows * (size_t)I, a);
 }
 
+int checkedSwigluInner(const std::string& prefix, int expectedDim) {
+  const std::string swKey = "w/" + prefix + ".swish_linear.0.weight";
+  const std::string loKey = "w/" + prefix + ".linear_out.weight";
+  if (!M.has(swKey) || !M.has(loKey))
+    die("rfd4p: missing SwiGLU weight for %s (swish_linear=%d, linear_out=%d)", prefix.c_str(), (int)M.has(swKey),
+        (int)M.has(loKey));
+  const int swRows = (int)M.dim(swKey, 0), swCols = (int)M.dim(swKey, 1);
+  const int loRows = (int)M.dim(loKey, 0), loCols = (int)M.dim(loKey, 1);
+  if (!rfd4p_policy::validateSwigluDims(swRows, swCols, loRows, loCols, expectedDim))
+    die("rfd4p: SwiGLU shape mismatch for %s (swish_linear=[%d,%d], linear_out=[%d,%d], expected dim=%d)",
+        prefix.c_str(), swRows, swCols, loRows, loCols, expectedDim);
+  return loCols;
+}
+
 void transition(const float* x, float* y, size_t rows, int dim, int inner, const std::string& prefix, float* hid,
                 float* gated) {
   lin(x, prefix + ".swish_linear.0.weight", hid, rows, dim, 2 * inner, opt(prefix + ".swish_linear.0.bias"));

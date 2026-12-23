@@ -2,9 +2,8 @@
 // runs again inside every denoiser call - and its block, which the decoder shares (cuda/af3/src/atom.cuh is the
 // reading). Atoms are attended in subsets: 32 queries against 128 keys each, biased per block by the atom pair.
 #include "af3.h"
+#include "cyclic_policy.h"
 #include <cmath>
-#include <map>
-#include <set>
 
 int NS = 1;
 float* TARGET_FEAT_STRUCTURE = nullptr;
@@ -24,46 +23,22 @@ const float* boltz2CyclicPeriod() {
   g_cyclicPeriodReady = true;
   int n = (int)M.meta("batch.tokens");
   if (n <= 0) return nullptr;
-  std::vector<float> cyc((size_t)n, 0.f);
-  if (M.has("batch.cyclicPeriod")) {
-    const float* p = M.hostF("batch.cyclicPeriod");
-    for (int i = 0; i < n; ++i) cyc[i] = p[i];
-  } else if (M.has("batch.cyclic_period")) {
-    const float* p = M.hostF("batch.cyclic_period");
-    for (int i = 0; i < n; ++i) cyc[i] = p[i];
-  }
-  if (M.has("batch.bondMatrix") && M.has("batch.features.asymId") && M.has("batch.features.residueIndex")) {
-    const float* bonds = M.hostF("batch.bondMatrix");
-    const int* asym = M.hostI("batch.features.asymId");
-    const int* ri = M.hostI("batch.features.residueIndex");
-    const float* seq = M.has("batch.seqMask") ? M.hostF("batch.seqMask") : nullptr;
-    struct ChainSpan { int minRes = 1 << 30, maxRes = -(1 << 30); std::set<int> res; std::vector<int> toks; };
-    std::map<int, ChainSpan> chains;
-    for (int i = 0; i < n; ++i) {
-      if (seq && seq[i] <= 0.f) continue;
-      auto& cs = chains[asym[i]];
-      cs.minRes = std::min(cs.minRes, ri[i]);
-      cs.maxRes = std::max(cs.maxRes, ri[i]);
-      cs.res.insert(ri[i]);
-      cs.toks.push_back(i);
-    }
-    for (auto& [cid, cs] : chains) {
-      int period = (int)cs.res.size();
-      if (period <= 2) continue;
-      bool closed = false;
-      for (int u : cs.toks) {
-        if (ri[u] != cs.minRes) continue;
-        for (int v : cs.toks) {
-          if (ri[v] != cs.maxRes) continue;
-          if (bonds[(size_t)u * n + v] > 0.f || bonds[(size_t)v * n + u] > 0.f) { closed = true; break; }
-        }
-        if (closed) break;
-      }
-      if (closed)
-        for (int i : cs.toks)
-          if (cyc[i] <= 0.f) cyc[i] = (float)period;
-    }
-  }
+  const float* explicitCyclic = M.has("batch.cyclicPeriod")    ? M.hostF("batch.cyclicPeriod")
+                                : M.has("batch.cyclic_period") ? M.hostF("batch.cyclic_period")
+                                                               : nullptr;
+  const int dense = M.has("batch.shape.dense") ? (int)M.meta("batch.shape.dense") : 0;
+  std::vector<float> cyc = af3_policy::resolveBoltz2CyclicPeriod(
+      n, explicitCyclic,
+      M.has("batch.bondMatrix") ? M.hostF("batch.bondMatrix") : nullptr,
+      M.has("batch.features.asymId") ? M.hostI("batch.features.asymId") : nullptr,
+      M.has("batch.features.residueIndex") ? M.hostI("batch.features.residueIndex") : nullptr,
+      M.has("batch.seqMask") ? M.hostF("batch.seqMask") : nullptr,
+      M.has("batch.isLigand") ? M.hostI("batch.isLigand") : nullptr,
+      M.has("batch.isDna") ? M.hostI("batch.isDna") : nullptr,
+      M.has("batch.isRna") ? M.hostI("batch.isRna") : nullptr,
+      dense,
+      M.has("batch.refMask") ? M.hostF("batch.refMask") : nullptr,
+      M.has("batch.refAtomNameChars") ? M.hostI("batch.refAtomNameChars") : nullptr);
   bool any = false;
   for (float v : cyc) if (v > 0.f) { any = true; break; }
   if (!any) return nullptr;

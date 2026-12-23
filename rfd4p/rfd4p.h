@@ -14,6 +14,7 @@
 #include "core.h"
 #include "kernels.h"
 #include "model.h"
+#include "policy.h"
 #include <string>
 
 using namespace mt;
@@ -35,19 +36,39 @@ struct Dims {
   bool hasInsertion = true;
   bool hasTriMult = false;
   bool hasRecycle = true;
+  bool hasZRecycle = true;
   bool hasPairCond = true;
   bool useQkln = true;
   int transExp = 4;     // token transition SwiGLU expansion (legacy summary)
   int condExp = 2;      // cond transition SwiGLU expansion (legacy summary)
   int transInner = 0;   // token transition SwiGLU inner dim (derived from weights)
   int condInner = 0;    // cond transition SwiGLU inner dim (derived from weights)
+  int condInner1 = 0;   // transition_c_1 SwiGLU inner dim (validated at load)
+  int condInner2 = 0;   // transition_c_2 SwiGLU inner dim (validated at load)
   bool ln = false;      // false: RMSNorm, true: LayerNorm
   uint32_t triGate = 0; // 0: sigmoid, 1: silu
   uint32_t pairWriteMode = 1; // 0: hadamard, 1: outer sum (stock default)
   int cfgHeads = 0;     // optional trunk nheads from config.json
   int cfgBbParam = 0;   // optional bb_ca output_parameterization (0: v, 1: x_1)
   int cfgLlParam = 0;   // optional local_latents output_parameterization (0: v, 1: x_1)
+  bool cfgHasFeatsSeq = false;
+  std::vector<std::string> cfgFeatsSeq;
+  bool cfgHasFeatsPair = false;
+  std::vector<std::string> cfgFeatsPair;
+  int cfgSeqSepDim = 64;
+  bool cfgHasDistDim = false;
+  int cfgDistDim = 30;
+  double cfgDistMin = 0.1;
+  double cfgDistMax = 3.0;
+  rfd4p_policy::ConfigOffsets cfgOffsets;
   std::vector<uint8_t> hasPairUpdate;
+  std::vector<uint8_t> hasTriMultLayer;
+  std::vector<int> triMultCLayer;
+  std::vector<int> pairTransHiddenLayer;
+  std::vector<int> transInnerLayer;
+  std::vector<uint8_t> layerHasQkln;
+  std::vector<uint8_t> layerHasPairBias;
+  std::vector<uint8_t> layerHasPairBiasB;
   int seqDim = 0;       // the sequence features' width (897 at this checkpoint)
   int condDim = 0;      // 609
   int pairDim = 0;      // 107
@@ -99,7 +120,8 @@ void normRows(const float* x, float* y, size_t rows, int C, const float* w, cons
 void normRowsH(const float* x, half* yh, size_t rows, int C, const float* w, const float* b, bool ln, float eps = 1e-5f);
 // g[r][i] = silu(h[r][I + i]) * h[r][i], from the one [rows][2I] product `swish_linear.0` makes
 void swiglu(const float* h, float* g, size_t rows, int I);
-// one SwiGLU transition (`transition_c_1`, `transition_c_2`): inner read from linear_out.weight when available, no bias
+// one SwiGLU transition (`transition_c_1`, `transition_c_2`): inner validated and cached at load time, no bias
+int checkedSwigluInner(const std::string& prefix, int expectedDim);
 void transition(const float* x, float* y, size_t rows, int dim, int inner, const std::string& prefix, float* hid, float* gated);
 // AdaptiveLayerNorm against a conditioning row per row: y = RMS(x) * sigmoid(gamma) + beta, where gamma and beta
 // are that layer's projections of RMSNorm(cond, norm_cond.weight) - `prefix` is the adaLN's (e.g. "....mhba.adaln")
@@ -143,6 +165,8 @@ struct AeDims {
   int cfgHeads = 0;     // optional nheads from config.json
   bool cfgNormSet = false;
   bool cfgLn = true;
+  std::vector<int> transInnerLayer;
+  std::vector<uint8_t> layerHasQkln;
 };
 struct DecDims : AeDims {
   bool absCoors = true; // stock DecoderTransformer default: absolute coordinates in nm
@@ -198,7 +222,7 @@ void tokenLayer(int layer, float* s, Z z, const float* c, const half* cH = nullp
 // triangle multiplications, and the pair transition - each with a residual
 void pairUpdate(int layer, const float* s, Z z);
 void pairUpdateAt(const std::string& prefix, int layer, const float* s, Z z, int n, int D, int P, int T,
-                  uint32_t pairWriteMode = 1, uint32_t triGate = 0, bool hasTriMult = true);
+                  uint32_t pairWriteMode = 1, uint32_t triGate = 0, bool hasTriMult = true, int transHidden = 0);
 // the finished trunk's outputs: the alpha carbons (3), the local latents (32), the sequence logits (147), and the
 // insertion logits (n x n, or null for none)
 void heads(const float* s, float* bbCa, float* localLatents, float* logits, float* insertion);

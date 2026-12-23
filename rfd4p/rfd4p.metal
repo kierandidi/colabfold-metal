@@ -297,10 +297,14 @@ kernel void rfd4p_pair_dists(LF_ARGS(RfdPairDistArgs)) {
   const float dz = a.caNm[i * 3 + 2] - a.caNm[j * 3 + 2];
   const float d = sqrt(dx * dx + dy * dy + dz * dz);
   // bucketize(right=false): the first limit NOT below d
-  const uint limits = a.dim - 1;
-  const float step = (a.dmax - a.dmin) / (float)(a.dim - 2);
+  const uint limits = a.dim > 0u ? a.dim - 1u : 0u;
   uint bin = 0;
-  while (bin < limits && a.dmin + step * (float)bin < d) bin += 1;
+  if (a.dim == 2u) {
+    bin = a.dmin < d ? 1u : 0u;
+  } else if (a.dim > 2u) {
+    const float step = (a.dmax - a.dmin) / (float)(a.dim - 2u);
+    while (bin < limits && a.dmin + step * (float)bin < d) bin += 1u;
+  }
   device float* row = a.pair + r * a.stride + a.off;
   for (uint k = 0; k < a.dim; ++k) row[k] = k == bin ? 1.f : 0.f;
 }
@@ -318,8 +322,11 @@ kernel void rfd4p_sim_step(LF_ARGS(RfdStepArgs)) {
   float delta;
   if (a.mode == 1u || (a.mode == 2u && !a.stochastic)) {
     delta = v * a.dt;
+  } else if (a.mode == 0u && !a.stochastic) {
+    const float vs = x * a.vsCoef + a.r * v;
+    delta = vs * a.dt;
   } else {
-    const float score = (a.t * v - x) / (1.f - a.t);
+    const float score = (a.t * v - x) / max(1.f - a.t, 1e-12f);
     if (a.mode == 2u) {
       delta = (v + a.gt * score) * a.dt + a.std * a.eps[t];
     } else {
@@ -332,7 +339,7 @@ kernel void rfd4p_sim_step(LF_ARGS(RfdStepArgs)) {
       // 1 - r = A (1 - k) / k / (A / k + 1) with A = snr sigma^2 - exact for small A rather than 1 minus 1.
       // Measured: the backbone's first step went 4.1e-4 against the reference to 5.7e-7.
       const float vs = x * a.vsCoef + a.r * v;
-      delta = a.stochastic ? (vs + a.gt * ss) * a.dt + a.std * a.eps[t] : vs * a.dt;
+      delta = (vs + a.gt * ss) * a.dt + a.std * a.eps[t];
     }
   }
   a.x[t] = live != 0.f ? x + delta : 0.f;

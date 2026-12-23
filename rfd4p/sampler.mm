@@ -304,20 +304,55 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   if (D_.latent <= 0 || DD_.latent <= 0 || D_.latent != DD_.latent)
     die("rfd4p: trunk latent dim (%d) != decoder latent dim (%d)", D_.latent, DD_.latent);
   const int latent = D_.latent;
-  const int caOff = (int)M.meta("meta/caOff", 0);
-  const int latOff = (int)M.meta("meta/latOff", 3);
-  if (3 + latent > D_.seqDim || caOff < 0 || caOff + 3 > D_.seqDim || latOff < 0 || latOff + latent > D_.seqDim)
-    die("rfd4p: trunk seqDim (%d) out of bounds for caOff=%d (+3) and latOff=%d (+%d)",
+  int caOff = 0;
+  int latOff = 3;
+  if (M.has("meta/caOff")) {
+    caOff = (int)M.meta("meta/caOff");
+  } else if (D_.cfgOffsets.hasFeatsSeq) {
+    if (!D_.cfgOffsets.seqError.empty())
+      die("rfd4p: config.json feats_seq error: %s", D_.cfgOffsets.seqError.c_str());
+    caOff = D_.cfgOffsets.caOff;
+  }
+  if (M.has("meta/latOff")) {
+    latOff = (int)M.meta("meta/latOff");
+  } else if (D_.cfgOffsets.hasFeatsSeq) {
+    if (!D_.cfgOffsets.seqError.empty())
+      die("rfd4p: config.json feats_seq error: %s", D_.cfgOffsets.seqError.c_str());
+    latOff = D_.cfgOffsets.latOff;
+  }
+  if (!rfd4p_policy::validSeqSpans(D_.seqDim, caOff, latOff, latent))
+    die("rfd4p: invalid or overlapping seq feature spans (seqDim=%d, caOff=%d +3, latOff=%d +%d)",
         D_.seqDim, caOff, latOff, latent);
   const size_t nn = (size_t)n * n;
   const int steps = (int)M.meta("meta/steps");
   if (steps <= 0) die("rfd4p: invalid sampler step count %d", steps);
-  const int distDim = D_.P > 0 ? (int)M.meta("meta/distDim", 30) : 0;
-  const int distOff = D_.P > 0 ? (int)M.meta("meta/distOff", 0) : 0;
-  const float distMin = (float)M.meta("meta/distMin", 0.1);
-  const float distMax = (float)M.meta("meta/distMax", 3);
-  if (D_.P > 0 && (distDim < 0 || distOff < 0 || (distDim > 0 && distOff + distDim > D_.pairDim)))
-    die("rfd4p: meta/distOff (%d) + meta/distDim (%d) exceeds trunk pairDim (%d)", distOff, distDim, D_.pairDim);
+  int distDim = 0;
+  int distOff = 0;
+  float distMin = (float)D_.cfgDistMin;
+  float distMax = (float)D_.cfgDistMax;
+  if (D_.P > 0) {
+    if (M.has("meta/distDim")) {
+      distDim = (int)M.meta("meta/distDim");
+    } else if (D_.cfgOffsets.hasFeatsPair) {
+      if (!D_.cfgOffsets.pairError.empty())
+        die("rfd4p: config.json feats_pair_repr error: %s", D_.cfgOffsets.pairError.c_str());
+      distDim = D_.cfgOffsets.hasDistFeat ? D_.cfgOffsets.distDim : 0;
+    } else {
+      distDim = D_.cfgHasDistDim ? D_.cfgDistDim : 30;
+    }
+    if (M.has("meta/distOff")) {
+      distOff = (int)M.meta("meta/distOff");
+    } else if (D_.cfgOffsets.hasFeatsPair) {
+      if (!D_.cfgOffsets.pairError.empty())
+        die("rfd4p: config.json feats_pair_repr error: %s", D_.cfgOffsets.pairError.c_str());
+      distOff = D_.cfgOffsets.distOff;
+    }
+    if (M.has("meta/distMin")) distMin = (float)M.meta("meta/distMin");
+    if (M.has("meta/distMax")) distMax = (float)M.meta("meta/distMax");
+    if (!rfd4p_policy::validDistSpan(D_.pairDim, distOff, distDim, distMin, distMax))
+      die("rfd4p: invalid pair distance span (pairDim=%d, distOff=%d, distDim=%d, distMin=%g, distMax=%g)",
+          D_.pairDim, distOff, distDim, distMin, distMax);
+  }
   const bool partial = M.meta("meta/partial", 0) != 0;
   const bool inverse = M.meta("meta/inverseFolding", 0) != 0;
   if (inverse && !partial)
@@ -339,13 +374,20 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   }
   if (D_.P > 0) requireLen("g/pairNoDist", nn * (size_t)D_.pairDim);
   requireLen("g/cond", (size_t)steps * (size_t)n * (size_t)D_.condDim);
-  requireLen("g/cond1", (size_t)steps * (size_t)n * (size_t)D_.condDim);
+  requireLen("g/depths", (size_t)steps);
+  bool needCond1 = false;
+  if (D_.hasRecycle) {
+    const int* depCheck = M.hostI("g/depths");
+    for (int st = 0; st < steps; ++st) {
+      if (depCheck[st] > 1) { needCond1 = true; break; }
+    }
+  }
+  if (needCond1) requireLen("g/cond1", (size_t)steps * (size_t)n * (size_t)D_.condDim);
   if (D_.P > 0 && D_.hasPairCond) requireLen("g/pairCond", (size_t)steps * (size_t)D_.pairCondDim);
   requireLen("g/emitBb", (size_t)n);
   requireLen("g/emitLl", (size_t)n);
   requireLen("g/coordCond", (size_t)n);
   requireLen("g/moleculeIid", (size_t)n);
-  requireLen("g/depths", (size_t)steps);
   requireLen("g/stochastic", (size_t)steps * 2);
   if (!M.has("g/noise")) die("rfd4p: missing required sampler tensor g/noise");
   if (partial) {
@@ -491,7 +533,7 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   float* logits = (D_.hasSeqReadout && D_.types > 0) ? outerBufs.track(allocT<float>((size_t)n * D_.types)) : nullptr;
   float* insertion = D_.hasInsertion ? outerBufs.track(allocT<float>(nn)) : nullptr;
   float* cond0Buf = outerBufs.track(allocT<float>((size_t)n * D_.condDim));
-  float* cond1Buf = outerBufs.track(allocT<float>((size_t)n * D_.condDim));
+  float* cond1Buf = needCond1 ? outerBufs.track(allocT<float>((size_t)n * D_.condDim)) : nullptr;
   float* pairCondBuf = (D_.P > 0 && D_.hasPairCond) ? outerBufs.track(allocT<float>((size_t)D_.pairCondDim)) : nullptr;
   float* xBb = outerBufs.track(allocT<float>((size_t)n * 3));
   float* xLl = outerBufs.track(allocT<float>((size_t)n * latent));
@@ -775,10 +817,11 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
     // argument.
     const size_t pairCondDim = (size_t)D_.pairCondDim;
     copy(cond0Buf, M.f("g/cond") + (size_t)st * n * condDim, (size_t)n * condDim * 4);
-    copy(cond1Buf, M.f("g/cond1") + (size_t)st * n * condDim, (size_t)n * condDim * 4);
+    if (cond1Buf && depths[st] > 1)
+      copy(cond1Buf, M.f("g/cond1") + (size_t)st * n * condDim, (size_t)n * condDim * 4);
     if (pairCondBuf) copy(pairCondBuf, M.f("g/pairCond") + (size_t)st * pairCondDim, pairCondDim * 4);
-    trunkPasses += depths[st];
-    trunkForward(seqF, cond0Buf, cond1Buf, pairF, pairCondBuf, depths[st], s, z, vBb, vLl, logits,
+    trunkPasses += D_.hasRecycle ? depths[st] : 1;
+    trunkForward(seqF, cond0Buf, cond1Buf ? cond1Buf : cond0Buf, pairF, pairCondBuf, depths[st], s, z, vBb, vLl, logits,
                  st == steps - 1 ? insertion : nullptr);
 
     // one Euler(-Maruyama) step a modality, the clean estimate out beside it
@@ -786,14 +829,12 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
       const Modality& m = dm == 0 ? bbM : llM;
       const int dim = dm == 0 ? 3 : latent;
       const bool stochastic = stoch[st * 2 + dm] != 0;
-      const double t = (float)m.ts[(size_t)st], dt = m.ts[(size_t)st + 1] - m.ts[(size_t)st];
-      // r, and (1 - r) / t without ever forming 1 - r by subtraction: with A = snr sigma^2,
-      // r = (A + 1) / (A / k + 1), so 1 - r = A (1 - k) / k / (A / k + 1). At t = 1e-3 that is 1e-6-ish and
-      // exact, where 1 - r computed from r is 1 minus a number that rounds to 1.
-      const double A = (t * t) / ((1 - t) * (1 - t)) * m.tsrSigma * m.tsrSigma;
-      const double r = m.mode == 0 ? (A + 1) / (A / m.tsrK + 1) : 1.0;
-      const double oneMinusR = m.mode == 0 ? A * (1 - m.tsrK) / m.tsrK / (A / m.tsrK + 1) : 0.0;
-      const double vsCoef = t != 0 ? oneMinusR / t : 0.0;
+      const double t = m.ts[(size_t)st], dt = m.ts[(size_t)st + 1] - t;
+      // r, and (1 - r) / t computed in double precision with 1 - t <= 1e-12 guard so log schedules near t -> 1
+      // never divide by zero or overflow to Inf/NaN.
+      const rfd4p_policy::TsrStepCoefs tsr = rfd4p_policy::computeTsrCoefs(m.mode, t, m.tsrK, m.tsrSigma);
+      const double r = tsr.r;
+      const double vsCoef = tsr.vsCoef;
       RfdStepArgs a{};
       a.x = dm == 0 ? xBb : xLl;
       a.x1 = dm == 0 ? x1Bb : x1Ll;

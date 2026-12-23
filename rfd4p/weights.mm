@@ -82,20 +82,33 @@ void parseOptionalConfig(const std::string& dir, const std::string& explicitConf
   CONFIG_HAS_NORM_TYPE = false;
   D_.ln = false;
   D_.triGate = 0;
-  D_.pairWriteMode = 1;
   D_.cfgHeads = 0;
   D_.cfgBbParam = 0;
   D_.cfgLlParam = 0;
+  D_.cfgHasFeatsSeq = false;
+  D_.cfgFeatsSeq.clear();
+  D_.cfgHasFeatsPair = false;
+  D_.cfgFeatsPair.clear();
+  D_.cfgSeqSepDim = 64;
+  D_.cfgHasDistDim = false;
+  D_.cfgDistDim = 30;
+  D_.cfgDistMin = 0.1;
+  D_.cfgDistMax = 3.0;
+  D_.cfgOffsets = {};
   DD_.cfgHeads = 0;
   DD_.cfgNormSet = false;
   DD_.cfgLn = true;
-  DD_.absCoors = true;
   ED_.cfgHeads = 0;
   ED_.cfgNormSet = false;
   ED_.cfgLn = true;
   const bool explicitCfg = !explicitConfigPath.empty();
   const std::string path = explicitCfg ? explicitConfigPath : (dir + "/config.json");
-  if (access(path.c_str(), F_OK) != 0) {
+  const bool hasConfig = access(path.c_str(), F_OK) == 0;
+  const bool hasManifest = access((dir + "/manifest.json").c_str(), F_OK) == 0;
+  const rfd4p_policy::ConfigDefaults defs = rfd4p_policy::resolveConfigDefaults(hasConfig, hasManifest);
+  D_.pairWriteMode = defs.pairWriteMode;
+  DD_.absCoors = defs.absCoors;
+  if (!hasConfig) {
     if (explicitCfg) die("rfd4p: --config=%s not found", path.c_str());
     return;
   }
@@ -121,6 +134,41 @@ void parseOptionalConfig(const std::string& dir, const std::string& explicitConf
   if (!nn) nn = root.get("model");
   if (!nn) nn = &root;
   if (!nn->isObject()) die("rfd4p: nn config in %s must be a JSON object", path.c_str());
+
+  auto parseStrList = [&](const lf::Json* v, const char* key, bool& present, std::vector<std::string>& out) {
+    if (lf::Json::absent(v)) return;
+    if (!v->isArray()) die("rfd4p: trunk %s in %s must be an array of strings", key, path.c_str());
+    present = true;
+    out.clear();
+    out.reserve(v->a.size());
+    for (const lf::Json& e : v->a) {
+      if (!e.isString()) die("rfd4p: trunk %s entry in %s must be a string", key, path.c_str());
+      out.push_back(e.s);
+    }
+  };
+  parseStrList(nn->get("feats_seq"), "feats_seq", D_.cfgHasFeatsSeq, D_.cfgFeatsSeq);
+  const lf::Json* fp = nn->get("feats_pair_repr");
+  if (lf::Json::absent(fp)) fp = nn->get("feats_pair");
+  parseStrList(fp, "feats_pair_repr", D_.cfgHasFeatsPair, D_.cfgFeatsPair);
+  if (const lf::Json* v = nn->get("seq_sep_dim"); !lf::Json::absent(v)) {
+    if (!v->isNumber() || !std::isfinite(v->n) || v->n < 1.0 || std::floor(v->n) != v->n)
+      die("rfd4p: invalid trunk seq_sep_dim in %s", path.c_str());
+    D_.cfgSeqSepDim = (int)v->n;
+  }
+  if (const lf::Json* v = nn->get("xt_pair_dist_dim"); !lf::Json::absent(v)) {
+    if (!v->isNumber() || !std::isfinite(v->n) || v->n < 0.0 || std::floor(v->n) != v->n)
+      die("rfd4p: invalid trunk xt_pair_dist_dim in %s", path.c_str());
+    D_.cfgHasDistDim = true;
+    D_.cfgDistDim = (int)v->n;
+  }
+  if (const lf::Json* v = nn->get("xt_pair_dist_min"); !lf::Json::absent(v)) {
+    if (!v->isNumber() || !std::isfinite(v->n)) die("rfd4p: invalid trunk xt_pair_dist_min in %s", path.c_str());
+    D_.cfgDistMin = v->n;
+  }
+  if (const lf::Json* v = nn->get("xt_pair_dist_max"); !lf::Json::absent(v)) {
+    if (!v->isNumber() || !std::isfinite(v->n)) die("rfd4p: invalid trunk xt_pair_dist_max in %s", path.c_str());
+    D_.cfgDistMax = v->n;
+  }
 
   D_.cfgHeads = parseConfigHeads(*nn, "trunk", path);
   if (const lf::Json* nt = nn->get("norm_type")) {
@@ -254,33 +302,76 @@ void checkDims() {
   while (M.has("w/nn.transformer_layers." + std::to_string(layers) + ".mhba.mha.to_qkv.weight")) layers += 1;
   D_.layers = layers;
   D_.hasPairUpdate.assign((size_t)std::max(layers, 0), 0);
+  D_.hasTriMultLayer.assign((size_t)std::max(layers, 0), 0);
+  D_.triMultCLayer.assign((size_t)std::max(layers, 0), 0);
+  D_.pairTransHiddenLayer.assign((size_t)std::max(layers, 0), 0);
+  D_.transInnerLayer.assign((size_t)std::max(layers, 0), 0);
+  D_.layerHasQkln.assign((size_t)std::max(layers, 0), 0);
+  D_.layerHasPairBias.assign((size_t)std::max(layers, 0), 0);
+  D_.layerHasPairBiasB.assign((size_t)std::max(layers, 0), 0);
   D_.T = 0;
   D_.hasTriMult = false;
   for (int l = 0; l < layers; ++l) {
     const std::string q = "nn.pair_update_layers." + std::to_string(l) + ".";
     if (M.has("w/" + q + "linear_x.weight")) {
       D_.hasPairUpdate[(size_t)l] = 1;
-      if (M.has("w/" + q + "tri_mult_out.linear_a_p.weight")) {
+      const bool hasOut = M.has("w/" + q + "tri_mult_out.linear_a_p.weight");
+      const bool hasIn = M.has("w/" + q + "tri_mult_in.linear_a_p.weight");
+      if (hasOut != hasIn)
+        die("rfd4p: incomplete triangle weights at pair_update layer %d (out=%d, in=%d)", l, (int)hasOut, (int)hasIn);
+      if (hasOut) {
+        const int tOut = dim(q + "tri_mult_out.linear_a_p.weight", 0);
+        const int tIn = dim(q + "tri_mult_in.linear_a_p.weight", 0);
+        if (tOut <= 0 || tOut != tIn)
+          die("rfd4p: invalid triangle channel width at pair_update layer %d (out=%d, in=%d)", l, tOut, tIn);
         D_.hasTriMult = true;
-        if (D_.T == 0) D_.T = dim(q + "tri_mult_out.linear_a_p.weight", 0);
+        D_.hasTriMultLayer[(size_t)l] = 1;
+        D_.triMultCLayer[(size_t)l] = tOut;
+        if (D_.T == 0) D_.T = tOut;
       }
+      const int pHid = dim(q + "transition_out.linear_1.weight", 0);
+      if (pHid <= 0) die("rfd4p: invalid pair transition hidden width %d at layer %d", pHid, l);
+      D_.pairTransHiddenLayer[(size_t)l] = pHid;
     }
   }
-  D_.hasRecycle = M.has("w/nn.s_cycle_norm.weight") && M.has("w/nn.s_cycle_proj.weight");
-  D_.useQkln = M.has("w/nn.transformer_layers.0.mhba.mha.q_layer_norm.weight") &&
-               M.has("w/nn.transformer_layers.0.mhba.mha.k_layer_norm.weight");
-  const int trans2 = dim("nn.transformer_layers.0.transition.transition.swish_linear.0.weight", 0);
-  const int cond2 = dim("nn.transition_c_1.swish_linear.0.weight", 0);
+  const bool hasSNorm = M.has("w/nn.s_cycle_norm.weight");
+  const bool hasSProj = M.has("w/nn.s_cycle_proj.weight");
+  if (hasSNorm != hasSProj)
+    die("rfd4p: incomplete single-track recycle weights (norm=%d, proj=%d)", (int)hasSNorm, (int)hasSProj);
+  D_.hasRecycle = hasSNorm && hasSProj;
+  const bool hasZNorm = M.has("w/nn.z_cycle_norm.weight");
+  const bool hasZProj = M.has("w/nn.z_cycle_proj.weight");
+  if (hasZNorm != hasZProj)
+    die("rfd4p: incomplete pair-track recycle weights (norm=%d, proj=%d)", (int)hasZNorm, (int)hasZProj);
+  D_.hasZRecycle = D_.P > 0 && hasZNorm && hasZProj;
   if (D_.D <= 0 || D_.H <= 0 || D_.D % D_.H != 0 || D_.C <= 0 || D_.P < 0 || D_.layers <= 0 || D_.latent <= 0 ||
-      (D_.hasSeqReadout && D_.types <= 0) || trans2 <= 0 || trans2 % 2 != 0 || cond2 <= 0 || cond2 % 2 != 0)
+      (D_.hasSeqReadout && D_.types <= 0))
     die("rfd4p: invalid trunk tensor dimensions D=%d P=%d C=%d H=%d layers=%d latent=%d types=%d",
         D_.D, D_.P, D_.C, D_.H, D_.layers, D_.latent, D_.types);
-  D_.transInner = trans2 / 2;
-  D_.condInner = cond2 / 2;
+  D_.condInner1 = checkedSwigluInner("nn.transition_c_1", D_.C);
+  D_.condInner2 = checkedSwigluInner("nn.transition_c_2", D_.C);
+  for (int l = 0; l < layers; ++l) {
+    const std::string L = "nn.transformer_layers." + std::to_string(l) + ".";
+    const std::string MHA = L + "mhba.mha.";
+    const bool hasQ = M.has("w/" + MHA + "q_layer_norm.weight");
+    const bool hasK = M.has("w/" + MHA + "k_layer_norm.weight");
+    if (hasQ != hasK)
+      die("rfd4p: incomplete QK-norm weights at trunk layer %d (q=%d, k=%d)", l, (int)hasQ, (int)hasK);
+    D_.layerHasQkln[(size_t)l] = (hasQ && hasK) ? 1 : 0;
+    const bool hasPB = D_.P > 0 && M.has("w/" + MHA + "to_bias.weight");
+    D_.layerHasPairBias[(size_t)l] = hasPB ? 1 : 0;
+    D_.layerHasPairBiasB[(size_t)l] =
+        (hasPB && (M.has("w/" + MHA + "pair_norm.bias") || M.has("w/" + MHA + "to_bias.bias"))) ? 1 : 0;
+    D_.transInnerLayer[(size_t)l] = checkedSwigluInner(L + "transition.transition", D_.D);
+  }
+  D_.useQkln = D_.layerHasQkln[0] != 0;
+  D_.transInner = D_.transInnerLayer[0];
+  D_.condInner = D_.condInner1;
   D_.transExp = D_.transInner / D_.D;
   D_.condExp = D_.condInner / D_.C;
   if (!CONFIG_HAS_NORM_TYPE)
     D_.ln = M.has("w/nn.transformer_layers.0.mhba.mha.node_norm.bias");
-  for (uint8_t u : D_.hasPairUpdate)
-    if (u && D_.hasTriMult && D_.T <= 0) die("rfd4p: pair update layer present with invalid tri_mult_c=%d", D_.T);
+  D_.cfgOffsets = rfd4p_policy::resolveConfigOffsets(D_.cfgFeatsSeq, D_.cfgHasFeatsSeq, D_.cfgFeatsPair,
+                                                     D_.cfgHasFeatsPair, D_.latent, D_.cfgSeqSepDim, D_.cfgDistDim,
+                                                     D_.cfgDistMin, D_.cfgDistMax);
 }

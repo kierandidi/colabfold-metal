@@ -831,7 +831,7 @@ int main(int argc, char** argv) {
   // it prices a pass. The state is re-zeroed every time because the first cycle's input IS the init product
   // (trunk.mm says why), so a pass that inherited the last one's `s` would be timing a different computation.
   if (repeat > 0) {
-    if (D_.nRecycle > 1 && !cond1) die("a %d-recycle input with no in/cond1", D_.nRecycle);
+    if (D_.hasRecycle && D_.nRecycle > 1 && !cond1) die("a %d-recycle input with no in/cond1", D_.nRecycle);
     float* rs = allocT<float>((size_t)n * D_.D);
     Z rz;
     if (D_.P > 0) {
@@ -903,16 +903,20 @@ int main(int argc, char** argv) {
     const double decChained = HALF ? 1e-2 : 1e-4;
     check("c", "c", c, (size_t)n * D_.C, bound);
     check("s_init", "sInit", sInit, (size_t)n * D_.D, bound);
-    check("z_init", "zInit", asFloat(zInit), nn * D_.P, bound);
+    if (D_.P > 0) check("z_init", "zInit", asFloat(zInit), nn * D_.P, bound);
     // 🔴 EVERY STAGE COMPARED THE MOMENT IT IS PRODUCED, so the first one that moves is the one named - and the
     // pair track is compared after each update rather than only at the end, which is how `cuda/rfd4p` found three
     // of its bugs (its README: "o/s0 rather than a finished trunk that was merely wrong").
     Z z;
-    if (HALF) z.h = allocT<half>(nn * D_.P); else z.f = allocT<float>(nn * D_.P);
+    if (D_.P > 0) {
+      if (HALF) z.h = allocT<half>(nn * D_.P); else z.f = allocT<float>(nn * D_.P);
+    }
     auto loadZ = [&](const std::string& key) {
+      if (D_.P <= 0 || !z.any()) return;
       if (z.h) toHalf(M.f(key), z.h, nn * D_.P);
       else copy(z.f, M.f(key), nn * D_.P * 4);
     };
+    const int effCycles = D_.hasRecycle ? D_.nRecycle : 1;
 
     // ---- arm 1: EVERY STAGE FROM THE ORACLE'S OWN INPUT ----------------------------------------------------
     // 🔴 THIS IS THE ARM THAT HOLDS THE KERNELS, AND THE CHAINED ONE BELOW CANNOT. Chained, a stage is handed
@@ -923,18 +927,18 @@ int main(int argc, char** argv) {
     // Fed the reference's own input, each stage answers for its own arithmetic alone - which is how a defect in
     // layer 11 stops being indistinguishable from drift, and is what bioemu2's oracle arm does.
     {
-      const float* cc = D_.nRecycle > 1 ? (condC(M.f("in/cond1"), c1, n), c1) : c;
+      const float* cc = effCycles > 1 ? (condC(M.f("in/cond1"), c1, n), c1) : c;
       std::string zFrom = "zInit";
-      const int first = D_.nRecycle > 1 ? 1 : 0;
+      const int first = effCycles > 1 ? 1 : 0;
       if (first) printf("  %-24s (the oracle records the last cycle only - held by the chained arm)\n", "stage s0, z0");
       if (first) { zFrom = "z0"; }
       for (int i = first; i < D_.layers; ++i) {
         const std::string sFrom = i == 0 ? "o/sInit" : "o/s" + std::to_string(i - 1);
         copy(s, M.f(sFrom), (size_t)n * D_.D * 4);
-        loadZ("o/" + zFrom);
+        if (D_.P > 0) loadZ("o/" + zFrom);
         tokenLayer(i, s, z, cc);
         check(("stage s" + std::to_string(i)).c_str(), "s" + std::to_string(i), s, (size_t)n * D_.D, bound);
-        if (i < (int)D_.hasPairUpdate.size() && D_.hasPairUpdate[(size_t)i]) {
+        if (D_.P > 0 && i < (int)D_.hasPairUpdate.size() && D_.hasPairUpdate[(size_t)i]) {
           copy(s, M.f("o/s" + std::to_string(i)), (size_t)n * D_.D * 4);
           pairUpdate(i, s, z);
           check(("stage z" + std::to_string(i)).c_str(), "z" + std::to_string(i), asFloat(z), nn * D_.P, bound);
@@ -952,20 +956,30 @@ int main(int argc, char** argv) {
     // ---- arm 2: the whole trunk, chained -------------------------------------------------------------------
     float* sc = allocT<float>((size_t)n * D_.D);
     s = sc;
-    if (z.h) z.h = allocT<half>(nn * D_.P); else z.f = allocT<float>(nn * D_.P);
-    for (int cycle = 0; cycle < D_.nRecycle; ++cycle) {
-      recycleIn(sInit, zInit, s, z);
+    if (D_.P > 0) {
+      if (z.h) z.h = allocT<half>(nn * D_.P); else z.f = allocT<float>(nn * D_.P);
+    }
+    for (int cycle = 0; cycle < effCycles; ++cycle) {
+      if (D_.hasRecycle) {
+        recycleIn(sInit, zInit, s, z);
+      } else {
+        copy(s, sInit, (size_t)n * D_.D * 4);
+        if (D_.P > 0 && z.any()) {
+          if (z.h) copy(z.h, zInit.h, nn * D_.P * 2);
+          else copy(z.f, zInit.f, nn * D_.P * 4);
+        }
+      }
       const float* cc = c;
       if (cycle > 0) {
         if (!M.has("in/cond1")) die("a %d-recycle input with no in/cond1", D_.nRecycle);
         condC(M.f("in/cond1"), c1, n);
         cc = c1;
       }
-      const bool last = cycle + 1 == D_.nRecycle;
+      const bool last = cycle + 1 == effCycles;
       for (int i = 0; i < D_.layers; ++i) {
         tokenLayer(i, s, z, cc);
         if (last) check(("chained s" + std::to_string(i)).c_str(), "s" + std::to_string(i), s, (size_t)n * D_.D, chainedBound);
-        if (i < (int)D_.hasPairUpdate.size() && D_.hasPairUpdate[(size_t)i]) {
+        if (D_.P > 0 && i < (int)D_.hasPairUpdate.size() && D_.hasPairUpdate[(size_t)i]) {
           pairUpdate(i, s, z);
           if (last) check(("chained z" + std::to_string(i)).c_str(), "z" + std::to_string(i), asFloat(z), nn * D_.P, chainedBound);
         }
@@ -987,7 +1001,7 @@ int main(int argc, char** argv) {
     // SHOULD hold. So the amplification is stated and the head is gated where it answers for itself.
     if (insertion) check("chained insertion", "insertion", insertion, nn, 0);
     check("chained s", "s", s, (size_t)n * D_.D, chainedBound);
-    check("chained z", "z", asFloat(z), nn * D_.P, chainedBound);
+    if (D_.P > 0) check("chained z", "z", asFloat(z), nn * D_.P, chainedBound);
     // ---- the autoencoder's decoder ------------------------------------------------------------------------
     // 🔴 FED THE ORACLE'S OWN LATENTS AND ALPHA CARBONS (`in/zLatent`, `in/caNm`), not the trunk's, for the same
     // reason every stage above is: the decoder is a separate network and its residual should be its own. The

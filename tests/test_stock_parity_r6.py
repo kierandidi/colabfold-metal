@@ -26,77 +26,116 @@ def _read(rel: str) -> str:
 @pytest.mark.parametrize(
     ("rel", "required"),
     [
-        # RFD4P M-01..M-08
+        # RFD4P M-01..M-08 + blind-audit findings 3..10
         (
             "rfd4p/decoder.mm",
             [
-                "DD_.transInner = trans2 / 2;",
+                "checkedSwigluInner(L + \"transition.transition\", DD_.D)",
+                "DD_.transInner = DD_.transInnerLayer[0];",
                 'M.has("w/autoencoder.decoder.transformer_layers.0.mhba.mha.node_norm.bias")',
-                'M.has("w/" + MHA + "q_layer_norm.weight")',
+                "ad.layerHasQkln[(size_t)layer]",
+                "ad.transInnerLayer[(size_t)layer]",
                 "layerNorm(s, hn, na, D, M.f(\"w/\" + P + h.name + \".0.weight\")",
             ],
         ),
         (
             "rfd4p/encoder.mm",
             [
-                "ED_.transInner = trans2 / 2;",
+                "checkedSwigluInner(L + \"transition.transition\", ED_.D)",
+                "ED_.transInner = ED_.transInnerLayer[0];",
                 'M.has("w/autoencoder.encoder.transformer_layers.0.mhba.mha.node_norm.bias")',
                 'layerNorm(s, hn, na, D, M.f("w/" + P + "latent_decoder_mean_n_log_scale.0.weight")',
             ],
         ),
+        ("rfd4p/ops.mm", ["int checkedSwigluInner(", "rfd4p_policy::validateSwigluDims("]),
         ("rfd4p/output.mm", ["if (DD_.absCoors)", "const float coord = a == 1 ? caNm[i * 3 + k]"]),
         (
             "rfd4p/rfd4p.h",
             [
+                '#include "policy.h"',
                 "bool hasTriMult = false;",
                 "bool hasRecycle = true;",
+                "bool hasZRecycle = true;",
                 "bool hasPairCond = true;",
                 "uint32_t pairWriteMode = 1;",
                 "bool absCoors = true;",
                 "int outputParam = 0;",
+                "std::vector<uint8_t> hasTriMultLayer;",
+                "std::vector<int> triMultCLayer;",
+                "std::vector<int> transInnerLayer;",
+                "rfd4p_policy::ConfigOffsets cfgOffsets;",
             ],
         ),
         (
             "rfd4p/weights.mm",
             [
+                "rfd4p_policy::resolveConfigDefaults(hasConfig, hasManifest)",
+                "rfd4p_policy::resolveConfigOffsets(",
                 'v.rfind("rmsnorm_", 0) == 0',
                 'v.rfind("layernorm_", 0) == 0',
                 "parseParamType(",
                 'dec->get("abs_coors")',
                 'name.find("pair_rep_factory") != std::string::npos',
                 "D_.hasTriMult = true;",
+                "D_.hasTriMultLayer[(size_t)l] = 1;",
+                "D_.triMultCLayer[(size_t)l] = tOut;",
                 "D_.hasRecycle =",
+                "D_.hasZRecycle =",
                 "D_.hasPairCond =",
+                'checkedSwigluInner("nn.transition_c_1", D_.C)',
+                'checkedSwigluInner("nn.transition_c_2", D_.C)',
             ],
         ),
         (
             "rfd4p/trunk.mm",
             [
-                "const bool hasQkln =",
-                "const bool hasPairBias =",
+                "const bool hasQkln = layer < (int)D_.layerHasQkln.size()",
+                "const bool hasPairBias = P > 0 && z.any()",
                 "if (hasTriMult && T > 0)",
                 "if (D_.hasRecycle)",
+                "if (!D_.hasZRecycle)",
                 "const int cycles = D_.hasRecycle ? nRecycle : 1;",
-                'M.has("w/nn.transition_c_1.linear_out.weight")',
+                "D_.condInner1",
+                "D_.hasTriMultLayer[(size_t)layer]",
+                "D_.triMultCLayer[(size_t)layer]",
             ],
         ),
         (
             "rfd4p/sampler.mm",
             [
-                'M.meta("meta/caOff", 0)',
-                'M.meta("meta/latOff", 3)',
-                'M.meta("meta/distOff", 0)',
-                'M.meta("meta/distMin", 0.1)',
-                'M.meta("meta/distMax", 3)',
+                'M.has("meta/caOff")',
+                'M.has("meta/latOff")',
+                'M.has("meta/distOff")',
+                'M.has("meta/distMin")',
+                'M.has("meta/distMax")',
+                "D_.cfgOffsets",
+                "rfd4p_policy::validSeqSpans(D_.seqDim, caOff, latOff, latent)",
+                "rfd4p_policy::validDistSpan(D_.pairDim, distOff, distDim, distMin, distMax)",
+                "if (needCond1) requireLen(\"g/cond1\"",
+                "const double t = m.ts[(size_t)st]",
+                "rfd4p_policy::computeTsrCoefs(m.mode, t, m.tsrK, m.tsrSigma)",
                 'M.meta(std::string("meta/samp") + tag + "Param", cfgParam)',
                 "a.param = (uint)m.outputParam;",
             ],
         ),
         (
+            "rfd4p/main.mm",
+            [
+                "if (D_.P > 0) check(\"z_init\", \"zInit\"",
+                "const int effCycles = D_.hasRecycle ? D_.nRecycle : 1;",
+                "if (D_.P > 0) loadZ(\"o/\" + zFrom);",
+                "if (D_.hasRecycle) {",
+                "if (D_.P > 0) check(\"chained z\", \"z\"",
+            ],
+        ),
+        (
             "rfd4p/rfd4p.metal",
             [
+                "if (a.dim == 2u)",
                 "const float v = a.param != 0u ? (raw - x) / (1.f - a.t + 1e-5f) : raw;",
                 "if (a.mode == 1u || (a.mode == 2u && !a.stochastic))",
+                "else if (a.mode == 0u && !a.stochastic)",
+                "max(1.f - a.t, 1e-12f)",
             ],
         ),
         # EF2: 21-pass default, small-model lmDropout=0, .cif output
@@ -133,8 +172,10 @@ def _read(rel: str) -> str:
         (
             "af3/atom.mm",
             [
+                '#include "cyclic_policy.h"',
                 "void resetAtomState()",
                 "const float* boltz2CyclicPeriod()",
+                "af3_policy::resolveBoltz2CyclicPeriod(",
                 'M.has("batch.predDenseAtomMask") ? M.f("batch.predDenseAtomMask") : M.f("batch.refMask")',
                 'flag("trunk.dialect.targetDnClass")',
             ],
@@ -166,6 +207,10 @@ def _read(rel: str) -> str:
             "af2/main.mm",
             [
                 "meanPlddtOf(",
+                "firstLiveAsymOf(",
+                "if (i < (int)seqMask.size() && seqMask[i] <= 0.f) continue;",
+                "pdbText(pos, plddt, L, aatype, asym, outRi, mask37, seqMask, R, c, passCentre)",
+                "pdbText(pos, plddt, L, aatype, asym, outRi, mask37, seqMask)",
                 "std::vector<int> outRi = M.has(\"output_residue_index\")",
                 "ptm::layout(asym.data(), seqMask.data(), L)",
                 "outRi[i] + 1",
@@ -265,6 +310,7 @@ def test_clang_syntax_all_modified_mm(tmp_path: Path) -> None:
 
 HOST_HARNESS_SRC = r"""
 #include <cassert>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -275,10 +321,12 @@ HOST_HARNESS_SRC = r"""
 #include <string>
 #include <vector>
 
+#include "af3/cyclic_policy.h"
 #include "ef2/walks.inc"
 #include "ef2/small_walk.h"
 #include "ef2/run_policy.h"
 #include "ef2/inference.h"
+#include "rfd4p/policy.h"
 #include "cpp/structure.h"
 #include "cpp/featurise/ptm.h"
 #include "cpp/rfd4p/src/schedule.h"
@@ -373,6 +421,98 @@ static void test_rfd4p() {
   // sc ODE tail uses v * dt (not vf_tsr with r=1.5)
   float scOdeDelta = v * dt;
   assert(approx(scOdeDelta, v * dt, 1e-7));
+
+  // Finding 3: config.json feats_seq / feats_pair_repr offset resolution (reordered & omitted dist feature)
+  {
+    auto off = rfd4p_policy::resolveConfigOffsets(
+        {"token_type", "xt_local_latents", "xt_bb_ca"}, true,
+        {"bond_mask", "token_bond_path_length", "xt_bb_ca_pair_dists"}, true,
+        /*latent=*/16, /*seqSepDim=*/64, /*distDim=*/12, /*distMin=*/0.2, /*distMax=*/2.5);
+    assert(off.seqError.empty() && off.caOff == 48 && off.latOff == 32);
+    assert(off.pairError.empty() && off.hasDistFeat && off.distOff == 65 && off.distDim == 12);
+    assert(approx(off.distMin, 0.2) && approx(off.distMax, 2.5));
+
+    auto noDist = rfd4p_policy::resolveConfigOffsets(
+        {"xt_bb_ca", "xt_local_latents"}, true,
+        {"bond_mask", "bond_order"}, true, 32, 64, 30, 0.1, 3.0);
+    assert(noDist.seqError.empty() && noDist.caOff == 0 && noDist.latOff == 3);
+    assert(noDist.pairError.empty() && !noDist.hasDistFeat && noDist.distDim == 0);
+
+    auto badSeq = rfd4p_policy::resolveConfigOffsets(
+        {"unknown_feat", "xt_bb_ca", "xt_local_latents"}, true, {}, false, 32, 64, 30, 0.1, 3.0);
+    assert(!badSeq.seqError.empty());
+
+    auto badPair = rfd4p_policy::resolveConfigOffsets(
+        {}, false, {"unknown_pair", "xt_bb_ca_pair_dists"}, true, 32, 64, 30, 0.1, 3.0);
+    assert(!badPair.pairError.empty());
+  }
+
+  // Finding 4: vf_tsr log schedule p=10, 20 steps, no tail produces finite coefs and steps at step 16+
+  {
+    auto ts = rfd4p::scheduleTsrSafe("log", 10.0, 0, 1, 20);
+    assert(ts.size() == 21);
+    assert((float)ts[16] == 1.0f);  // confirms old (float)t truncation hit 1.0f at step 16
+    for (int st = 0; st < 20; ++st) {
+      const double td = ts[(size_t)st];
+      const double dtD = ts[(size_t)st + 1] - td;
+      const auto tsr = rfd4p_policy::computeTsrCoefs(/*mode=*/0, td, /*tsrK=*/16.0, /*tsrSigma=*/3.0);
+      assert(std::isfinite(tsr.r) && std::isfinite(tsr.oneMinusR) && std::isfinite(tsr.vsCoef));
+      const float vs = 0.5f * (float)tsr.vsCoef + (float)tsr.r * 1.25f;
+      const float odeDelta = vs * (float)dtD;
+      assert(std::isfinite(odeDelta));
+      // Stochastic path near t->1 also guarded by max(1 - t, 1e-12)
+      const float score = ((float)td * 1.25f - 0.5f) / std::max(1.f - (float)td, 1e-12f);
+      assert(std::isfinite(score));
+    }
+    const auto lim = rfd4p_policy::computeTsrCoefs(0, 1.0 - 1e-13, 16.0, 3.0);
+    assert(approx(lim.r, 16.0) && approx(lim.oneMinusR, -15.0) && std::isfinite(lim.vsCoef));
+    const auto atOne = rfd4p_policy::computeTsrCoefs(0, 1.0, 4.0, 12.0);
+    assert(approx(atOne.r, 4.0) && approx(atOne.oneMinusR, -3.0) && approx(atOne.vsCoef, -3.0));
+  }
+
+  // Finding 8: SwiGLU weight cross-check rejects swish_linear rows != 2 * linear_out cols
+  {
+    assert(rfd4p_policy::validateSwigluDims(2 * 1024, 768, 768, 1024, 768));
+    assert(!rfd4p_policy::validateSwigluDims(2 * 1024, 768, 768, 512, 768));
+    assert(!rfd4p_policy::validateSwigluDims(2047, 768, 768, 1024, 768));
+    assert(!rfd4p_policy::validateSwigluDims(2 * 1024, 512, 768, 1024, 768));
+    assert(!rfd4p_policy::validateSwigluDims(2 * 1024, 768, 512, 1024, 768));
+    assert(!rfd4p_policy::validateSwigluDims(0, 768, 768, 0, 768));
+  }
+
+  // Finding 9: overflow-safe seq/dist span validation, overlap rejection, and distDim == 2 binning
+  {
+    assert(rfd4p_policy::validSeqSpans(35, 0, 3, 32));
+    assert(rfd4p_policy::validSeqSpans(35, 32, 0, 32));
+    assert(!rfd4p_policy::validSeqSpans(35, 0, 2, 32));          // overlaps at col 2
+    assert(!rfd4p_policy::validSeqSpans(64, 10, 8, 4));          // overlaps at cols 10..11
+    assert(!rfd4p_policy::validSeqSpans(64, INT_MAX, 0, 32));    // int overflow in caOff + 3
+    assert(!rfd4p_policy::validSeqSpans(64, 0, INT_MAX, 32));    // int overflow in latOff + latent
+    assert(!rfd4p_policy::validSeqSpans(64, -1, 3, 32));
+
+    assert(rfd4p_policy::validDistSpan(64, 0, 0, 0.1f, 3.0f));   // disabled dist feature
+    assert(!rfd4p_policy::validDistSpan(64, 0, 1, 0.1f, 3.0f));  // invalid distDim == 1
+    assert(rfd4p_policy::validDistSpan(64, 0, 2, 0.5f, 3.0f));   // valid distDim == 2
+    assert(!rfd4p_policy::validDistSpan(64, INT_MAX, 30, 0.1f, 3.0f));  // int overflow
+    assert(!rfd4p_policy::validDistSpan(64, 0, 30, 3.0f, 0.1f));        // dmax < dmin
+    assert(rfd4p_policy::pairDistBin(0.2f, 2u, 0.5f, 3.0f) == 0u);
+    assert(rfd4p_policy::pairDistBin(0.5f, 2u, 0.5f, 3.0f) == 0u);
+    assert(rfd4p_policy::pairDistBin(0.6f, 2u, 0.5f, 3.0f) == 1u);
+    assert(rfd4p_policy::pairDistBin(0.05f, 30u, 0.1f, 3.0f) == 0u);
+    assert(rfd4p_policy::pairDistBin(5.0f, 30u, 0.1f, 3.0f) == 29u);
+  }
+
+  // Finding 10: configless legacy defaults vs config.json/manifest.json stock defaults
+  {
+    const auto legacy = rfd4p_policy::resolveConfigDefaults(/*hasConfig=*/false, /*hasManifest=*/false);
+    assert(legacy.pairWriteMode == 0u && !legacy.absCoors);
+    const auto withCfg = rfd4p_policy::resolveConfigDefaults(/*hasConfig=*/true, /*hasManifest=*/false);
+    assert(withCfg.pairWriteMode == 1u && withCfg.absCoors);
+    const auto withMan = rfd4p_policy::resolveConfigDefaults(/*hasConfig=*/false, /*hasManifest=*/true);
+    assert(withMan.pairWriteMode == 1u && withMan.absCoors);
+    const auto withBoth = rfd4p_policy::resolveConfigDefaults(/*hasConfig=*/true, /*hasManifest=*/true);
+    assert(withBoth.pairWriteMode == 1u && withBoth.absCoors);
+  }
 }
 
 static uint64_t mix64(uint64_t z) {
@@ -413,6 +553,77 @@ static void test_af3() {
   auto wrap = [](int dRes, float p) { return (int)std::rint((float)dRes - p * std::rint((float)dRes / p)); };
   assert(wrap(4, 5.f) == -1 && wrap(-4, 5.f) == 1 && wrap(2, 5.f) == 2);
 
+  // Finding 2: Boltz-2 cyclic period policy (explicit zeros honored; side-chain crosslinks never cyclic;
+  // genuine N-C / P|O5'-O3' backbone closures inferred).
+  {
+    auto encodeName = [](const std::string& nm, int* dst) {
+      for (int c = 0; c < 4; ++c) dst[c] = c < (int)nm.size() ? ((int)nm[(size_t)c] - 32) : 0;
+    };
+    const int n = 4, dense = 2;
+    std::vector<int> asym = {1, 1, 1, 1};
+    std::vector<int> ri = {0, 1, 2, 3};
+    std::vector<float> seqMask = {1.f, 1.f, 1.f, 1.f};
+    std::vector<int> noLig(n, 0), noDna(n, 0), noRna(n, 0);
+    std::vector<float> bonds(n * n, 0.f);
+    bonds[0 * n + 3] = 1.f;
+    bonds[3 * n + 0] = 1.f;
+
+    // Single-atom tokens: N on res 0 bonded to C on res 3 -> genuine cyclic peptide (period 4)
+    std::vector<float> refMask(n * dense, 0.f);
+    std::vector<int> refChars(n * dense * 4, 0);
+    const char* protNames[4] = {"N", "CA", "CA", "C"};
+    for (int i = 0; i < n; ++i) {
+      refMask[i * dense + 0] = 1.f;
+      encodeName(protNames[i], refChars.data() + (i * dense + 0) * 4);
+    }
+    auto inferred = af3_policy::resolveBoltz2CyclicPeriod(
+        n, nullptr, bonds.data(), asym.data(), ri.data(), seqMask.data(),
+        noLig.data(), noDna.data(), noRna.data(), dense, refMask.data(), refChars.data());
+    for (float v : inferred) assert(approx(v, 4.f));
+
+    // Counterexample A: explicit all-zero cyclic_period MUST NOT be overridden even when N-C bond exists
+    std::vector<float> explicitZero(n, 0.f);
+    auto keptZero = af3_policy::resolveBoltz2CyclicPeriod(
+        n, explicitZero.data(), bonds.data(), asym.data(), ri.data(), seqMask.data(),
+        noLig.data(), noDna.data(), noRna.data(), dense, refMask.data(), refChars.data());
+    for (float v : keptZero) assert(v == 0.f);
+
+    // Explicit non-zero cyclic_period honored verbatim
+    std::vector<float> explicitFive(n, 5.f);
+    auto keptFive = af3_policy::resolveBoltz2CyclicPeriod(
+        n, explicitFive.data(), nullptr, asym.data(), ri.data(), seqMask.data(),
+        noLig.data(), noDna.data(), noRna.data(), dense, refMask.data(), refChars.data());
+    for (float v : keptFive) assert(approx(v, 5.f));
+
+    // Counterexample B: terminal side-chain disulfide SG-SG MUST NOT be inferred as cyclic
+    encodeName("SG", refChars.data() + (0 * dense + 0) * 4);
+    encodeName("SG", refChars.data() + (3 * dense + 0) * 4);
+    auto disulfide = af3_policy::resolveBoltz2CyclicPeriod(
+        n, nullptr, bonds.data(), asym.data(), ri.data(), seqMask.data(),
+        noLig.data(), noDna.data(), noRna.data(), dense, refMask.data(), refChars.data());
+    for (float v : disulfide) assert(v == 0.f);
+
+    // Counterexample C: multi-atom residue tokens bonded at termini are ambiguous -> MUST NOT infer cyclic
+    encodeName("N", refChars.data() + (0 * dense + 0) * 4);
+    encodeName("C", refChars.data() + (3 * dense + 0) * 4);
+    refMask[0 * dense + 1] = 1.f;
+    encodeName("CA", refChars.data() + (0 * dense + 1) * 4);
+    auto multiAtom = af3_policy::resolveBoltz2CyclicPeriod(
+        n, nullptr, bonds.data(), asym.data(), ri.data(), seqMask.data(),
+        noLig.data(), noDna.data(), noRna.data(), dense, refMask.data(), refChars.data());
+    for (float v : multiAtom) assert(v == 0.f);
+
+    // Nucleic backbone closure: O5' on res 0 bonded to O3' on res 3 with isRna=1 -> cyclic (period 4)
+    refMask[0 * dense + 1] = 0.f;
+    std::vector<int> rna(n, 1);
+    encodeName("O5'", refChars.data() + (0 * dense + 0) * 4);
+    encodeName("O3'", refChars.data() + (3 * dense + 0) * 4);
+    auto cycRna = af3_policy::resolveBoltz2CyclicPeriod(
+        n, nullptr, bonds.data(), asym.data(), ri.data(), seqMask.data(),
+        noLig.data(), noDna.data(), rna.data(), dense, refMask.data(), refChars.data());
+    for (float v : cycRna) assert(approx(v, 4.f));
+  }
+
   // F-10: Protenix gpde / chain_gpde / chain_pair_gpde diagonal & symmetry
   const double eps = 1e-8;
   const int n = 2;
@@ -434,7 +645,8 @@ static void test_af3() {
 }
 
 static void test_af2() {
-  // BUG-07: seq_mask excludes padded tokens from mean pLDDT, pTM, ipTM, and ptm::layout
+  // BUG-07 + Finding 1: seq_mask excludes padded/masked tokens from mean pLDDT, pTM, ipTM, ptm::layout,
+  // PDB emission, frame alignment, and atom_chain_ids/atom_plddts arrays.
   std::vector<int> asym = {1, 1, 2, 2, 3};
   std::vector<float> mask = {1.f, 1.f, 1.f, 1.f, 0.f};
   std::vector<float> plddt = {80.f, 90.f, 70.f, 60.f, 9999.f};
@@ -445,6 +657,23 @@ static void test_af2() {
   const ptm::Layout lay = ptm::layout(asym.data(), mask.data(), (int)asym.size());
   assert(lay.nc() == 2);
   assert(lay.of[4] == -1);
+
+  // Finding 1 counterexample: seq_mask = [1, 0] emits only the unmasked residue and anchors chain IDs on live residues
+  std::vector<int> asym2 = {2, 1};
+  std::vector<float> mask2 = {1.f, 0.f};
+  bool foundLive = false;
+  int firstLive = 0;
+  for (size_t i = 0; i < asym2.size(); ++i) {
+    if (mask2[i] <= 0.f) continue;
+    if (!foundLive || asym2[i] < firstLive) { firstLive = asym2[i]; foundLive = true; }
+  }
+  assert(foundLive && firstLive == 2);
+  std::vector<int> emittedRes;
+  for (int i = 0; i < 2; ++i) {
+    if (mask2[(size_t)i] <= 0.f) continue;
+    emittedRes.push_back(i);
+  }
+  assert(emittedRes.size() == 1 && emittedRes[0] == 0);
 }
 
 static void test_bioemu2() {

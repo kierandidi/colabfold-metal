@@ -87,12 +87,23 @@ void checkEncoderDims() {
   if (metaH > 0 && ED_.H != metaH)
     die("rfd4p encoder: head count mismatch (resolved=%d, meta/encHeads=%d)", ED_.H, metaH);
   ED_.layers = layers;
-  const int trans2 = dim("transformer_layers.0.transition.transition.swish_linear.0.weight", 0);
   if (ED_.D <= 0 || ED_.H <= 0 || ED_.D % ED_.H != 0 || ED_.C <= 0 || ED_.feat <= 0 || ED_.latent <= 0 ||
-      ED_.layers <= 0 || trans2 <= 0 || trans2 % 2 != 0)
+      ED_.layers <= 0)
     die("rfd4p encoder: invalid tensor dimensions D=%d C=%d H=%d feat=%d latent=%d layers=%d",
         ED_.D, ED_.C, ED_.H, ED_.feat, ED_.latent, ED_.layers);
-  ED_.transInner = trans2 / 2;
+  ED_.transInnerLayer.assign((size_t)layers, 0);
+  ED_.layerHasQkln.assign((size_t)layers, 0);
+  for (int l = 0; l < layers; ++l) {
+    const std::string L = "autoencoder.encoder.transformer_layers." + std::to_string(l) + ".";
+    const std::string MHA = L + "mhba.mha.";
+    const bool hasQ = M.has("w/" + MHA + "q_layer_norm.weight");
+    const bool hasK = M.has("w/" + MHA + "k_layer_norm.weight");
+    if (hasQ != hasK)
+      die("rfd4p encoder: incomplete QK-norm weights at layer %d (q=%d, k=%d)", l, (int)hasQ, (int)hasK);
+    ED_.layerHasQkln[(size_t)l] = (hasQ && hasK) ? 1 : 0;
+    ED_.transInnerLayer[(size_t)l] = checkedSwigluInner(L + "transition.transition", ED_.D);
+  }
+  ED_.transInner = ED_.transInnerLayer[0];
   ED_.transExp = ED_.transInner / ED_.D;
   ED_.ln = ED_.cfgNormSet ? ED_.cfgLn
                           : M.has("w/autoencoder.encoder.transformer_layers.0.mhba.mha.node_norm.bias");

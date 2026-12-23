@@ -52,12 +52,23 @@ void checkDecoderDims() {
     if (rem > 0) DD_.latent = rem;
   }
   DD_.layers = layers;
-  const int trans2 = dim("transformer_layers.0.transition.transition.swish_linear.0.weight", 0);
   if (DD_.D <= 0 || DD_.H <= 0 || DD_.D % DD_.H != 0 || DD_.C <= 0 || DD_.feat <= 0 || DD_.types <= 0 ||
-      DD_.latent <= 0 || DD_.layers <= 0 || trans2 <= 0 || trans2 % 2 != 0)
+      DD_.latent <= 0 || DD_.layers <= 0)
     die("rfd4p decoder: invalid tensor dimensions D=%d C=%d H=%d feat=%d types=%d latent=%d layers=%d",
         DD_.D, DD_.C, DD_.H, DD_.feat, DD_.types, DD_.latent, DD_.layers);
-  DD_.transInner = trans2 / 2;
+  DD_.transInnerLayer.assign((size_t)layers, 0);
+  DD_.layerHasQkln.assign((size_t)layers, 0);
+  for (int l = 0; l < layers; ++l) {
+    const std::string L = "autoencoder.decoder.transformer_layers." + std::to_string(l) + ".";
+    const std::string MHA = L + "mhba.mha.";
+    const bool hasQ = M.has("w/" + MHA + "q_layer_norm.weight");
+    const bool hasK = M.has("w/" + MHA + "k_layer_norm.weight");
+    if (hasQ != hasK)
+      die("rfd4p decoder: incomplete QK-norm weights at layer %d (q=%d, k=%d)", l, (int)hasQ, (int)hasK);
+    DD_.layerHasQkln[(size_t)l] = (hasQ && hasK) ? 1 : 0;
+    DD_.transInnerLayer[(size_t)l] = checkedSwigluInner(L + "transition.transition", DD_.D);
+  }
+  DD_.transInner = DD_.transInnerLayer[0];
   DD_.transExp = DD_.transInner / DD_.D;
   DD_.ln = DD_.cfgNormSet ? DD_.cfgLn
                           : M.has("w/autoencoder.decoder.transformer_layers.0.mhba.mha.node_norm.bias");
@@ -113,7 +124,9 @@ void aeLayer(const std::string& prefix, const AeDims& ad, int layer, float* s, c
   lin(nodeN, MHA + "to_qkv.weight", qkv, rows, D, 3 * D, opt(MHA + "to_qkv.bias"));
   float* q = scratch<float>("dl.q", rows * D);
   float* k = scratch<float>("dl.k", rows * D);
-  const bool hasQkln = M.has("w/" + MHA + "q_layer_norm.weight") && M.has("w/" + MHA + "k_layer_norm.weight");
+  const bool hasQkln = layer < (int)ad.layerHasQkln.size()
+                           ? (ad.layerHasQkln[(size_t)layer] != 0)
+                           : (M.has("w/" + MHA + "q_layer_norm.weight") && M.has("w/" + MHA + "k_layer_norm.weight"));
   if (!hasQkln) {
     copy2d(q, (size_t)D * 4, qkv, (size_t)3 * D * 4, (size_t)D * 4, rows);
     copy2d(k, (size_t)D * 4, qkv + D, (size_t)3 * D * 4, (size_t)D * 4, rows);
@@ -145,8 +158,8 @@ void aeLayer(const std::string& prefix, const AeDims& ad, int layer, float* s, c
 
   adalnRows(s, c, L + "transition.adaln", xa, rows, D, C, ln);
   const std::string TR = L + "transition.transition";
-  const int inner = M.has("w/" + TR + ".linear_out.weight")
-                        ? (int)M.dim("w/" + TR + ".linear_out.weight", 1)
+  const int inner = (layer < (int)ad.transInnerLayer.size() && ad.transInnerLayer[(size_t)layer] > 0)
+                        ? ad.transInnerLayer[(size_t)layer]
                         : (ad.transInner > 0 ? ad.transInner : ad.transExp * D);
   float* hid = scratch<float>("dl.hid", rows * 2 * (size_t)inner);
   float* gated = scratch<float>("dl.gated", rows * (size_t)inner);

@@ -128,7 +128,7 @@ def _read(rel: str) -> str:
                 "if (inverse && !partial)",
                 "D_.latent != DD_.latent",
                 "ED_.latent != latent",
-                "3 + latent > D_.seqDim",
+                "rfd4p_policy::validSeqSpans(D_.seqDim, caOff, latOff, latent)",
                 'requireLen("e/coorsNm", (size_t)n * 37 * 3);',
                 'requireLen("e/bondCounts", (size_t)n * 370);',
                 'M.len("g/chiralFrames") < (size_t)n * 6 * (size_t)frameWidth',
@@ -229,7 +229,7 @@ def test_rfd4p_bufguard_at_namespace_scope() -> None:
     outer_pos = body.index("BufGuard outerBufs;")
     for check_token in (
         "if (inverse && !partial)",
-        "3 + latent > D_.seqDim",
+        "rfd4p_policy::validSeqSpans(D_.seqDim, caOff, latOff, latent)",
         'requireLen("e/coorsNm", (size_t)n * 37 * 3);',
         "checkEncoderDims();",
         "ED_.latent != latent",
