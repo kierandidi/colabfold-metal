@@ -14,6 +14,7 @@
 // - EACH FED THE ORACLE'S OWN INPUT (as tools/gpu/check-bioemu2-network.js holds webgpu/bioemu2 to the colab dumps), so a
 // residual is that stage's alone and a bug cannot hide behind, or be blamed on, an upstream one.
 #include "bioemu2.h"
+#include "steer_policy.h"
 #include "standalone_api.h"
 #include "weights_dir.h"   // --weights=, and its old names rewritten
 #include <chrono>
@@ -28,7 +29,8 @@ namespace {
 double ms(double t0) { return (now() - t0) * 1e3; }
 
 struct Opts { std::string dir, oracle, out = "fold.pdb", frames, sampler = "edm", potentials; uint64_t seed = 0;
-              int samples = 5, steps = 200, passes = 4;
+              int samples = 5, steps = 200, passes = 4, resamplingGroupSize = 0;
+              std::string resamplingGroupSizeErr;
               bool defaults = false, samplesGiven = false, seedGiven = false;   // --defaults: the vendor CLI's 8 samples where unset
               double stepScale = -1; bool profile = false; };
 
@@ -182,9 +184,20 @@ int foldInput(const Opts& given) {
     ss.stepScale = o.stepScale > 0 ? o.stepScale : equilibrium || chain ? 1.0 : 1.5;
     std::vector<std::vector<float>> out;
     if (o.sampler != "edm") {
-      if (chain) { fprintf(stderr, "Error: BioEmu2 propagation runs unsteered here; use the edm sampler to propagate\n"); return 1; }
+      std::string err;
+      if (!bioemu2_policy::checkSteeredPropagation(o.sampler, chain, err)) {
+        fprintf(stderr, "Error: %s\n", err.c_str());
+        freeDenoiser(d);
+        return 1;
+      }
       try {
-        out = steeredFold(d, ss, o.sampler, o.potentials, o.seed, o.samples);
+        if (chain) {
+          std::vector<float> x0(M.hostF("x0"), M.hostF("x0") + (size_t)N * 3);
+          auto frames = propagateSteered(d, ss, o.sampler, o.potentials, o.seed, o.samples, chain, x0, o.resamplingGroupSize);
+          for (auto& tr : frames) for (auto& f : tr) out.push_back(std::move(f));
+        } else {
+          out = steeredFold(d, ss, o.sampler, o.potentials, o.seed, o.samples, o.resamplingGroupSize);
+        }
       } catch (const std::exception& e) {
         fprintf(stderr, "Error: %s\n", e.what());
         freeDenoiser(d);
@@ -248,6 +261,11 @@ bool flagInto(const std::string& f, Opts& o) {
   else if (!f.compare(0, 9, "--passes=")) o.passes = atoi(f.c_str() + 9);
   else if (!f.compare(0, 10, "--sampler=")) o.sampler = f.substr(10);
   else if (!f.compare(0, 13, "--potentials=")) o.potentials = f.substr(13);
+  else if (!f.compare(0, 24, "--resampling-group-size=")) {
+    o.resamplingGroupSizeErr.clear();
+    if (!bioemu2_policy::parseResamplingGroupSize(f.c_str() + 24, o.resamplingGroupSize, o.resamplingGroupSizeErr))
+      o.resamplingGroupSize = -1;
+  }
   else if (!f.compare(0, 9, "--frames=")) o.frames = f.substr(9);
   else return false;
   return true;
@@ -257,9 +275,16 @@ bool flagInto(const std::string& f, Opts& o) {
 // and 4 passes are this port's already; cpp/featurise/run_defaults.h and cuda's bioemu2 likewise)
 bool samplerRefused(Opts& o) {
   if (o.defaults && !o.samplesGiven) o.samples = 8;
-  if (o.sampler == "edm" || o.sampler == "edm_gd" || o.sampler == "edm_fk" || o.sampler == "edm_fkc") return false;
-  fprintf(stderr, "Error: BioEmu2 sampler %s: edm, edm_gd, edm_fk or edm_fkc\n", o.sampler.c_str());
-  return true;
+  if (!o.resamplingGroupSizeErr.empty()) {
+    fprintf(stderr, "Error: %s\n", o.resamplingGroupSizeErr.c_str());
+    return true;
+  }
+  std::string err;
+  if (!bioemu2_policy::checkSteeredSamplerConfig(o.sampler, o.samples, o.resamplingGroupSize, err)) {
+    fprintf(stderr, "Error: %s\n", err.c_str());
+    return true;
+  }
+  return false;
 }
 
 }  // namespace
