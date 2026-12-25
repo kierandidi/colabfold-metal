@@ -22,11 +22,12 @@ half* biasLayout(const float* raw, const std::string& name, int n, int heads, in
 }
 
 // ---------------------------------------------------------------- triangle multiplication
-const half* triGateWeight(const std::string& pre, int C) {
-  const bool q = triQuartersApply(C);
-  return M.derived<half>((q ? "trigateQ:" : "trigate:") + pre, (size_t)C * 4 * C, [&](half* out) {
-    run1d("af3_trigate_weight", (C & 1) ? (size_t)C * 4 * C : (size_t)C * C,
-          TriGateWArgs{Wh(pre + ".projection"), Wh(pre + ".gate"), out, 0, (uint)C, (uint)C, q ? 1u : 0u, 0});
+const half* triGateWeight(const std::string& pre, int C, int HW) {
+  if (HW <= 0) HW = C;
+  const bool q = triQuartersApply(HW);
+  return M.derived<half>((q ? "trigateQ:" : "trigate:") + pre, (size_t)C * 4 * HW, [&](half* out) {
+    run1d("af3_trigate_weight", (HW & 1) ? (size_t)C * 4 * HW : (size_t)C * HW,
+          TriGateWArgs{Wh(pre + ".projection"), Wh(pre + ".gate"), out, 0, (uint)C, (uint)HW, q ? 1u : 0u, 0});
   });
 }
 // LN -> one GEMM gating a and b into channel-major padded planes (gemmTriGate; AF3 interleaves a and b by channel) ->
@@ -101,29 +102,39 @@ static void triangleT(T* pair, const Masks& m, int n, int C, const std::string& 
   if (isDeadTriangle(pre)) return;
   size_t P = (size_t)n * n;
   int np = round8(n); size_t plane = (size_t)np * np;
+  int HW = (int)lenW(pre + ".centerNormScale");
   const half* xs = sharedNorm(pair);
   half* xn = xs ? (half*)xs : pairLn(pair, P, C, pre + ".leftNormInput");
   Folded tg, gl;
   if (xs) {
-    tg = foldNorm("tg:" + pre, triGateWeight(pre, C), C, 4 * C, pre + ".leftNormInput", nullptr, true);
+    tg = foldNorm("tg:" + pre, triGateWeight(pre, C, HW), C, 4 * HW, pre + ".leftNormInput", nullptr, true);
     gl = foldNorm("gl:" + pre, Wh(pre + ".gatingLinear"), C, C, pre + ".leftNormInput", nullptr);
   }
   // the planes, their contraction, the centre norm and the gated add's value in pr.big (core's triContract: 0.63 GB at
   // 1044 tokens, where the planes with a float-sized product and pr.h1, pr.h2 beside them were 1.7)
-  void* big = bigBuffer(triBytes(C, np));
-  half* a = triPlanes(big, n, C, np);
-  gemmTriGate(xn, xs ? tg.w : triGateWeight(pre, C), m.pair, a, a + plane, 0, P, C, 2 * plane, n, np, xs ? tg.b : nullptr,
-              triQuartersApply(C));
-  TriMid mid = triContract(big, n, C, outgoing, divide ? 1.f / n : 1.f, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
-                           halfProductScale() ? nullptr : scratch<half>("pr.h1", P * C),
+  void* big = bigBuffer(triBytes(HW, np));
+  half* a = triPlanes(big, n, HW, np);
+  gemmTriGate(xn, xs ? tg.w : triGateWeight(pre, C, HW), m.pair, a, a + plane, 0, P, HW, 2 * plane, n, np, xs ? tg.b : nullptr,
+              triQuartersApply(HW), C);
+  TriMid mid = triContract(big, n, HW, outgoing, divide ? 1.f / n : 1.f, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                           halfProductScale() ? nullptr : scratch<half>("pr.h1", P * HW),
                            outgoing ? "triangle out contraction" : "triangle in contraction");
   half* cn = mid.cn; half* outH = mid.outH;
   half* lnOut = !nextNorm.empty() && canEmitLn(C) && hasW(nextNorm + "Scale") ? lnTarget(P, C, xn) : nullptr;
-  if (gemmGatedAddDual(xn, xs ? gl.w : Wh(pre + ".gatingLinear"), cn, Wh(pre + ".outputProjection"), pair, P, C, C,
-                       xs ? gl.b : nullptr, nullptr, outH,
-                       "triangle output and gated add", lnOut, lnOut ? W(nextNorm + "Scale") : nullptr,
-                       lnOut ? Wopt(nextNorm + "Offset") : nullptr))
-    emit(0, pair, nextNorm, lnOut);
+  bool emittedLn = false;
+  if (HW == C) {
+    emittedLn = gemmGatedAddDual(xn, xs ? gl.w : Wh(pre + ".gatingLinear"), cn, Wh(pre + ".outputProjection"), pair, P, C, C,
+                                 xs ? gl.b : nullptr, nullptr, outH,
+                                 "triangle output and gated add", lnOut, lnOut ? W(nextNorm + "Scale") : nullptr,
+                                 lnOut ? Wopt(nextNorm + "Offset") : nullptr);
+  } else {
+    half* val = HW >= C ? outH : scratch<half>("pr.h2", P * C);
+    linH(cn, pre + ".outputProjection", val, P, HW, C);
+    emittedLn = gemmGatedAdd(xn, xs ? gl.w : Wh(pre + ".gatingLinear"), val, pair, P, C, C,
+                             xs ? gl.b : nullptr, lnOut, lnOut ? W(nextNorm + "Scale") : nullptr,
+                             lnOut ? Wopt(nextNorm + "Offset") : nullptr);
+  }
+  if (emittedLn) emit(0, pair, nextNorm, lnOut);
 }
 void triangle(float* pair, const Masks& m, int n, int C, const std::string& pre, bool outgoing, bool divide,
               const std::string& nextNorm) {

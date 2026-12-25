@@ -22,7 +22,7 @@ struct ScaleRowsHArgs { DP(half) x; DP(half) y; CP(float) mask; u64 rows; uint C
 struct CastArgs { CP(float) x; DP(half) y; u64 n; };
 
 // ---------------------------------------------------------------- the embedder
-struct RelIdx { CP(int) ri; CP(int) ti; CP(int) asym; CP(int) ent; CP(int) sym; };
+struct RelIdx { CP(int) ri; CP(int) ti; CP(int) asym; CP(int) ent; CP(int) sym; CP(float) cyc; };
 // pair[i][j] = left[i] + right[j] (+ add[ij] or add[0])
 // (dropOn: protenix's MC dropout on `add`, the recycled term - element (ij, c) kept where its hash of dropKey reaches
 // dropThreshold, scaled by dropScale: shared/af3/msa-draw.js mcDropoutKeep)
@@ -109,8 +109,8 @@ struct AggregateArgs { CP(float) projected; CP(int) idx; CP(float) gmask; CP(flo
 struct TargetFeatArgs { CP(int) aatype; CP(float) profile; CP(float) delMean; CP(float) atom; DP(float) out; uint tokens, pad; };
 // boltz2's: the atom columns plus six bias-free projections
 struct TargetFeatSumArgs { DP(float) tf; CP(int) aatype; CP(float) profile; CP(float) delMean; CP(int) isDna; CP(int) isRna; CP(int) isLigand;
-                           CP(int) isModified; CP(float) wRes; CP(float) wProf; CP(float) wMol; CP(float) wMethod; CP(float) wMod;
-                           CP(float) dnRes; CP(float) dnProf; uint tokens, C; };   // (dn*: Boltz's DNA unknown, null before its rows)
+                           CP(int) isModified; CP(float) cyclicPeriod; CP(float) wRes; CP(float) wProf; CP(float) wMol; CP(float) wCyclic;
+                           CP(float) wMethod; CP(float) wMod; CP(float) dnRes; CP(float) dnProf; uint tokens, C; };   // (dn*: Boltz's DNA unknown, null before its rows)
 
 // ---------------------------------------------------------------- the diffusion module
 // rows [p0, p0 + rows) of [trunk pair (Czt) | the relative one-hot (139)]

@@ -91,7 +91,7 @@ half* pairLn(const float* pair, size_t P, int C, const std::string& norm, const 
 half* pairLn(const half* pair, size_t P, int C, const std::string& norm, const std::string& nextNorm = "");
 void triangle(float* pair, const Masks& m, int n, int C, const std::string& pre, bool outgoing, bool divide,
               const std::string& nextNorm = "");
-const half* triGateWeight(const std::string& pre, int C);     // the projection and gate as gemmTriGate's one weight
+const half* triGateWeight(const std::string& pre, int C, int HW = 0);     // the projection and gate as gemmTriGate's one weight
 void gridAttention(float* pair, const Masks& m, int n, int C, const std::string& pre, bool tr, bool swap,
                    bool untransposed = false, const std::string& nextNorm = "");
 // next1, next2: the pair's next norms, emitted by the second GEMM (pairtrack.mm's pairLn takes them); `scratchPrefix`
@@ -266,6 +266,7 @@ void prepareDiffusion(const float* trunkSingle, const float* trunkPair, const fl
 std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, const std::vector<float>& mask,
                           const std::function<void(const float*, int, int)>& onStep = nullptr);
 void freeDiffusion();
+const float* boltz2CyclicPeriod();     // per-token cyclic period [tokens] on device (null if none)
 void transformerWeights();     // the token transformer's folded conditioning weights (built once; prepareWeights)
 
 // ---------------------------------------------------------------- derived weights up front (weights.mm)
