@@ -24,32 +24,67 @@ float* DEC_TAP_ADA = nullptr;
 float* DEC_TAP_ATTN = nullptr;
 
 void checkDecoderDims() {
-  auto dim = [](const char* name, int k) { return (int)M.dim(std::string("w/autoencoder.decoder.") + name, k); };
-  const DecDims want;
+  auto dim = [](const std::string& name, int k) { return (int)M.dim("w/autoencoder.decoder." + name, k); };
+  int layers = 0;
+  while (M.has("w/autoencoder.decoder.transformer_layers." + std::to_string(layers) + ".mhba.mha.to_qkv.weight"))
+    layers += 1;
   DD_.D = dim("init_repr_factory.linear_out.weight", 0);
   DD_.feat = dim("init_repr_factory.linear_out.weight", 1);
   DD_.types = dim("logit_linear.1.weight", 0);
   DD_.C = dim("transformer_layers.0.mhba.adaln.to_gamma.0.weight", 1);
-  int layers = 0;
-  while (M.has("w/autoencoder.decoder.transformer_layers." + std::to_string(layers) + ".mhba.mha.to_qkv.weight")) layers += 1;
+  const int metaH = M.has("meta/decHeads") ? (int)M.meta("meta/decHeads", 0) : 0;
+  if (DD_.cfgHeads > 0)
+    DD_.H = DD_.cfgHeads;
+  else if (metaH > 0)
+    DD_.H = metaH;
+  else
+    die("rfd4p decoder: head count could not be determined from config.json or meta/decHeads");
+  if (DD_.cfgHeads > 0 && DD_.H != DD_.cfgHeads)
+    die("rfd4p decoder: head count mismatch (resolved=%d, config.json=%d)", DD_.H, DD_.cfgHeads);
+  if (metaH > 0 && DD_.H != metaH)
+    die("rfd4p decoder: head count mismatch (resolved=%d, meta/decHeads=%d)", DD_.H, metaH);
+  DD_.latent = D_.latent;
+  if (M.has("w/autoencoder.decoder.init_repr_factory.feat_creators.2.embedding.weight") &&
+      M.has("w/autoencoder.decoder.init_repr_factory.feat_creators.3.embedding.weight")) {
+    const int ttDim = dim("init_repr_factory.feat_creators.2.embedding.weight", 1);
+    const int seqDim = dim("init_repr_factory.feat_creators.3.embedding.weight", 1);
+    const int rem = DD_.feat - 3 - ttDim - seqDim;
+    if (rem > 0) DD_.latent = rem;
+  }
   DD_.layers = layers;
-  if (DD_.D != want.D || DD_.C != want.C || DD_.feat != want.feat || DD_.types != want.types || DD_.layers != want.layers)
-    die("rfd4p decoder: this bundle is D=%d C=%d feat=%d types=%d over %d layers; these kernels are built for "
-        "%d/%d/%d/%d over %d", DD_.D, DD_.C, DD_.feat, DD_.types, DD_.layers, want.D, want.C, want.feat, want.types,
-        want.layers);
+  if (DD_.D <= 0 || DD_.H <= 0 || DD_.D % DD_.H != 0 || DD_.C <= 0 || DD_.feat <= 0 || DD_.types <= 0 ||
+      DD_.latent <= 0 || DD_.layers <= 0)
+    die("rfd4p decoder: invalid tensor dimensions D=%d C=%d H=%d feat=%d types=%d latent=%d layers=%d",
+        DD_.D, DD_.C, DD_.H, DD_.feat, DD_.types, DD_.latent, DD_.layers);
+  DD_.transInnerLayer.assign((size_t)layers, 0);
+  DD_.layerHasQkln.assign((size_t)layers, 0);
+  for (int l = 0; l < layers; ++l) {
+    const std::string L = "autoencoder.decoder.transformer_layers." + std::to_string(l) + ".";
+    const std::string MHA = L + "mhba.mha.";
+    const bool hasQ = M.has("w/" + MHA + "q_layer_norm.weight");
+    const bool hasK = M.has("w/" + MHA + "k_layer_norm.weight");
+    if (hasQ != hasK)
+      die("rfd4p decoder: incomplete QK-norm weights at layer %d (q=%d, k=%d)", l, (int)hasQ, (int)hasK);
+    DD_.layerHasQkln[(size_t)l] = (hasQ && hasK) ? 1 : 0;
+    DD_.transInnerLayer[(size_t)l] = checkedSwigluInner(L + "transition.transition", DD_.D);
+  }
+  DD_.transInner = DD_.transInnerLayer[0];
+  DD_.transExp = DD_.transInner / DD_.D;
+  DD_.ln = DD_.cfgNormSet ? DD_.cfgLn
+                          : M.has("w/autoencoder.decoder.transformer_layers.0.mhba.mha.node_norm.bias");
 }
 
 void decoderFeatures(const float* caNm, const float* zLatent, const int* tokenType, const int* seq, const float* pad,
                      float* feats) {
-  const int n = D_.n, fdim = DD_.feat, types = DD_.types, latent = DD_.latent;
-  // 🔴 ON THE HOST, AS EVERY OTHER PORT BUILDS ITS FEATURES. Two embedding lookups and a copy over n rows is
-  // nothing beside the stack, and keeping the layout in one language is what lets `cpu/rfd4p/decoder.js` be read
-  // as the spec line by line.
-  const float* ttTab = M.hostF("w/autoencoder.decoder.init_repr_factory.feat_creators.2.embedding.weight");
-  const float* seqTab = M.hostF("w/autoencoder.decoder.init_repr_factory.feat_creators.3.embedding.weight");
-  // 🔴 BUILT IN HOST MEMORY AND UPLOADED, NOT WRITTEN THROUGH `host()`. That hands back the CPU side of a
-  // shared buffer and is documented "read them after a sync"; writing it while the queue is busy is the race
-  // that made the trunk right seven runs in eight elsewhere in this port. `upload` is in stream order.
+  const int n = D_.n, fdim = DD_.feat, latent = DD_.latent;
+  const std::string ttName = "w/autoencoder.decoder.init_repr_factory.feat_creators.2.embedding.weight";
+  const std::string seqName = "w/autoencoder.decoder.init_repr_factory.feat_creators.3.embedding.weight";
+  const float* ttTab = M.hostF(ttName);
+  const float* seqTab = M.hostF(seqName);
+  const int ttRows = (int)M.dim(ttName, 0), ttDim = (int)M.dim(ttName, 1);
+  const int seqRows = (int)M.dim(seqName, 0), seqDim = (int)M.dim(seqName, 1);
+  if (3 + latent + ttDim + seqDim > fdim)
+    die("rfd4p decoder: feature layout %d exceeds width %d", 3 + latent + ttDim + seqDim, fdim);
   std::vector<float> buf((size_t)n * fdim, 0.f);
   float* out = buf.data();
   for (int i = 0; i < n; ++i) {
@@ -57,42 +92,57 @@ void decoderFeatures(const float* caNm, const float* zLatent, const int* tokenTy
     float* o = out + (size_t)i * fdim;
     for (int k = 0; k < 3; ++k) o[k] = caNm[i * 3 + k];
     for (int k = 0; k < latent; ++k) o[3 + k] = zLatent[(size_t)i * latent + k];
-    for (int k = 0; k < 32; ++k) o[3 + latent + k] = ttTab[(size_t)tokenType[i] * 32 + k];
-    // 🔴 A MASK TOKEN CONTRIBUTES NOTHING, and that is not the same as embedding token 0: `<M>` is residue type 0
-    // and its row of the table is a real row, so taking it would condition the decoder on "this is a mask".
-    if (seq[i] != 0)
-      for (int k = 0; k < types; ++k) o[3 + latent + 32 + k] = seqTab[(size_t)seq[i] * types + k];
+    const int tt = tokenType[i];
+    if (tt < 0 || tt >= ttRows)
+      die("rfd4p decoder: token_type %d out of range [0, %d)", tt, ttRows);
+    for (int k = 0; k < ttDim; ++k) o[3 + latent + k] = ttTab[(size_t)tt * ttDim + k];
+    if (seq[i] != 0) {
+      const int sq = seq[i];
+      if (sq < 0 || sq >= seqRows)
+        die("rfd4p decoder: residue_type %d out of range [0, %d)", sq, seqRows);
+      for (int k = 0; k < seqDim; ++k) o[3 + latent + ttDim + k] = seqTab[(size_t)sq * seqDim + k];
+    }
   }
   upload(feats, buf.data(), buf.size() * 4);
 }
 
-// one decoder layer, in place on `s` over `rows` gathered rows. The trunk's twin is `tokenLayer` in trunk.mm; the
-// differences are all here: LayerNorm rather than RMSNorm, no pair bias, and the 128-wide conditioning.
-// 🔴 THE ENCODER'S LAYERS ARE THIS SAME FUNCTION UNDER ANOTHER PREFIX, and that is a property of the
-// checkpoint rather than a convenience: both halves of the autoencoder are `MultiheadAttnAndTransition` with
-// LayerNorm, no pair bias and a 128-wide conditioning, and `cpu/rfd4p/encoder.js` and `decoder.js` call the same
-// `multiheadAttnAndTransition` with the same arguments but the prefix. One copy here too.
-void aeLayer(const std::string& prefix, int layer, float* s, const float* c, size_t rows) {
-  const int D = DD_.D, H = DD_.H, dimHead = DD_.D / DD_.H, C = DD_.C;
+void aeLayer(const std::string& prefix, const AeDims& ad, int layer, float* s, const float* c, size_t rows) {
+  const int D = ad.D, H = ad.H, dimHead = ad.D / ad.H, C = ad.C;
+  const bool ln = ad.ln;
   const std::string L = prefix + "transformer_layers." + std::to_string(layer) + ".";
   const std::string MHA = L + "mhba.mha.";
-  if (rows > (size_t)LF_ATTN_MAX_N) die("rfd4p decoder: %zu rows is past this port's float32 attention (%d)", rows, LF_ATTN_MAX_N);
+  if (rows > (size_t)LF_ATTN_MAX_N)
+    die("rfd4p autoencoder: %zu rows is past this port's float32 attention (%d)", rows, LF_ATTN_MAX_N);
 
   float* xa = scratch<float>("dl.xa", rows * D);
-  adalnRows(s, c, L + "mhba.adaln", xa, rows, D, C, true);
+  adalnRows(s, c, L + "mhba.adaln", xa, rows, D, C, ln);
   if (layer == 0 && DEC_TAP_ADA) copy(DEC_TAP_ADA, xa, rows * D * 4);
   float* nodeN = scratch<float>("dl.nodeN", rows * D);
-  layerNorm(xa, nodeN, rows, D, M.f("w/" + MHA + "node_norm.weight"), opt(MHA + "node_norm.bias"));
+  normRows(xa, nodeN, rows, D, M.f("w/" + MHA + "node_norm.weight"), opt(MHA + "node_norm.bias"), ln);
 
   float* qkv = scratch<float>("dl.qkv", rows * 3 * D);
-  lin(nodeN, MHA + "to_qkv.weight", qkv, rows, D, 3 * D, M.f("w/" + MHA + "to_qkv.bias"));
+  lin(nodeN, MHA + "to_qkv.weight", qkv, rows, D, 3 * D, opt(MHA + "to_qkv.bias"));
   float* q = scratch<float>("dl.q", rows * D);
   float* k = scratch<float>("dl.k", rows * D);
-  layerNorm(qkv, q, rows, D, M.f("w/" + MHA + "q_layer_norm.weight"), opt(MHA + "q_layer_norm.bias"), 1e-5f, 3 * D, D);
-  layerNorm(qkv + D, k, rows, D, M.f("w/" + MHA + "k_layer_norm.weight"), opt(MHA + "k_layer_norm.bias"), 1e-5f, 3 * D, D);
+  const bool hasQkln = layer < (int)ad.layerHasQkln.size()
+                           ? (ad.layerHasQkln[(size_t)layer] != 0)
+                           : (M.has("w/" + MHA + "q_layer_norm.weight") && M.has("w/" + MHA + "k_layer_norm.weight"));
+  if (!hasQkln) {
+    copy2d(q, (size_t)D * 4, qkv, (size_t)3 * D * 4, (size_t)D * 4, rows);
+    copy2d(k, (size_t)D * 4, qkv + D, (size_t)3 * D * 4, (size_t)D * 4, rows);
+  } else if (ln) {
+    layerNorm(qkv, q, rows, D, M.f("w/" + MHA + "q_layer_norm.weight"), opt(MHA + "q_layer_norm.bias"), 1e-5f, 3 * D, D);
+    layerNorm(qkv + D, k, rows, D, M.f("w/" + MHA + "k_layer_norm.weight"), opt(MHA + "k_layer_norm.bias"), 1e-5f, 3 * D, D);
+  } else {
+    RfdRmsArgs rq{}; rq.x = qkv; rq.y = q; rq.w = M.f("w/" + MHA + "q_layer_norm.weight");
+    rq.rows = rows; rq.C = D; rq.ldx = 3 * D; rq.ldy = D; rq.eps = 1e-5f;
+    run("rfd4p_rms_norm", grid1d((rows + 7) / 8, 1), 256, rq);
+    RfdRmsArgs rk = rq; rk.x = qkv + D; rk.y = k; rk.w = M.f("w/" + MHA + "k_layer_norm.weight");
+    run("rfd4p_rms_norm", grid1d((rows + 7) / 8, 1), 256, rk);
+  }
 
   float* g = scratch<float>("dl.g", rows * D);
-  lin(nodeN, MHA + "to_g.weight", g, rows, D, D, M.f("w/" + MHA + "to_g.bias"));
+  lin(nodeN, MHA + "to_g.weight", g, rows, D, D, opt(MHA + "to_g.bias"));
 
   float* ctx = scratch<float>("dl.ctx", rows * D);
   RfdAttnArgs at{};
@@ -102,15 +152,19 @@ void aeLayer(const std::string& prefix, int layer, float* s, const float* c, siz
   dispatch("rfd4p_attention", &at, sizeof at, Grid{(uint32_t)rows, (uint32_t)H, 1}, 256, rows * 4, "dec_attn");
 
   float* attnOut = scratch<float>("dl.attnOut", rows * D);
-  lin(ctx, MHA + "to_out_node.weight", attnOut, rows, D, D, M.f("w/" + MHA + "to_out_node.bias"));
+  lin(ctx, MHA + "to_out_node.weight", attnOut, rows, D, D, opt(MHA + "to_out_node.bias"));
   if (layer == 0 && DEC_TAP_ATTN) copy(DEC_TAP_ATTN, attnOut, rows * D * 4);
   scaleAdd(s, attnOut, c, L + "mhba.scale_output", rows, D, C);
 
-  adalnRows(s, c, L + "transition.adaln", xa, rows, D, C, true);
-  float* hid = scratch<float>("dl.hid", rows * 8 * D);
-  float* gated = scratch<float>("dl.gated", rows * 4 * D);
+  adalnRows(s, c, L + "transition.adaln", xa, rows, D, C, ln);
+  const std::string TR = L + "transition.transition";
+  const int inner = (layer < (int)ad.transInnerLayer.size() && ad.transInnerLayer[(size_t)layer] > 0)
+                        ? ad.transInnerLayer[(size_t)layer]
+                        : (ad.transInner > 0 ? ad.transInner : ad.transExp * D);
+  float* hid = scratch<float>("dl.hid", rows * 2 * (size_t)inner);
+  float* gated = scratch<float>("dl.gated", rows * (size_t)inner);
   float* tr = scratch<float>("dl.tr", rows * D);
-  transition(xa, tr, rows, D, 4, L + "transition.transition", hid, gated);
+  transition(xa, tr, rows, D, inner, TR, hid, gated);
   scaleAdd(s, tr, c, L + "transition.scale_output", rows, D, C);
 }
 
@@ -120,15 +174,14 @@ void decode(const float* feats, const int* attnIdx, int na, float* sOut, float* 
   const std::string P = "autoencoder.decoder.";
   float* fg = scratch<float>("dec.fg", (size_t)na * fdim);
   gatherRows(feats, fg, attnIdx, na, fdim);
-  // c is zero and stays zero; allocated once rather than computed (see the header)
   float* c = scratch<float>("dec.c", (size_t)na * C);
   fill(c, 0, (size_t)na * C * 4);
 
   float* s = sOut;
-  lin(fg, P + "init_repr_factory.linear_out.weight", s, na, fdim, D);
+  lin(fg, P + "init_repr_factory.linear_out.weight", s, na, fdim, D, opt(P + "init_repr_factory.linear_out.bias"));
   if (sInitOut) copy(sInitOut, s, (size_t)na * D * 4);
   for (int l = 0; l < DD_.layers; ++l) {
-    aeLayer(P, l, s, c, na);
+    aeLayer(P, DD_, l, s, c, na);
     if (perLayer) copy(perLayer + (size_t)l * na * D, s, (size_t)na * D * 4);
   }
 
@@ -137,11 +190,12 @@ void decode(const float* feats, const int* attnIdx, int na, float* sOut, float* 
   const Head hs[] = {{"logit_linear", logits, DD_.types}, {"struct_linear", coors, 111},
                      {"atom_presence_linear", presence, 37}};
   for (const Head& h : hs) {
-    layerNorm(s, hn, na, D, M.f("w/" + P + h.name + ".0.weight"), M.f("w/" + P + h.name + ".0.bias"));
-    lin(hn, P + std::string(h.name) + ".1.weight", h.out, na, D, h.width);
+    // Stock DecoderTransformer heads always use nn.LayerNorm regardless of block norm_type.
+    layerNorm(s, hn, na, D, M.f("w/" + P + h.name + ".0.weight"), opt(P + h.name + ".0.bias"));
+    lin(hn, P + std::string(h.name) + ".1.weight", h.out, na, D, h.width, opt(P + h.name + ".1.bias"));
   }
 }
 
 void decoderLayerOne(int layer, float* s, const float* c, size_t rows) {
-  aeLayer("autoencoder.decoder.", layer, s, c, rows);
+  aeLayer("autoencoder.decoder.", DD_, layer, s, c, rows);
 }

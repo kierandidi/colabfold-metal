@@ -14,6 +14,7 @@
 #include "core.h"
 #include "kernels.h"
 #include "model.h"
+#include "policy.h"
 #include <string>
 
 using namespace mt;
@@ -29,6 +30,45 @@ struct Dims {
   int H = 12;           // nheads
   int T = 256;          // tri_mult_c
   int layers = 14;
+  int latent = 32;      // local_latents_linear out
+  int types = 147;      // sequence_readout out
+  bool hasSeqReadout = true;
+  bool hasInsertion = true;
+  bool hasTriMult = false;
+  bool hasRecycle = true;
+  bool hasZRecycle = true;
+  bool hasPairCond = true;
+  bool useQkln = true;
+  int transExp = 4;     // token transition SwiGLU expansion (legacy summary)
+  int condExp = 2;      // cond transition SwiGLU expansion (legacy summary)
+  int transInner = 0;   // token transition SwiGLU inner dim (derived from weights)
+  int condInner = 0;    // cond transition SwiGLU inner dim (derived from weights)
+  int condInner1 = 0;   // transition_c_1 SwiGLU inner dim (validated at load)
+  int condInner2 = 0;   // transition_c_2 SwiGLU inner dim (validated at load)
+  bool ln = false;      // false: RMSNorm, true: LayerNorm
+  uint32_t triGate = 0; // 0: sigmoid, 1: silu
+  uint32_t pairWriteMode = 1; // 0: hadamard, 1: outer sum (stock default)
+  int cfgHeads = 0;     // optional trunk nheads from config.json
+  int cfgBbParam = 0;   // optional bb_ca output_parameterization (0: v, 1: x_1)
+  int cfgLlParam = 0;   // optional local_latents output_parameterization (0: v, 1: x_1)
+  bool cfgHasFeatsSeq = false;
+  std::vector<std::string> cfgFeatsSeq;
+  bool cfgHasFeatsPair = false;
+  std::vector<std::string> cfgFeatsPair;
+  int cfgSeqSepDim = 64;
+  bool cfgHasDistDim = false;
+  int cfgDistDim = 30;
+  double cfgDistMin = 0.1;
+  double cfgDistMax = 3.0;
+  rfd4p_policy::ConfigOffsets cfgOffsets;
+  std::vector<uint8_t> hasPairUpdate;
+  std::vector<uint8_t> hasTriMultLayer;
+  std::vector<int> triMultCLayer;
+  std::vector<int> pairTransHiddenLayer;
+  std::vector<int> transInnerLayer;
+  std::vector<uint8_t> layerHasQkln;
+  std::vector<uint8_t> layerHasPairBias;
+  std::vector<uint8_t> layerHasPairBiasB;
   int seqDim = 0;       // the sequence features' width (897 at this checkpoint)
   int condDim = 0;      // 609
   int pairDim = 0;      // 107
@@ -36,9 +76,29 @@ struct Dims {
 };
 extern Dims D_;
 
+// Exact integer metadata readers shared across main.mm and sampler.mm: validate both the parsed
+// double and (when present) the raw model.idx decimal token so values like 1.00000000000000001 fail.
+inline int exactIntMetaRequired(const std::string& key) {
+  const double raw = M.meta(key);
+  int parsed = 0;
+  if (!rfd4p_policy::parseExactIntMeta(raw, parsed))
+    die("rfd4p: metadata %s must be a finite exact integer, got %g", key.c_str(), raw);
+  if (const std::string* rawTok = M.metaRawToken(key)) {
+    int parsedRaw = 0;
+    if (!rfd4p_policy::parseExactIntMetaString(*rawTok, parsedRaw) || parsedRaw != parsed)
+      die("rfd4p: metadata %s must be an exact integer token, got '%s'", key.c_str(), rawTok->c_str());
+  }
+  return parsed;
+}
+
+inline int exactIntMeta(const std::string& key, int fallback) {
+  if (!M.has(key)) return fallback;
+  return exactIntMetaRequired(key);
+}
+
 // ---------------------------------------------------------------- weights.mm
 // the checkpoint under "w/", every tensor float32 (float16 where `--f16` asks and a GEMM can take it)
-void loadWeights(const std::string& dir);
+void loadWeights(const std::string& dir, const std::string& configPath = {});
 void checkDims();
 extern bool HALF;
 // `--no-insertion`: the unindexed motif is NOT grafted onto the token the head names, as
@@ -74,12 +134,15 @@ const half* weightStack(const std::string& key, const std::vector<std::string>& 
 // a tensor that may not be in this checkpoint (`tri_mult_bias: false` leaves the triangle's biases out, and the
 // CPU reference reads every one of them optionally): its float32 bytes, or null
 const float* opt(const std::string& name);
-// y = x / sqrt(mean(x^2) + eps) * w, w optional (`nn.*_norm.weight`); rmsNormH also writes the halves
+// y = Norm(x) * w (+ b), RMSNorm when !ln, LayerNorm when ln
 void rmsNorm(const float* x, float* y, size_t rows, int C, const float* w, float eps = 1e-5f);
+void normRows(const float* x, float* y, size_t rows, int C, const float* w, const float* b, bool ln, float eps = 1e-5f);
+void normRowsH(const float* x, half* yh, size_t rows, int C, const float* w, const float* b, bool ln, float eps = 1e-5f);
 // g[r][i] = silu(h[r][I + i]) * h[r][i], from the one [rows][2I] product `swish_linear.0` makes
 void swiglu(const float* h, float* g, size_t rows, int I);
-// one SwiGLU transition (`transition_c_1`, `transition_c_2`): dimInner = dim * expansion, no bias, no mask
-void transition(const float* x, float* y, size_t rows, int dim, int expansion, const std::string& prefix, float* hid, float* gated);
+// one SwiGLU transition (`transition_c_1`, `transition_c_2`): inner validated and cached at load time, no bias
+int checkedSwigluInner(const std::string& prefix, int expectedDim);
+void transition(const float* x, float* y, size_t rows, int dim, int inner, const std::string& prefix, float* hid, float* gated);
 // AdaptiveLayerNorm against a conditioning row per row: y = RMS(x) * sigmoid(gamma) + beta, where gamma and beta
 // are that layer's projections of RMSNorm(cond, norm_cond.weight) - `prefix` is the adaLN's (e.g. "....mhba.adaln")
 void adalnRows(const float* x, const float* cond, const std::string& prefix, float* y, size_t rows, int dim,
@@ -90,12 +153,13 @@ void adalnRows(const float* x, const float* cond, const std::string& prefix, flo
 // projection - so one [n][C] norm and one [n][layers * 4 * D] product replace 168 dispatches at depth two.
 // Returns the buffer; a layer reads its window at `(layer * 4 + which * 2) * D` with a row stride of
 // `layers * 4 * D`. `which` is 0 for the attention's adaLN and 1 for the transition's.
-const float* precomputeCond(const float* c, size_t rows, int layers, int dim, int condDim);
+const float* precomputeCond(const float* c, size_t rows, int layers, int dim, int condDim,
+                            const std::string& layerPrefix = "nn.transformer_layers.", bool ln = false);
 int condStride(int layers, int dim);
 void adalnPre(const float* x, const float* gb, int layer, int which, int layers, float* y, size_t rows, int dim,
-              half* yh = nullptr);
+              half* yh = nullptr, bool ln = false);
 // one SwiGLU transition with half operands throughout (`--f16`): the product, the gate and the projection
-void transitionH(const half* x, half* y, size_t rows, int dim, int expansion, const std::string& prefix, half* hid,
+void transitionH(const half* x, half* y, size_t rows, int dim, int inner, const std::string& prefix, half* hid,
                  half* gated);
 // x += y * sigmoid(scale_output's gamma of `cond`) - AdaptiveOutputScale and the block's residual
 void scaleAdd(float* x, const float* y, const float* cond, const std::string& prefix, size_t rows, int dim,
@@ -107,17 +171,34 @@ void scatterRows(const float* in, float* out, const int* idx, size_t rows, int C
 constexpr int LF_ATTN_MAX_N = 6144;
 
 // ---------------------------------------------------------------- decoder.mm
-// The autoencoder's decoder: latents and alpha carbons in, all-atom coordinates out. Its widths are the bundle's
-// `autoencoder_config.nn_ae.decoder` - 12 LayerNorm layers of token dim 768, conditioning width 128 and no pair
-// track at all - and `cpu/rfd4p/decoder.js` is the spec.
-struct DecDims { int layers = 12, D = 768, C = 128, H = 12, feat = 214, types = 147, latent = 32; };
+// The autoencoder's decoder: latents and alpha carbons in, all-atom coordinates out. Its widths are read from
+// the checkpoint's tensors rather than hardcoded; pair-track autoencoder checkpoints are refused during loadWeights.
+struct Z {
+  float* f = nullptr;
+  half* h = nullptr;
+  bool half_() const { return h != nullptr; }
+  bool any() const { return f != nullptr || h != nullptr; }
+};
+struct AeDims {
+  int layers = 12, D = 768, C = 128, H = 12, feat = 0, types = 147, latent = 32, transExp = 4, transInner = 0;
+  bool ln = true;
+  int cfgHeads = 0;     // optional nheads from config.json
+  bool cfgNormSet = false;
+  bool cfgLn = true;
+  std::vector<int> transInnerLayer;
+  std::vector<uint8_t> layerHasQkln;
+};
+struct DecDims : AeDims {
+  bool absCoors = true; // stock DecoderTransformer default: absolute coordinates in nm
+  DecDims() { feat = 214; }
+};
 extern DecDims DD_;
 void checkDecoderDims();
-// the decoder's input features [n][214] (ca_coors_nm, z_latent_seq, the token-type embedding, the C_SEQ
+// the decoder's input features [n][DD_.feat] (ca_coors_nm, z_latent_seq, the token-type embedding, the C_SEQ
 // embedding), built on the host as every other port builds them
 void decoderFeatures(const float* caNm, const float* zLatent, const int* tokenType, const int* seq, const float* pad,
                      float* feats);
-// the three heads over the ATTENDED rows: logits [na][147], the structure's 37 relative offsets [na][111], and
+// the three heads over the ATTENDED rows: logits [na][DD_.types], the structure's 37 relative offsets [na][111], and
 // each slot's presence [na][37]. `s` is the finished stack; `na` rows of it.
 // `sInitOut` and `perLayer` ([layers][na][D]) are the gate's taps and may be null; DEC_TAP_ADA and DEC_TAP_ATTN
 // take layer 0's adaLN and attention outputs the same way (the oracle records both).
@@ -128,32 +209,21 @@ extern float* DEC_TAP_ATTN;
 // one decoder layer in place on `rows` gathered rows - the gate's per-stage arm drives it directly
 void decoderLayerOne(int layer, float* s, const float* c, size_t rows);
 // one layer of either half of the autoencoder ("autoencoder.decoder." / "autoencoder.encoder.")
-void aeLayer(const std::string& prefix, int layer, float* s, const float* c, size_t rows);
+void aeLayer(const std::string& prefix, const AeDims& ad, int layer, float* s, const float* c, size_t rows);
 
 // ---------------------------------------------------------------- encoder.mm
-// The autoencoder's encoder: all-atom coordinates in, a token's 32 local latents out - what a partial-diffusion
+// The autoencoder's encoder: all-atom coordinates in, a token's local latents out - what a partial-diffusion
 // or inverse-folding run starts from. `cpu/rfd4p/encoder.js` is the spec; the layers are the decoder's.
-struct EncDims { int layers = 12, D = 768, C = 128, H = 12, feat = 1587, latent = 32; };
+struct EncDims : AeDims { EncDims() { feat = 1587; } };
 extern EncDims ED_;
 void checkEncoderDims();
-// the encoder's [n][1587] features, built on the host from the structure (its offsets read off the input's
+// the encoder's [n][ED_.feat] features, built on the host from the structure (its offsets read off the input's
 // metadata, which the featuriser derives from `feats_seq` rather than anybody typing them in)
 void encoderFeatures(int n, const float* coorsNm, const float* atomMask, const float* chainIid,
                      const float* bondCounts, const int* element, const int* charge, float* feats);
-// the latents: `mean` and `logScale` over the attended rows ([na][32] each). The sampled z is the mean plus
+// the latents: `mean` and `logScale` over the attended rows ([na][ED_.latent] each). The sampled z is the mean plus
 // eps * exp(logScale); the gate's arm is the deterministic one (z = mean), as the reference's is.
 void encode(const float* feats, const int* attnIdx, int na, float* mean, float* logScale);
-
-// 🔴 THE PAIR TRACK, IN WHICHEVER PRECISION THE ARM KEEPS IT, and it is passed as a pair of pointers rather than
-// as one because exactly which is set decides what every kernel that touches it does. It is the most-read buffer
-// in the port - the gated add, the transition, the row norms and the hadamard write all go through it - so its
-// width is the port's bandwidth: at 183 tokens it is 51 MB in float and 26 in half, and three of the six
-// most expensive dispatches of a step read and write it.
-struct Z {
-  float* f = nullptr;
-  half* h = nullptr;
-  bool half_() const { return h != nullptr; }
-};
 
 // ---------------------------------------------------------------- trunk.mm
 // c = transition_c_2(transition_c_1(cond_factory(features))) over `rows` conditioning rows
@@ -168,9 +238,11 @@ void initPair(const float* pairFeats, const float* pairCondFeats, Z zInit);
 // fused gated add (`x += y sigmoid(c Wg)`) instead of a GEMM and a pass of their own
 void tokenLayer(int layer, float* s, Z z, const float* c, const half* cH = nullptr,
                 const float* gb = nullptr);
-// one `PairReprUpdate`, in place on `z`: the hadamard pair write from the single track, the outgoing and incoming
+// one `PairReprUpdate`, in place on `z`: the pair write from the single track, the outgoing and incoming
 // triangle multiplications, and the pair transition - each with a residual
 void pairUpdate(int layer, const float* s, Z z);
+void pairUpdateAt(const std::string& prefix, int layer, const float* s, Z z, int n, int D, int P, int T,
+                  uint32_t pairWriteMode = 1, uint32_t triGate = 0, bool hasTriMult = true, int transHidden = 0);
 // the finished trunk's outputs: the alpha carbons (3), the local latents (32), the sequence logits (147), and the
 // insertion logits (n x n, or null for none)
 void heads(const float* s, float* bbCa, float* localLatents, float* logits, float* insertion);
@@ -188,6 +260,7 @@ void trunkForward(const float* seqF, const float* cond0, const float* cond1, con
 struct Modality {
   std::vector<double> ts, gt;      // nsteps + 1 times, nsteps noise levels
   int mode = 0;                    // 0 vf_tsr, 1 vf, 2 sc
+  int outputParam = 0;             // 0 v (velocity), 1 x_1 (clean target)
   double tsrK = 1, tsrSigma = 1, scn = 1, odeLim = 1, odeBelow = 0;
   bool center = false;
 };
@@ -211,8 +284,8 @@ extern double GATE_TRAJ_XT_BOUND;
 // ---------------------------------------------------------------- chirality.mm
 // `align_chirality`, recomputed every step: the clean packed vectors rotated onto the directions their frame's
 // neighbours have in the current noisy state. `out` is [n][18] and starts as a copy of `chirClean`.
-void alignChirality(int n, const float* caNm, const float* chirClean, const int* frames, const int* owners,
-                    const float* pad, int frameWidth, float* out);
+void alignChirality(int n, const float* caNm, const float* chirClean, const int* frames, size_t framesLen,
+                    const int* owners, size_t ownersLen, const float* pad, int frameWidth, float* out);
 
 // ---------------------------------------------------------------- output.mm
 // the decoder's C_SEQ: the job's conditioned residues kept, an emitted token with none taking the argmax of the

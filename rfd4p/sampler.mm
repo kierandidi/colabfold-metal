@@ -80,33 +80,51 @@ rfd4p::ModalityCfg modalityCfg(const char* tag) {
   auto meta = [&](const char* field, double fallback) {
     return M.meta(std::string("meta/samp") + tag + field, fallback);
   };
+  auto metaInt = [&](const char* field, int fallback) {
+    return exactIntMeta(std::string("meta/samp") + tag + field, fallback);
+  };
   static const char* SCHED[] = {"uniform", "power", "log"};
   static const char* GT[] = {"1/t", "1-t/t", "tan", "ode"};
   static const char* MODE[] = {"vf_tsr", "vf", "sc"};
-  const int sched = (int)meta("Sched", 2), gt = (int)meta("Gt", 0), mode = (int)meta("Mode", 0);
+  const int sched = metaInt("Sched", 2), gt = metaInt("Gt", 0), mode = metaInt("Mode", 0);
   if (sched < 0 || sched > 2 || gt < 0 || gt > 3 || mode < 0 || mode > 2)
     die("rfd4p: this job's %s sampler is schedule %d, gt %d, mode %d - one of them is not a value this port "
         "knows", tag, sched, gt, mode);
   rfd4p::ModalityCfg c;
-  c.schedule = {SCHED[sched], meta("P", 2), (int)meta("Tail", 0), (int)meta("TailMult", 1)};
-  c.gt = {GT[gt], meta("GtP", 1), meta("HasClamp", 0) != 0, meta("Clamp", 0)};
+  c.schedule = {SCHED[sched], meta("P", 2), metaInt("Tail", 0), metaInt("TailMult", 1)};
+  c.gt = {GT[gt], meta("GtP", 1), metaInt("HasClamp", 0) != 0, meta("Clamp", 0)};
   c.step.mode = MODE[mode];
   c.step.scScaleNoise = meta("Noise", 1);
   c.step.tLimOde = meta("Ode", 1);
   c.step.tLimOdeBelow = meta("OdeBelow", 0);
   c.step.tsrK = meta("TsrK", 1);
   c.step.tsrSigma = meta("TsrSigma", 1);
-  c.step.center = meta("Center", 0) != 0;
+  c.step.center = metaInt("Center", 0) != 0;
   return c;
 }
 
 Modality modalitySchedule(const char* tag, int nsteps) {
   const rfd4p::ModalityCfg c = modalityCfg(tag);
-  const rfd4p::Schedule sch = rfd4p::buildSchedule(c, nsteps);
+  const int mode = c.step.mode == "vf_tsr" ? 0 : (c.step.mode == "vf" ? 1 : 2);
+  if (!rfd4p_policy::validTsrParams(c.step.tsrK, c.step.tsrSigma))
+    die("rfd4p: invalid %s vf_tsr parameters (tsr_k=%g, tsr_sigma=%g; require tsr_k > 0 and tsr_sigma >= 0)",
+        tag, c.step.tsrK, c.step.tsrSigma);
   Modality m;
-  m.ts = sch.ts;
-  m.gt = sch.gt;
-  m.mode = c.step.mode == "vf_tsr" ? 0 : (c.step.mode == "vf" ? 1 : 2);
+  m.ts = rfd4p::withTail(mode == 0, c.schedule, nsteps);
+  rfd4p::StepCfg baseStep = c.step;
+  if (mode == 0) baseStep.mode = "vf";
+  m.gt = rfd4p::noiseSchedule(m.ts, c.gt, baseStep);
+  if (mode == 0) {
+    for (size_t i = 0; i < m.gt.size(); ++i)
+      m.gt[i] = rfd4p_policy::scaleTsrGt(m.gt[i], m.ts[i], c.step.tsrK, c.step.tsrSigma);
+  } else {
+    for (double& g : m.gt) if (!std::isfinite(g) || g < 0.0) g = 0.0;
+  }
+  m.mode = mode;
+  const int cfgParam = std::strcmp(tag, "Bb") == 0 ? D_.cfgBbParam : D_.cfgLlParam;
+  m.outputParam = exactIntMeta(std::string("meta/samp") + tag + "Param", cfgParam);
+  if (m.outputParam != 0 && m.outputParam != 1)
+    die("rfd4p: invalid %s output parameterization %d (expected 0=v or 1=x_1)", tag, m.outputParam);
   m.tsrK = c.step.tsrK;
   m.tsrSigma = c.step.tsrSigma;
   m.scn = c.step.scScaleNoise;
@@ -272,6 +290,19 @@ Stream drawStream(uint64_t seed, int n, int latent, int steps, int groups, int c
   return out;
 }
 
+struct BufGuard {
+  std::vector<const void*> ptrs;
+  template <class T> T* track(T* p) {
+    try { ptrs.push_back(p); } catch (...) { if (p) release(p); throw; }
+    return p;
+  }
+  void clear() {
+    for (const void* p : ptrs) release(p);
+    ptrs.clear();
+  }
+  ~BufGuard() { clear(); }
+};
+
 }  // namespace
 
 double (*GATE_CHECK)(const char*, const std::string&, const float*, size_t, double) = nullptr;
@@ -282,37 +313,123 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
              const std::string& metricsPath, const std::string& dumpSample,
              const std::string& refold) {
   (void)genDir;
-  const int n = D_.n, latent = DD_.latent;
+  const int n = D_.n;
+  if (n <= 0) die("rfd4p: invalid token count %d", n);
+  if (D_.latent <= 0 || DD_.latent <= 0 || D_.latent != DD_.latent)
+    die("rfd4p: trunk latent dim (%d) != decoder latent dim (%d)", D_.latent, DD_.latent);
+  const int latent = D_.latent;
+  const rfd4p_policy::SeqLayout seqLay = rfd4p_policy::resolveSeqLayout(
+      D_.cfgOffsets, M.has("meta/caOff"), exactIntMeta("meta/caOff", 0),
+      M.has("meta/latOff"), exactIntMeta("meta/latOff", 3));
+  if (!seqLay.error.empty()) die("rfd4p: config.json feats_seq error: %s", seqLay.error.c_str());
+  const int caOff = seqLay.caOff;
+  const int latOff = seqLay.latOff;
+  if (!rfd4p_policy::validSeqSpans(D_.seqDim, caOff, latOff, latent))
+    die("rfd4p: invalid or overlapping seq feature spans (seqDim=%d, caOff=%d +3, latOff=%d +%d)",
+        D_.seqDim, caOff, latOff, latent);
   const size_t nn = (size_t)n * n;
-  const int steps = (int)M.meta("meta/steps");
-  const bool partial = M.meta("meta/partial", 0) != 0;
-  const bool inverse = M.meta("meta/inverseFolding", 0) != 0;
+  const int steps = exactIntMetaRequired("meta/steps");
+  if (steps <= 0) die("rfd4p: invalid sampler step count %d", steps);
+  int distDim = 0;
+  int distOff = -1;
+  double distMin = D_.cfgDistMin;
+  double distMax = D_.cfgDistMax;
+  if (D_.P > 0) {
+    const rfd4p_policy::PairDistLayout pairLay = rfd4p_policy::resolvePairDistLayout(
+        D_.cfgOffsets, D_.cfgHasDistDim, D_.cfgDistDim,
+        M.has("meta/distOff"), exactIntMeta("meta/distOff", 0),
+        M.has("meta/distDim"), exactIntMeta("meta/distDim", 30));
+    if (!pairLay.error.empty()) die("rfd4p: config.json feats_pair_repr error: %s", pairLay.error.c_str());
+    distOff = pairLay.distOff;
+    distDim = pairLay.distDim;
+    if (M.has("meta/distMin")) distMin = M.meta("meta/distMin");
+    if (M.has("meta/distMax")) distMax = M.meta("meta/distMax");
+    if (!rfd4p_policy::validDistSpan(D_.pairDim, distOff, distDim, distMin, distMax))
+      die("rfd4p: invalid pair distance span (pairDim=%d, distOff=%d, distDim=%d, distMin=%g, distMax=%g)",
+          D_.pairDim, distOff, distDim, distMin, distMax);
+  }
+  const bool partial = exactIntMeta("meta/partial", 0) != 0;
+  const bool inverse = exactIntMeta("meta/inverseFolding", 0) != 0;
+  if (inverse && !partial)
+    die("rfd4p: inconsistent metadata (meta/inverseFolding requires meta/partial)");
   const double ptBb = M.meta("meta/partialTBb", 0), ptLl = M.meta("meta/partialTLl", 0);
-  const int fullNsteps = (int)M.meta("meta/fullNsteps", 0);
+  const int fullNsteps = exactIntMeta("meta/fullNsteps", 0);
   // the molecule instances that take a stochastic offset: how many 3-normal draws the stream holds for them
-  const int nGroups = (int)M.meta("meta/nGroups", 0);
+  const int nGroups = exactIntMeta("meta/nGroups", 0);
+  auto requireLen = [](const char* key, size_t expected) {
+    if (!M.has(key)) die("rfd4p: missing required sampler tensor %s", key);
+    if (M.len(key) != expected)
+      die("rfd4p: sampler tensor %s has %zu elements, expected %zu", key, M.len(key), expected);
+  };
+  requireLen("in/seq", (size_t)n * (size_t)D_.seqDim);
+  requireLen("in/mask", (size_t)n);
+  if (!outPath.empty()) {
+    requireLen("in/tokenType", (size_t)n);
+    requireLen("g/condSeq", (size_t)n);
+  }
+  if (D_.P > 0) requireLen("g/pairNoDist", nn * (size_t)D_.pairDim);
+  requireLen("g/cond", (size_t)steps * (size_t)n * (size_t)D_.condDim);
+  requireLen("g/depths", (size_t)steps);
+  bool needCond1 = false;
+  if (D_.hasRecycle) {
+    const int* depCheck = M.hostI("g/depths");
+    for (int st = 0; st < steps; ++st) {
+      if (depCheck[st] > 1) { needCond1 = true; break; }
+    }
+  }
+  if (needCond1) requireLen("g/cond1", (size_t)steps * (size_t)n * (size_t)D_.condDim);
+  if (D_.P > 0 && D_.hasPairCond) requireLen("g/pairCond", (size_t)steps * (size_t)D_.pairCondDim);
+  requireLen("g/emitBb", (size_t)n);
+  requireLen("g/emitLl", (size_t)n);
+  requireLen("g/coordCond", (size_t)n);
+  requireLen("g/moleculeIid", (size_t)n);
+  requireLen("g/stochastic", (size_t)steps * 2);
+  if (!M.has("g/noise")) die("rfd4p: missing required sampler tensor g/noise");
+  if (partial) {
+    if (!M.has("e/coorsNm") || !M.has("e/atomMask") || !M.has("e/chainIid") || !M.has("e/bondCounts") ||
+        !M.has("e/element") || !M.has("e/charge"))
+      die("rfd4p: this job is partial diffusion and needs its encoder input (--encoder=<work>-enc)");
+    requireLen("e/coorsNm", (size_t)n * 37 * 3);
+    requireLen("e/atomMask", (size_t)n * 37);
+    requireLen("e/chainIid", (size_t)n);
+    requireLen("e/bondCounts", (size_t)n * 370);
+    requireLen("e/element", (size_t)n * 37);
+    requireLen("e/charge", (size_t)n * 37);
+    requireLen("in/tokenType", (size_t)n);
+    requireLen("in/attnMask", (size_t)n);
+    checkEncoderDims();
+    if (ED_.latent != latent)
+      die("rfd4p: encoder latent dim (%d) != trunk/decoder latent dim (%d)", ED_.latent, latent);
+  }
   // 🔴 A PER-STEP FEATURE IS RECOMPUTED OR REPLAYED AND NEVER SILENTLY FROZEN, which is the export's own rule
   // and the reason these are refusals rather than omissions. The chirality alignment fits a frame against the
   // noisy alpha carbons every step and rotates the clean vectors (`cuda/rfd4p/src/chirality.cuh`), and a
   // coordinate group's LABELS are permuted from a replayed `randperm` at the top of every step. Freezing either
   // is a plausible structure generated from a feature the model was supposed to see move - so a job that needs
   // one stops here by name instead.
-  const bool chiral = M.meta("meta/alignChirality", 0) != 0;
-  const int chirOff = (int)M.meta("meta/chirOff", -1);
-  const int frameWidth = (int)M.meta("meta/chiralFrameWidth", 0);
-  if (chiral && (chirOff < 0 || frameWidth <= 2 || !M.has("g/chir") || !M.has("g/chiralFrames")))
-    die("rfd4p: this job aligns chirality but its export carries no frames to align with");
+  const bool chiral = exactIntMeta("meta/alignChirality", 0) != 0;
+  const int chirOff = exactIntMeta("meta/chirOff", -1);
+  const int frameWidth = exactIntMeta("meta/chiralFrameWidth", 0);
+  if (chiral && (!rfd4p_policy::validChiralSpan(D_.seqDim, chirOff, frameWidth, (size_t)n) ||
+                 !M.has("g/chir") || !M.has("g/chiralFrames") || !M.has("g/chiralOwners") ||
+                 M.len("g/chir") < (size_t)n * 18 ||
+                 M.len("g/chiralFrames") < (size_t)n * 6 * (size_t)frameWidth ||
+                 M.len("g/chiralOwners") < (size_t)n * 6))
+    die("rfd4p: this job aligns chirality but its export carries no valid frames to align with");
   // 🔴 THE COORDINATE GROUPS' LABELS ARE PERMUTED EVERY STEP, from the replayed `randperm` the export carries -
   // `g/crdUniq` and `g/crdPerm`, written for a consumer that until now existed in neither port (cuda/rfd4p
   // freezes them silently, which is a note for upstream rather than a thing to copy). One group makes the
   // permutation the identity; two or more make it the difference between the feature the model was trained on
   // and a constant.
-  const int nCrdGroups = (int)M.meta("meta/nCrdGroups", 0);
+  const int nCrdGroups = exactIntMeta("meta/nCrdGroups", 0);
   int grpOff = -1;
   std::vector<int> crdUniq, crdPerm;
   if (nCrdGroups > 0) {
     if (!M.has("g/crdUniq") || !M.has("g/crdPerm") || !M.has("g/coordGroup"))
       die("rfd4p: this job has %d coordinate groups and its export carries no permutation for them", nCrdGroups);
+    requireLen("g/crdUniq", (size_t)nCrdGroups);
+    requireLen("g/crdPerm", (size_t)nCrdGroups * (size_t)steps);
+    requireLen("g/coordGroup", (size_t)n * 37);
     crdUniq.assign(M.hostI("g/crdUniq"), M.hostI("g/crdUniq") + nCrdGroups);
     crdPerm.assign(M.hostI("g/crdPerm"), M.hostI("g/crdPerm") + (size_t)nCrdGroups * steps);
     grpOff = coordGroupOffset(n, D_.seqDim, M.hostF("in/seq"), M.hostI("g/coordGroup"), crdUniq, crdPerm.data());
@@ -334,6 +451,32 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   const int* moleculeIid = M.hostI("g/moleculeIid");
   const int* depths = M.hostI("g/depths");
   const int* stoch = M.hostI("g/stochastic");
+
+  std::set<int> emitGroups;
+  for (int i = 0; i < n; ++i)
+    if (emitBb[i] != 0 && !coordCond[i]) emitGroups.insert(moleculeIid[i]);
+  const size_t groupCount = emitGroups.size();
+  if (M.has("meta/nGroups") && nGroups != (int)groupCount)
+    die("rfd4p: meta/nGroups (%d) != emitted unconditioned molecule groups (%zu)", nGroups, groupCount);
+  size_t needNoise = 0;
+  if (partial) {
+    needNoise += (size_t)n * (size_t)latent;
+    needNoise += (size_t)n * 3;
+    needNoise += (size_t)n * (size_t)latent;
+    needNoise += groupCount * 3;
+    if (inverse) needNoise += (size_t)n * 3 + groupCount * 3;
+  } else {
+    needNoise += (size_t)n * 3;
+    needNoise += groupCount * 3;
+    needNoise += (size_t)n * (size_t)latent;
+  }
+  for (int st = 0; st < steps; ++st) {
+    if (stoch[st * 2 + 0] != 0) needNoise += (size_t)n * 3;
+    if (stoch[st * 2 + 1] != 0) needNoise += (size_t)n * (size_t)latent;
+    if (inverse && st < steps - 1) needNoise += (size_t)n * 3 + groupCount * 3;
+  }
+  if (M.len("g/noise") != needNoise)
+    die("rfd4p: g/noise has %zu elements, expected %zu for latent=%d", M.len("g/noise"), needNoise, latent);
 
   const float scale = (float)M.meta("meta/centeringScale", 0.2);
 
@@ -371,37 +514,38 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   //     O(n^2), which is why the measured growth is ~0.5 MB a design at n = 100 against the 30 MB the
   //     features cost before the hoist - small enough that it has not been worth a second bit-identity run,
   //     and large enough to say so rather than imply the residual is unavoidable.
-  float* seqF = allocT<float>((size_t)n * D_.seqDim);
-  float* pairF = allocT<float>(nn * D_.pairDim);
-  float* sAct = allocT<float>((size_t)n * D_.D);
-  // the pair track in the arm's own precision: half halves what the gated add, the transition and the row
-  // norms move, and those are three of the six most expensive dispatches of a step
+  BufGuard outerBufs;
+  float* seqF = outerBufs.track(allocT<float>((size_t)n * D_.seqDim));
+  float* pairF = D_.P > 0 ? outerBufs.track(allocT<float>(nn * D_.pairDim)) : nullptr;
+  float* sAct = outerBufs.track(allocT<float>((size_t)n * D_.D));
   Z zAct;
-  if (HALF) zAct.h = allocT<half>(nn * D_.P); else zAct.f = allocT<float>(nn * D_.P);
-  float* vBb = allocT<float>((size_t)n * 3);
-  float* vLl = allocT<float>((size_t)n * latent);
-  float* logits = allocT<float>((size_t)n * 147);
-  float* insertion = allocT<float>(nn);
-  // 🔴 THE STEP'S CONDITIONING IS COPIED INTO A BUFFER OF ITS OWN, NOT POINTED AT INSIDE THE BIG ONE, AND THAT
-  // IS A CORRECTNESS REQUIREMENT RATHER THAN TIDINESS. core's GEMM chooses its VECTOR EPILOGUE by the
-  // operands' ADDRESS alignment (`al4(p, ld) = p % 16 == 0 && ld % 4 == 0`, and the bias 16-byte aligned), so
-  // which kernel runs - and therefore the order the sums are stored in - depends on where a buffer happens to
-  // live. `g/cond + step * n * 609 * 4 bytes` is 8 modulo 16 on odd steps and whatever the tensor's base is
-  // modulo 16 on top of that, and Metal assigns that base per run: so the same input folded twice took
-  // different kernels from step 3 on and the designs differed in the third decimal. It showed only once the
-  // featuriser ran first in the same process, which shifts every later allocation - a difference between runs
-  // that no gate over one run could see. An allocation of its own is 256-byte aligned by construction.
-  float* cond0Buf = allocT<float>((size_t)n * D_.condDim);
-  float* cond1Buf = allocT<float>((size_t)n * D_.condDim);
-  float* pairCondBuf = allocT<float>((size_t)M.len("g/pairCond") / std::max(steps, 1));
-  float* xBb = allocT<float>((size_t)n * 3);
-  float* xLl = allocT<float>((size_t)n * latent);
-  float* x1Bb = allocT<float>((size_t)n * 3);
-  float* x1Ll = allocT<float>((size_t)n * latent);
-  float* eBb = uploadNew(emitBb, (size_t)n);
-  float* eLl = uploadNew(emitLl, (size_t)n);
+  if (D_.P > 0) {
+    if (HALF) zAct.h = outerBufs.track(allocT<half>(nn * D_.P));
+    else zAct.f = outerBufs.track(allocT<float>(nn * D_.P));
+  }
+  float* vBb = outerBufs.track(allocT<float>((size_t)n * 3));
+  float* vLl = outerBufs.track(allocT<float>((size_t)n * latent));
+  float* logits = (D_.hasSeqReadout && D_.types > 0) ? outerBufs.track(allocT<float>((size_t)n * D_.types)) : nullptr;
+  float* insertion = D_.hasInsertion ? outerBufs.track(allocT<float>(nn)) : nullptr;
+  float* cond0Buf = outerBufs.track(allocT<float>((size_t)n * D_.condDim));
+  float* cond1Buf = needCond1 ? outerBufs.track(allocT<float>((size_t)n * D_.condDim)) : nullptr;
+  float* pairCondBuf = (D_.P > 0 && D_.hasPairCond) ? outerBufs.track(allocT<float>((size_t)D_.pairCondDim)) : nullptr;
+  float* xBb = outerBufs.track(allocT<float>((size_t)n * 3));
+  float* xLl = outerBufs.track(allocT<float>((size_t)n * latent));
+  float* x1Bb = outerBufs.track(allocT<float>((size_t)n * 3));
+  float* x1Ll = outerBufs.track(allocT<float>((size_t)n * latent));
+  float* eBb = outerBufs.track(uploadNew(emitBb, (size_t)n));
+  float* eLl = outerBufs.track(uploadNew(emitLl, (size_t)n));
+  float* grpDev = grpOff >= 0 ? outerBufs.track(allocT<float>((size_t)n * 37)) : nullptr;
+  float* chirDev = chiral ? outerBufs.track(allocT<float>((size_t)n * 18)) : nullptr;
+  float* distLimitsDev = nullptr;
+  if (pairF && distOff >= 0 && distDim >= 3) {
+    const std::vector<float> limits = rfd4p_policy::pairDistLimits(distDim, distMin, distMax);
+    distLimitsDev = outerBufs.track(uploadNew(limits.data(), limits.size()));
+  }
 
   for (int design = 0; design < std::max(designs, 1); ++design) {
+  BufGuard designBufs;
   // 🔴 DESIGN 0 REPLAYS THE EXPORT'S STREAM AND EVERY LATER ONE DRAWS ITS OWN. The replay is what lets a
   // trajectory be compared against the reference's; a campaign's point is different proteins, so design d is
   // seeded `seed + d` and draws in the exporter's own order.
@@ -409,7 +553,9 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   const float* noise = replayed;
   const int* perm = crdPerm.empty() ? nullptr : crdPerm.data();
   if (design > 0) {
-    own = drawStream(seed + (uint64_t)design, n, latent, steps, nGroups, nCrdGroups, partial, inverse, bbM, llM);
+    own = drawStream(seed + (uint64_t)design, n, latent, steps, (int)groupCount, nCrdGroups, partial, inverse, bbM, llM);
+    if (own.noise.size() != needNoise)
+      die("rfd4p: drawn noise stream has %zu elements, expected %zu", own.noise.size(), needNoise);
     noise = own.noise.data();
     perm = own.perm.empty() ? nullptr : own.perm.data();
   }
@@ -422,9 +568,6 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
     // `sample_noise`'s: the encoder's reparameterisation, then the backbone's noise, then the latents', then the
     // per-molecule offsets, where an unconditional run draws the backbone, the offsets, then the latents. One
     // transposition shifts every later draw of the whole run, which is invisible in any one stage.
-    if (!M.has("e/feats") && !M.has("e/coorsNm"))
-      die("rfd4p: this job is partial diffusion and needs its encoder input (--encoder=<work>-enc)");
-    checkEncoderDims();
     // the clean latents: the encoder's mean and log scale, reparameterised with this run's own eps
     std::vector<int> attn, emitIdx, within;
     const float* pad = M.hostF("in/mask");
@@ -438,18 +581,17 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
       }
     }
     const int na = (int)attn.size();
-    int* attnDev = uploadNew(attn.data(), attn.size());
-    float* ef = allocT<float>((size_t)n * ED_.feat);
+    BufGuard encBufs;
+    int* attnDev = encBufs.track(uploadNew(attn.data(), attn.size()));
+    float* ef = encBufs.track(allocT<float>((size_t)n * ED_.feat));
     encoderFeatures(n, M.hostF("e/coorsNm"), M.hostF("e/atomMask"), M.hostF("e/chainIid"), M.hostF("e/bondCounts"),
                     M.hostI("e/element"), M.hostI("e/charge"), ef);
-    float* meanDev = allocT<float>((size_t)na * latent);
-    float* lsDev = allocT<float>((size_t)na * latent);
+    float* meanDev = encBufs.track(allocT<float>((size_t)na * latent));
+    float* lsDev = encBufs.track(allocT<float>((size_t)na * latent));
     encode(ef, attnDev, na, meanDev, lsDev);
     sync();
     const float* mean = (const float*)host(meanDev);
     const float* ls = (const float*)host(lsDev);
-    // named apart from the DEVICE buffer `x1Ll` above: -Wall does not warn on a shadow, and the commit
-    // that hoisted this function's feature buffers was fixing a leak caused by exactly this pattern
     std::vector<float> x1LlHost((size_t)n * latent, 0.f);
     for (size_t e = 0; e < emitIdx.size(); ++e) {
       const int tok = emitIdx[e], row = within[e];
@@ -458,6 +600,7 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
         x1LlHost[(size_t)tok * latent + k] = (float)(m + (float)(noise[noiseAt + (size_t)tok * latent + k] * (float)std::exp(l)));
       }
     }
+    encBufs.clear();
     noiseAt += (size_t)n * latent;
     // 🔴 ONE UNRESOLVED INPUT ATOM MAKES EVERY LATENT NaN, and the run went on to write a design with no atoms and exit 0
     // (colabfold-cuda ffe58a5). Inverse folding starts its latents at t = 0 and needs only the CAs, so it goes ahead
@@ -523,17 +666,20 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
     }
     (void)pad;
   }
+  if (inverse && target.size() != (size_t)n * 3)
+    die("rfd4p: inverse folding target backbone missing or invalid (%zu elements, expected %zu)",
+        target.size(), (size_t)n * 3);
   upload(xBb, bb0.data(), bb0.size() * 4);
   upload(xLl, ll0.data(), ll0.size() * 4);
   // the whole replayed stream on the device once, so no step issues an upload of its own
   const size_t noiseLen = design > 0 ? own.noise.size() : M.len("g/noise");
-  float* noiseDev = uploadNew(noise, noiseLen);
+  float* noiseDev = designBufs.track(uploadNew(noise, noiseLen));
 
   // the features: the sequence block with its 35 moving columns, and the pair block with its 30 - copied
   // afresh each design into the buffers allocated before the loop, because the step loop MUTATES both
   const int seqDim = D_.seqDim, condDim = D_.condDim, pairDim = D_.pairDim;
   copy(seqF, M.f("in/seq"), (size_t)n * seqDim * 4);
-  copy(pairF, M.f("g/pairNoDist"), nn * pairDim * 4);
+  if (pairF) copy(pairF, M.f("g/pairNoDist"), nn * pairDim * 4);
 
   if (GATE_CHECK) {
     // 🔴 THE LOOP'S INPUT BEFORE ITS OUTPUT: the replayed noise against the draw the reference made, so that
@@ -611,9 +757,9 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   long trunkPasses = 0;
   for (int st = 0; st < steps; ++st) {
     if (st == profileStep) profileStart();
-    // the step's own noised state into the sequence features - three columns at 0 and thirty-two at 3
-    copy2d(seqF, (size_t)seqDim * 4, xBb, 3 * 4, 3 * 4, (size_t)n);
-    copy2d(seqF + 3, (size_t)seqDim * 4, xLl, (size_t)latent * 4, (size_t)latent * 4, (size_t)n);
+    // the step's own noised state into the sequence features at dynamic caOff and latOff
+    copy2d(seqF + caOff, (size_t)seqDim * 4, xBb, 3 * 4, 3 * 4, (size_t)n);
+    copy2d(seqF + latOff, (size_t)seqDim * 4, xLl, (size_t)latent * 4, (size_t)latent * 4, (size_t)n);
     // this step's coordinate-group labels, from the step's own row of the replayed permutation
     if (grpOff >= 0) {
       std::vector<float> rows((size_t)n * 37);
@@ -624,8 +770,8 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
         const auto at = std::find(crdUniq.begin(), crdUniq.end(), g);
         rows[k] = (g == -1 || at == crdUniq.end()) ? -1.f : (float)p[at - crdUniq.begin()];
       }
-      float* dev = uploadNew(rows.data(), rows.size());
-      copy2d(seqF + grpOff, (size_t)seqDim * 4, dev, 37 * 4, 37 * 4, (size_t)n);
+      upload(grpDev, rows.data(), rows.size() * 4);
+      copy2d(seqF + grpOff, (size_t)seqDim * 4, grpDev, 37 * 4, 37 * 4, (size_t)n);
     }
 
     // 🔴 AND THE CHIRALITY, FITTED AGAINST THESE COORDINATES. The clean vectors rotated onto the directions
@@ -633,49 +779,48 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
     // model is being shown rather than the structure the job came from.
     if (chiral) {
       sync();
-      std::vector<float> chirOut(M.len("g/chir"));
+      std::vector<float> chirOut((size_t)n * 18);
       const float* clean = chirCleanHost;
       for (size_t k = 0; k < chirOut.size(); ++k) chirOut[k] = clean[k];
-      alignChirality(n, (const float*)host(xBb), clean, chirFramesHost, chirOwnersHost,
-                     padHost, frameWidth, chirOut.data());
+      alignChirality(n, (const float*)host(xBb), clean, chirFramesHost, M.len("g/chiralFrames"),
+                     chirOwnersHost, M.len("g/chiralOwners"), padHost, frameWidth, chirOut.data());
       // into the 18 columns the featuriser put them at, a row at a time
-      std::vector<float> rows((size_t)n * 18);
-      for (int i = 0; i < n; ++i)
-        for (int k = 0; k < 18; ++k) rows[(size_t)i * 18 + k] = chirOut[(size_t)i * 18 + k];
-      float* dev = uploadNew(rows.data(), rows.size());
-      copy2d(seqF + chirOff, (size_t)seqDim * 4, dev, 18 * 4, 18 * 4, (size_t)n);
+      upload(chirDev, chirOut.data(), chirOut.size() * 4);
+      copy2d(seqF + chirOff, (size_t)seqDim * 4, chirDev, 18 * 4, 18 * 4, (size_t)n);
     }
     // and the pair track's distance bins from the same coordinates
-    RfdPairDistArgs pd{};
-    pd.caNm = xBb; pd.pair = pairF; pd.rows = nn; pd.n = (uint)n;
-    pd.dim = (uint)M.meta("meta/distDim", 30); pd.off = 0; pd.stride = (uint)pairDim;
-    pd.dmin = (float)M.meta("meta/distMin", 0.1); pd.dmax = (float)M.meta("meta/distMax", 3);
-    run1d("rfd4p_pair_dists", nn, pd);
+    if (pairF && distOff >= 0 && distDim > 0 && distLimitsDev) {
+      RfdPairDistArgs pd{};
+      pd.caNm = xBb; pd.limits = distLimitsDev; pd.pair = pairF; pd.rows = nn; pd.n = (uint)n;
+      pd.dim = (uint)distDim; pd.off = (uint)distOff; pd.stride = (uint)pairDim;
+      run1d("rfd4p_pair_dists", nn, pd);
+    }
     // 🔴 AND NOT FOR A CORRUPTED MODE, BECAUSE THE REFERENCE BUILT THEM FOR A DIFFERENT START. See the note
     // at the initial-state rows: `gen/f0Seq` and `gen/f0Pair` are built from `sampleInitialNoise`'s x0, so on
     // a partial or inverse run they describe an unconditional first step this run never takes.
     if (GATE_CHECK && st == 0 && !partial) {
       GATE_CHECK("step 0 seq features", "gen/f0Seq", seqF, (size_t)n * seqDim, GATE_TRAJ_BOUND);
-      GATE_CHECK("step 0 pair features", "gen/f0Pair", pairF, nn * pairDim, GATE_TRAJ_BOUND);
+      if (pairF) GATE_CHECK("step 0 pair features", "gen/f0Pair", pairF, nn * pairDim, GATE_TRAJ_BOUND);
     }
 
     // 🔴 THE STATE GOES IN ZEROED EVERY STEP, which is the recycle's contract and not a reset for tidiness:
     // RMSNorm(0) is 0, so the first cycle's input is the init product. A step that inherited the step before
     // it would be a different network.
     fill(s, 0, (size_t)n * D_.D * 4);
-    fill(z.h ? (void*)z.h : (void*)z.f, 0, nn * D_.P * (z.h ? 2 : 4));
+    if (D_.P > 0 && z.any()) fill(z.h ? (void*)z.h : (void*)z.f, 0, nn * D_.P * (z.h ? 2 : 4));
     // 🔴 NO `sync()` HERE, AND THAT IS WORTH A THIRD OF A STEP'S WALL CLOCK. One was added while hunting a
     // nondeterminism that turned out to be a missing barrier in the attention; it made the host wait for the GPU
     // to drain sixty times a generation, so the GPU idled while the next step was prepared. `fill` is already
     // safe either way - it memsets on the host only when nothing is in flight, and queues a kernel when
     // something is - and the determinism gate (eight runs byte-identical) is what says so rather than the
     // argument.
-    const size_t pairCondDim = M.len("g/pairCond") / (size_t)std::max(steps, 1);
+    const size_t pairCondDim = (size_t)D_.pairCondDim;
     copy(cond0Buf, M.f("g/cond") + (size_t)st * n * condDim, (size_t)n * condDim * 4);
-    copy(cond1Buf, M.f("g/cond1") + (size_t)st * n * condDim, (size_t)n * condDim * 4);
-    copy(pairCondBuf, M.f("g/pairCond") + (size_t)st * pairCondDim, pairCondDim * 4);
-    trunkPasses += depths[st];
-    trunkForward(seqF, cond0Buf, cond1Buf, pairF, pairCondBuf, depths[st], s, z, vBb, vLl, logits,
+    if (cond1Buf && depths[st] > 1)
+      copy(cond1Buf, M.f("g/cond1") + (size_t)st * n * condDim, (size_t)n * condDim * 4);
+    if (pairCondBuf) copy(pairCondBuf, M.f("g/pairCond") + (size_t)st * pairCondDim, pairCondDim * 4);
+    trunkPasses += D_.hasRecycle ? depths[st] : 1;
+    trunkForward(seqF, cond0Buf, cond1Buf ? cond1Buf : cond0Buf, pairF, pairCondBuf, depths[st], s, z, vBb, vLl, logits,
                  st == steps - 1 ? insertion : nullptr);
 
     // one Euler(-Maruyama) step a modality, the clean estimate out beside it
@@ -683,14 +828,11 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
       const Modality& m = dm == 0 ? bbM : llM;
       const int dim = dm == 0 ? 3 : latent;
       const bool stochastic = stoch[st * 2 + dm] != 0;
-      const double t = (float)m.ts[(size_t)st], dt = m.ts[(size_t)st + 1] - m.ts[(size_t)st];
-      // r, and (1 - r) / t without ever forming 1 - r by subtraction: with A = snr sigma^2,
-      // r = (A + 1) / (A / k + 1), so 1 - r = A (1 - k) / k / (A / k + 1). At t = 1e-3 that is 1e-6-ish and
-      // exact, where 1 - r computed from r is 1 minus a number that rounds to 1.
-      const double A = (t * t) / ((1 - t) * (1 - t)) * m.tsrSigma * m.tsrSigma;
-      const double r = m.mode == 0 ? (A + 1) / (A / m.tsrK + 1) : 1.5;
-      const double oneMinusR = m.mode == 0 ? A * (1 - m.tsrK) / m.tsrK / (A / m.tsrK + 1) : 1 - 1.5;
-      const double vsCoef = t != 0 ? oneMinusR / t : 0.0;
+      const double t = m.ts[(size_t)st], dt = m.ts[(size_t)st + 1] - t;
+      // Precompute linear update coefficients (alphaX, alphaV, sigmaEps) in double precision on the host
+      // so near-1 log schedules never suffer float32 (1 - t) truncation or dt == 0 / gt == NaN blowups.
+      const rfd4p_policy::SimStepCoefs sc = rfd4p_policy::computeSimStepCoefs(
+          m.mode, stochastic, t, dt, m.gt[(size_t)st], m.scn, m.tsrK, m.tsrSigma);
       RfdStepArgs a{};
       a.x = dm == 0 ? xBb : xLl;
       a.x1 = dm == 0 ? x1Bb : x1Ll;
@@ -698,21 +840,22 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
       a.emit = dm == 0 ? eBb : eLl;
       a.n = (size_t)n * dim;
       a.dim = (uint)dim;
-      a.mode = (uint)m.mode;
-      a.t = (float)t;
-      a.dt = (float)dt;
-      a.gt = (float)m.gt[(size_t)st];
-      a.std = stochastic ? (float)std::sqrt(2 * m.gt[(size_t)st] * m.scn * dt) : 0.f;
-      a.r = (float)r;
-      a.vsCoef = (float)vsCoef;
-      a.stochastic = stochastic ? 1u : 0u;
+      a.param = (uint)m.outputParam;
+      a.oneMinusT = (float)(1.0 - t);
+      a.oneMinusTEps = (float)(1.0 - t + 1e-5);
+      a.alphaX = (float)sc.alphaX;
+      a.alphaV = (float)sc.alphaV;
+      a.sigmaEps = (float)sc.sigmaEps;
       if (stochastic) {
         // 🔴 A VIEW INTO THE WHOLE STREAM, UPLOADED ONCE - NOT AN UPLOAD A STEP. A per-step `uploadNew` was a
         // host-to-device copy issued while sixty steps of work were queued, and it made the fold
         // NONDETERMINISTIC: six runs of one input gave four different designs, differing in the third decimal.
         // One upload before the loop has nothing to race with, and the step reads its own slice.
+        if (noiseAt + (size_t)n * (size_t)dim > noiseLen)
+          die("rfd4p: noise stream exhausted at step %d (at=%zu, need=%zu, len=%zu)",
+              st, noiseAt, (size_t)n * (size_t)dim, noiseLen);
         a.eps = noiseDev + noiseAt;
-        noiseAt += (size_t)n * dim;
+        noiseAt += (size_t)n * (size_t)dim;
       }
       run1d("rfd4p_sim_step", a.n, a);
       // 🔴 AND THE RE-CENTRING AFTER IT, NOT INSIDE IT: `_force_zero_com` is a reduction over every emitted
@@ -793,21 +936,22 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
     const int* tokenType = M.hostI("in/tokenType");
     const int* condSeq = M.hostI("g/condSeq");
     std::vector<int> seq((size_t)n);
-    const int filled = sequenceForDecoder(n, (const float*)host(logits), condSeq, tokenType, emitLl, seq.data());
+    const int filled = sequenceForDecoder(n, logits ? (const float*)host(logits) : nullptr, condSeq, tokenType, emitLl, seq.data());
 
     std::vector<int> attn;
     const float* pad = M.hostF("in/mask");
     for (int i = 0; i < n; ++i) if (pad[i] != 0 && emitBb[i] != 0) attn.push_back(i);
     const int na = (int)attn.size();
-    int* attnIdx = uploadNew(attn.data(), attn.size());
-    int* seqDev = uploadNew(seq.data(), seq.size());
+    BufGuard decBufs;
+    int* attnIdx = decBufs.track(uploadNew(attn.data(), attn.size()));
+    int* seqDev = decBufs.track(uploadNew(seq.data(), seq.size()));
 
-    float* feats = allocT<float>((size_t)n * DD_.feat);
+    float* feats = decBufs.track(allocT<float>((size_t)n * DD_.feat));
     decoderFeatures((const float*)host(xBb), (const float*)host(xLl), tokenType, (const int*)host(seqDev), pad, feats);
-    float* sd = allocT<float>((size_t)na * DD_.D);
-    float* dLogits = allocT<float>((size_t)na * DD_.types);
-    float* dCoors = allocT<float>((size_t)na * 111);
-    float* dPresence = allocT<float>((size_t)na * 37);
+    float* sd = decBufs.track(allocT<float>((size_t)na * DD_.D));
+    float* dLogits = decBufs.track(allocT<float>((size_t)na * DD_.types));
+    float* dCoors = decBufs.track(allocT<float>((size_t)na * 111));
+    float* dPresence = decBufs.track(allocT<float>((size_t)na * 37));
     decode(feats, attnIdx, na, sd, dLogits, dCoors, dPresence);
     sync();
 
@@ -815,6 +959,7 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
                                          (const float*)host(dCoors), (const float*)host(dPresence), emitBb,
                                          M.has("g/coordGroup") ? M.hostI("g/coordGroup") : nullptr, attn.data(),
                                          na);
+    decBufs.clear();
     // 🔴 THE SAMPLE, BEFORE ANY OF THE WRITER'S OWN STEPS, so the writer and the metrics can be held to the
     // page's. `processSampleToAtoms` takes exactly these - the decoded coordinates, the atom mask, the residue
     // types, the padding and the insertion head's logits - and does the grafting, the alignment and the naming
@@ -833,7 +978,7 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
       raw("atomMask.u8", g.atomMask.data(), g.atomMask.size());
       raw("residueType.i32", g.residueType.data(), g.residueType.size() * 4);
       raw("pad.f32", M.hostF("in/mask"), (size_t)n * 4);
-      raw("insertion.f32", host(insertion), (size_t)n * n * 4);
+      if (insertion) raw("insertion.f32", host(insertion), (size_t)n * n * 4);
     }
     OutInput oi;
     oi.n = n;

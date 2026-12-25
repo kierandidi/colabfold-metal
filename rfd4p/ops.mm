@@ -13,8 +13,11 @@ void lin(const float* X, const std::string& w, float* Y, size_t rows, int in, in
   // 🔴 `transW`, BECAUSE EVERY WEIGHT IN THIS CHECKPOINT IS [out][in]. `linearLayer` in the CPU reference reads
   // `weight[o * inDim + k]`, which is torch's `nn.Linear`, and so is the bundle's shape.
   g.transW = true;
-  if (HALF && M.has("w/" + w) && M.len("w/" + w) >= 4096) { g.W = M.h("w/" + w); g.tw = F16; g.half = true; }
-  else { g.W = M.f("w/" + w); g.tw = F32; }
+  if (HALF && M.has("w/" + w) && M.rank("w/" + w) == 2 && w.find("ca_linear") == std::string::npos) {
+    g.W = M.h("w/" + w); g.tw = F16; g.half = true;
+  } else {
+    g.W = M.f("w/" + w); g.tw = F32;
+  }
   gemm(g);
 }
 
@@ -32,18 +35,51 @@ void rmsNorm(const float* x, float* y, size_t rows, int C, const float* w, float
   run("rfd4p_rms_norm", grid1d((rows + 7) / 8, 1), 256, a);
 }
 
+void normRows(const float* x, float* y, size_t rows, int C, const float* w, const float* b, bool ln, float eps) {
+  if (ln) layerNorm(x, y, rows, C, w, b, eps);
+  else rmsNorm(x, y, rows, C, w, eps);
+}
+
+void normRowsH(const float* x, half* yh, size_t rows, int C, const float* w, const float* b, bool ln, float eps) {
+  if (ln) {
+    layerNorm(x, yh, rows, C, w, b, eps);
+    return;
+  }
+  RfdRmsArgs a{};
+  a.x = x; a.y = nullptr; a.yh = yh; a.w = w;
+  a.rows = rows; a.C = C; a.eps = eps;
+  run("rfd4p_rms_norm", grid1d((rows + 7) / 8, 1), 256, a);
+}
+
 void swiglu(const float* h, float* g, size_t rows, int I) {
   RfdSwigluArgs a{};
   a.h = h; a.g = g; a.gh = nullptr; a.rows = rows; a.I = (uint)I;
   run1d("rfd4p_swiglu", rows * (size_t)I, a);
 }
 
-void transition(const float* x, float* y, size_t rows, int dim, int expansion, const std::string& prefix, float* hid,
+int checkedSwigluInner(const std::string& prefix, int expectedDim) {
+  const std::string swKey = "w/" + prefix + ".swish_linear.0.weight";
+  const std::string loKey = "w/" + prefix + ".linear_out.weight";
+  if (!M.has(swKey) || !M.has(loKey))
+    die("rfd4p: missing SwiGLU weight for %s (swish_linear=%d, linear_out=%d)", prefix.c_str(), (int)M.has(swKey),
+        (int)M.has(loKey));
+  if (M.rank(swKey) != 2 || M.rank(loKey) != 2)
+    die("rfd4p: non-matrix SwiGLU weight for %s (swish_linear rank=%d, linear_out rank=%d, expected 2)",
+        prefix.c_str(), M.rank(swKey), M.rank(loKey));
+  const std::vector<int64_t> swShape = {M.dim(swKey, 0), M.dim(swKey, 1)};
+  const std::vector<int64_t> loShape = {M.dim(loKey, 0), M.dim(loKey, 1)};
+  if (!rfd4p_policy::validateSwigluShapes(swShape, loShape, expectedDim))
+    die("rfd4p: SwiGLU shape mismatch for %s (swish_linear=[%lld,%lld], linear_out=[%lld,%lld], expected dim=%d)",
+        prefix.c_str(), (long long)swShape[0], (long long)swShape[1], (long long)loShape[0], (long long)loShape[1],
+        expectedDim);
+  return (int)loShape[1];
+}
+
+void transition(const float* x, float* y, size_t rows, int dim, int inner, const std::string& prefix, float* hid,
                 float* gated) {
-  const int inner = dim * expansion;
-  lin(x, prefix + ".swish_linear.0.weight", hid, rows, dim, 2 * inner);
+  lin(x, prefix + ".swish_linear.0.weight", hid, rows, dim, 2 * inner, opt(prefix + ".swish_linear.0.bias"));
   swiglu(hid, gated, rows, inner);
-  lin(gated, prefix + ".linear_out.weight", y, rows, inner, dim);
+  lin(gated, prefix + ".linear_out.weight", y, rows, inner, dim, opt(prefix + ".linear_out.bias"));
 }
 
 void adalnRows(const float* x, const float* cond, const std::string& prefix, float* y, size_t rows, int dim,
@@ -52,15 +88,14 @@ void adalnRows(const float* x, const float* cond, const std::string& prefix, flo
   // 🔴 THE CONDITIONING IS NORMED AGAIN HERE, by this adaLN's own `norm_cond` - `adaptiveLayerNorm` in the CPU
   // reference norms both of its inputs, so c is normed per layer and x is normed on top of whatever normed it last.
   float* cn = scratch<float>("ada.cn", rows * C);
-  if (ln) layerNorm(cond, cn, rows, C, M.f("w/" + prefix + ".norm_cond.weight"), opt(prefix + ".norm_cond.bias"));
-  else rmsNorm(cond, cn, rows, C, M.f("w/" + prefix + ".norm_cond.weight"));
+  normRows(cond, cn, rows, C, M.f("w/" + prefix + ".norm_cond.weight"), opt(prefix + ".norm_cond.bias"), ln);
   float* gamma = scratch<float>("ada.gamma", rows * (size_t)dim);
   float* beta = scratch<float>("ada.beta", rows * (size_t)dim);
-  lin(cn, prefix + ".to_gamma.0.weight", gamma, rows, C, dim, M.f("w/" + prefix + ".to_gamma.0.bias"));
-  lin(cn, prefix + ".to_beta.weight", beta, rows, C, dim);
+  lin(cn, prefix + ".to_gamma.0.weight", gamma, rows, C, dim, opt(prefix + ".to_gamma.0.bias"));
+  lin(cn, prefix + ".to_beta.weight", beta, rows, C, dim, opt(prefix + ".to_beta.bias"));
   if (ln) {
     RfdAdalnRowsLnArgs a{};
-    a.x = x; a.y = y; a.gamma = gamma; a.beta = beta; a.rows = rows; a.C = dim; a.eps = 1e-5f;
+    a.x = x; a.y = y; a.yh = yh; a.gamma = gamma; a.beta = beta; a.rows = rows; a.C = dim; a.eps = 1e-5f;
     run("rfd4p_adaln_rows_ln", grid1d((rows + 7) / 8, 1), 256, a);
     return;
   }
@@ -84,7 +119,7 @@ void scaleAdd(float* x, const float* y, const float* cond, const std::string& pr
   // kind - the one adaptive module in this network that does not - so passing it a normed c is a silent 1e-1 error.
   float* gamma = scratch<float>("sc.gamma", rows * (size_t)dim);
   lin(cond, prefix + ".to_adaln_zero_gamma.0.weight", gamma, rows, condDim ? condDim : D_.C, dim,
-      M.f("w/" + prefix + ".to_adaln_zero_gamma.0.bias"));
+      opt(prefix + ".to_adaln_zero_gamma.0.bias"));
   RfdScaleAddArgs a{};
   a.x = x; a.y = y; a.gamma = gamma; a.rows = rows; a.C = dim;
   run1d("rfd4p_scale_add", rows * (size_t)dim, a);
@@ -113,14 +148,13 @@ void linHF(const half* X, const std::string& w, float* Y, size_t rows, int in, i
   gemm(g);
 }
 
-void transitionH(const half* x, half* y, size_t rows, int dim, int expansion, const std::string& prefix, half* hid,
+void transitionH(const half* x, half* y, size_t rows, int dim, int inner, const std::string& prefix, half* hid,
                  half* gated) {
-  const int inner = dim * expansion;
-  linH(x, prefix + ".swish_linear.0.weight", hid, rows, dim, 2 * inner);
+  linH(x, prefix + ".swish_linear.0.weight", hid, rows, dim, 2 * inner, opt(prefix + ".swish_linear.0.bias"));
   RfdSwigluHArgs a{};
   a.h = hid; a.g = gated; a.rows = rows; a.I = (uint)inner;
   run1d("rfd4p_swiglu_h", rows * (size_t)inner, a);
-  linH(gated, prefix + ".linear_out.weight", y, rows, inner, dim);
+  linH(gated, prefix + ".linear_out.weight", y, rows, inner, dim, opt(prefix + ".linear_out.bias"));
 }
 
 const half* weightT(const std::string& name) {
@@ -203,16 +237,36 @@ const half* weightTimesNorm(const std::string& key, const std::string& weight, c
 
 /** Two or more biases concatenated, built once: the companion to `weightStack`. */
 const float* biasStack(const std::string& key, const std::vector<std::string>& names) {
-  size_t total = 0;
-  for (const std::string& n : names) total += M.len("w/" + n);
-  return M.derived<float>("bstack:" + key, total, [&](float* p) {
-    std::vector<float> host(total);
+  bool any = false;
+  for (const std::string& n : names) any |= M.has("w/" + n);
+  if (!any) return nullptr;
+  return M.derived<float>("bstack:" + key, [&]() {
+    size_t total = 0;
+    for (const std::string& n : names) {
+      if (M.has("w/" + n)) total += M.len("w/" + n);
+      else {
+        const std::string wn = n.substr(0, n.size() - 5) + ".weight";
+        total += (size_t)M.dim("w/" + wn, 0);
+      }
+    }
+    return total;
+  }(), [&](float* p) {
+    size_t total = 0;
+    for (const std::string& n : names) {
+      if (M.has("w/" + n)) total += M.len("w/" + n);
+      else total += (size_t)M.dim("w/" + n.substr(0, n.size() - 5) + ".weight", 0);
+    }
+    std::vector<float> host(total, 0.f);
     size_t at = 0;
     for (const std::string& n : names) {
-      const size_t len = M.len("w/" + n);
-      const float* w = M.hostF("w/" + n);
-      for (size_t i = 0; i < len; ++i) host[at + i] = w[i];
-      at += len;
+      if (M.has("w/" + n)) {
+        const size_t len = M.len("w/" + n);
+        const float* w = M.hostF("w/" + n);
+        for (size_t i = 0; i < len; ++i) host[at + i] = w[i];
+        at += len;
+      } else {
+        at += (size_t)M.dim("w/" + n.substr(0, n.size() - 5) + ".weight", 0);
+      }
     }
     upload(p, host.data(), total * 4);
   });
@@ -220,19 +274,22 @@ const float* biasStack(const std::string& key, const std::vector<std::string>& n
 
 int condStride(int layers, int dim) { return layers * 4 * dim; }
 
-const float* precomputeCond(const float* c, size_t rows, int layers, int dim, int condDim) {
+const float* precomputeCond(const float* c, size_t rows, int layers, int dim, int condDim,
+                            const std::string& layerPrefix, bool ln) {
+  for (int l = 0; l < layers; ++l) {
+    const std::string L = layerPrefix + std::to_string(l) + ".";
+    if (M.has("w/" + L + "mhba.adaln.norm_cond.bias") || M.has("w/" + L + "transition.adaln.norm_cond.bias"))
+      return nullptr;
+  }
   const int ld = condStride(layers, dim);
-  // the four projections of every layer, stacked [layers * 4 * dim][condDim], each already carrying its own
-  // adaLN's `norm_cond` scale - so the norm below needs no weight and is shared by all of them
-  // 🔴 ITS PRECISION FOLLOWS THE ARM. Derived in half unconditionally, this projection was computed in half even
-  // under `--f32` - and the f32 arm is the exact one, so the trajectory gate went red on a change that was meant
-  // for the fast path only. A shared precompute has to be as exact as the arm that reads it.
+  const std::string kTag = layerPrefix + ":" + std::to_string(layers) + ":" + std::to_string(dim) + ":" +
+                           std::to_string(condDim);
   std::vector<float> stackHost;
   auto fillStack = [&]() {
     std::vector<float>& host = stackHost;
     host.assign((size_t)ld * condDim, 0.f);
     for (int l = 0; l < layers; ++l) {
-      const std::string L = "nn.transformer_layers." + std::to_string(l) + ".";
+      const std::string L = layerPrefix + std::to_string(l) + ".";
       for (int which = 0; which < 2; ++which) {
         const std::string A = L + (which == 0 ? "mhba.adaln." : "transition.adaln.");
         const float* wn = M.hostF("w/" + A + "norm_cond.weight");
@@ -246,31 +303,36 @@ const float* precomputeCond(const float* c, size_t rows, int layers, int dim, in
       }
     }
   };
-  const float* Wf = HALF ? nullptr : M.derived<float>("condStackF", (size_t)ld * condDim, [&](float* p) {
+  const float* Wf = HALF ? nullptr : M.derived<float>("condStackF:" + kTag, (size_t)ld * condDim, [&](float* p) {
     fillStack();
     upload(p, stackHost.data(), stackHost.size() * 4);
   });
-  const half* W = !HALF ? nullptr : M.derived<half>("condStack", (size_t)ld * condDim, [&](half* p) {
+  const half* W = !HALF ? nullptr : M.derived<half>("condStack:" + kTag, (size_t)ld * condDim, [&](half* p) {
     fillStack();
     std::vector<half> h(stackHost.size());
     for (size_t i = 0; i < stackHost.size(); ++i) h[i] = (half)stackHost[i];
     upload(p, h.data(), h.size() * 2);
   });
-  // ...and the biases the same way (to_beta has none, which is a block of zeros)
-  const float* B = M.derived<float>("condBias", (size_t)ld, [&](float* p) {
+  const float* B = M.derived<float>("condBias:" + kTag, (size_t)ld, [&](float* p) {
     std::vector<float> host((size_t)ld, 0.f);
     for (int l = 0; l < layers; ++l) {
-      const std::string L = "nn.transformer_layers." + std::to_string(l) + ".";
+      const std::string L = layerPrefix + std::to_string(l) + ".";
       for (int which = 0; which < 2; ++which) {
         const std::string A = L + (which == 0 ? "mhba.adaln." : "transition.adaln.");
-        const float* b = M.hostF("w/" + A + "to_gamma.0.bias");
-        for (int r = 0; r < dim; ++r) host[(size_t)(l * 4 + which * 2) * dim + r] = b[r];
+        if (M.has("w/" + A + "to_gamma.0.bias")) {
+          const float* b = M.hostF("w/" + A + "to_gamma.0.bias");
+          for (int r = 0; r < dim; ++r) host[(size_t)(l * 4 + which * 2) * dim + r] = b[r];
+        }
+        if (M.has("w/" + A + "to_beta.bias")) {
+          const float* b = M.hostF("w/" + A + "to_beta.bias");
+          for (int r = 0; r < dim; ++r) host[(size_t)(l * 4 + which * 2 + 1) * dim + r] = b[r];
+        }
       }
     }
     upload(p, host.data(), host.size() * 4);
   });
   float* rms0 = scratch<float>("cond.rms0", rows * condDim);
-  rmsNorm(c, rms0, rows, condDim, nullptr);
+  normRows(c, rms0, rows, condDim, nullptr, nullptr, ln);
   float* gb = scratch<float>("cond.gb", rows * (size_t)ld);
   Gemm g{};
   g.X = rms0; g.tx = F32;
@@ -285,8 +347,17 @@ const float* precomputeCond(const float* c, size_t rows, int layers, int dim, in
 }
 
 void adalnPre(const float* x, const float* gb, int layer, int which, int layers, float* y, size_t rows, int dim,
-              half* yh) {
+              half* yh, bool ln) {
   const int ld = condStride(layers, dim);
+  if (ln) {
+    RfdAdalnRowsLnArgs a{};
+    a.x = x; a.y = y; a.yh = yh;
+    a.gamma = gb + (size_t)(layer * 4 + which * 2) * dim;
+    a.beta = gb + (size_t)(layer * 4 + which * 2 + 1) * dim;
+    a.rows = rows; a.C = dim; a.eps = 1e-5f; a.ldg = ld;
+    run("rfd4p_adaln_rows_ln", grid1d((rows + 7) / 8, 1), 256, a);
+    return;
+  }
   RfdAdalnRowsArgs a{};
   a.x = x; a.y = y; a.yh = yh;
   a.gamma = gb + (size_t)(layer * 4 + which * 2) * dim;

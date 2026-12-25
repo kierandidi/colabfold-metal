@@ -514,6 +514,7 @@
 //   * the whole trunk and the decoder CHAINED, reported at 2e-6 and 1e-4;
 //   * the sampler against the reference's own per-step trajectory at 1e-4.
 #include "rfd4p.h"
+#include "spec_policy.h"
 #include "fetch.h"       // (cpp/featurise: a --job naming no weights fetches af3-any-model's)
 #include "weights_dir.h"   // --weights=, and its old names rewritten
 #include <cmath>
@@ -592,7 +593,7 @@ void memReport(const char* at) {
 
 int main(int argc, char** argv) {
   lf::canonicalWeightsArgs(argc, argv);   // (--bundle=, --int8=, --fold-bundle=, ...: the old names, cpp/featurise/weights_dir.h)
-  std::string input, bundle, oracle, encDir, genDir, outPath, job, workDir, seed, metricsPath, dumpSample, weightsDir;
+  std::string input, bundle, oracle, encDir, genDir, outPath, job, workDir, seed, metricsPath, dumpSample, weightsDir, configPath, exampleId;
   std::vector<std::string> featuriserArgs;
   int recycles = 0, repeat = 0;
   std::string refold;
@@ -628,8 +629,15 @@ int main(int argc, char** argv) {
     // this parser rejects is a job that cannot be expressed here at all, and a flag it silently swallows is
     // worse. (`--length=`, `--step=` and `--spec=` are rfd4p-featurise's own - a bare segment, a single-forward
     // export's step - and not this binary's: the job names the design, so they are refused as any unknown flag.)
-    else if (!strncmp(a, "--config=", 9) || !strncmp(a, "--example=", 10))      // (--example: which example of a
-      featuriserArgs.push_back(a);                                                // spec holding several)
+    else if (!strncmp(a, "--config=", 9)) {
+      if (!a[9]) die("rfd4p: --config= requires a file path");
+      configPath = a + 9;
+      featuriserArgs.push_back(a);
+    }
+    else if (!strncmp(a, "--example=", 10)) {                                   // (--example: which example of a
+      exampleId = a + 10;                                                         // spec holding several)
+      featuriserArgs.push_back(a);
+    }
     // the precision: half storage and float accumulation by default (--fast, and --f16, its older name), float32
     // throughout under --exact (and --f32, its older name)
     else if (!strcmp(a, "--f16") || !strcmp(a, "--fast")) { HALF = true; fast = true; }
@@ -681,6 +689,17 @@ int main(int argc, char** argv) {
         close(fd);
       }
     }
+    if (!job.empty()) {
+      std::ifstream sf(job, std::ios::binary);
+      if (sf) {
+        const std::string specText((std::istreambuf_iterator<char>(sf)), std::istreambuf_iterator<char>());
+        const std::string tsrErr = rfd4p_policy::validateJobSpecTsrParams(specText, exampleId);
+        if (!tsrErr.empty()) {
+          fprintf(stderr, "rfd4p: %s\n", tsrErr.c_str());
+          return 1;
+        }
+      }
+    }
     std::vector<std::string> fargs = {"rfd4p-featurise", workDir, "--spec=" + job, "--generate", "--weights=" + bundle};
     if (!seed.empty()) fargs.push_back("--seed=" + seed);
     for (const std::string& f : featuriserArgs) fargs.push_back(f);
@@ -717,7 +736,7 @@ int main(int argc, char** argv) {
 
   setSource("rfd4p", PORT_SOURCE);
   const double t0 = now();
-  loadWeights(bundle);
+  loadWeights(bundle, configPath);
   checkDims();
   M.loadInput(input);
   if (!oracle.empty()) M.loadInput(oracle);
@@ -744,9 +763,9 @@ int main(int argc, char** argv) {
     const std::string gs = genDir + "-start";
     if (FILE* p2 = fopen((gs + "/model.idx").c_str(), "r")) { fclose(p2); M.loadInput(gs); }
   }
-  D_.n = (int)M.meta("meta/n");
+  D_.n = exactIntMetaRequired("meta/n");
   // `--recycles=` overrides what the input was exported with, as cuda/rfd4p's does.
-  D_.nRecycle = recycles > 0 ? recycles : (int)M.meta("meta/nRecycle", 1);
+  D_.nRecycle = recycles > 0 ? recycles : exactIntMeta("meta/nRecycle", 1);
   const int n = D_.n;
   const size_t nn = (size_t)n * n;
   printf("rfd4p: %d tokens, %d recycle%s, weights %s (%.2f GB of weights in %.2f s)\n", n, D_.nRecycle,
@@ -755,16 +774,30 @@ int main(int argc, char** argv) {
 
   // 🔴 THE FEATURES ARE THE ORACLE'S OWN, which is what makes a residual this port's. The featuriser is
   // `shared/rfd4p/features.js` through the input directory; nothing about a molecule is decided here yet.
-  const float* seqF = M.f("in/seq");
-  const float* cond0 = M.f("in/cond0");
-  const float* pairF = M.f("in/pair");
-  const float* pairCondF = M.f("in/pairCond");
+  if (n <= 0) die("rfd4p: invalid token count %d", n);
+  auto requireInput = [](const char* key, size_t expected) -> const float* {
+    if (!M.has(key)) die("rfd4p: missing required input tensor %s", key);
+    if (M.len(key) != expected)
+      die("rfd4p: input tensor %s has %zu elements, expected %zu", key, M.len(key), expected);
+    return M.f(key);
+  };
+  const float* seqF = requireInput("in/seq", (size_t)n * (size_t)D_.seqDim);
+  const float* cond0 = requireInput("in/cond0", (size_t)n * (size_t)D_.condDim);
+  const float* cond1 = M.has("in/cond1") ? requireInput("in/cond1", (size_t)n * (size_t)D_.condDim) : nullptr;
+  const float* pairF = nullptr;
+  const float* pairCondF = nullptr;
+  if (D_.P > 0) {
+    pairF = requireInput("in/pair", nn * (size_t)D_.pairDim);
+    if (D_.hasPairCond) pairCondF = requireInput("in/pairCond", (size_t)D_.pairCondDim);
+  }
 
   // the attended tokens, as indices: `attn = padding_mask & ~is_in_context_conditioning`, which the input dir
   // carries ready-made. The autoencoder runs over these rows and nothing else.
   int attnCount = 0;
   int* attnIdx = nullptr;
   if (M.has("in/attnMask")) {
+    if (M.len("in/attnMask") != (size_t)n)
+      die("rfd4p: input tensor in/attnMask has %zu elements, expected %zu", M.len("in/attnMask"), (size_t)n);
     const float* am = M.hostF("in/attnMask");
     std::vector<int> idx;
     for (int i = 0; i < n; ++i) if (am[i] != 0) idx.push_back(i);
@@ -777,40 +810,47 @@ int main(int argc, char** argv) {
   // 🔴 THE GATE KEEPS THE TRACK IN THE ARM'S OWN PRECISION, so what it holds is what ships: under `--f16` the
   // pair track is half here too, and the comparisons go through a float copy rather than a float track.
   Z zInit;
-  if (HALF) zInit.h = allocT<half>(nn * D_.P); else zInit.f = allocT<float>(nn * D_.P);
-  float* zCmp = allocT<float>(nn * D_.P);
-  auto asFloat = [&](Z zz) {
+  float* zCmp = nullptr;
+  if (D_.P > 0) {
+    if (HALF) zInit.h = allocT<half>(nn * D_.P); else zInit.f = allocT<float>(nn * D_.P);
+    zCmp = allocT<float>(nn * D_.P);
+  }
+  auto asFloat = [&](Z zz) -> float* {
+    if (D_.P <= 0 || !zz.any()) return nullptr;
     if (!zz.h) return zz.f;
     toFloat(zz.h, zCmp, nn * D_.P);
     return zCmp;
   };
   float* c1 = allocT<float>((size_t)n * D_.C);
   float* bbCaS = allocT<float>((size_t)n * 3);
-  float* latentsS = allocT<float>((size_t)n * 32);
-  float* logitsS = allocT<float>((size_t)n * 147);
-  float* insertionS = allocT<float>(nn);
+  float* latentsS = allocT<float>((size_t)n * D_.latent);
+  float* logitsS = (D_.hasSeqReadout && D_.types > 0) ? allocT<float>((size_t)n * D_.types) : nullptr;
+  float* insertionS = D_.hasInsertion ? allocT<float>(nn) : nullptr;
 
   condC(cond0, c, n);
   initSingle(seqF, sInit);
-  initPair(pairF, pairCondF, zInit);
+  if (D_.P > 0) initPair(pairF, pairCondF, zInit);
 
   // 🔴 `--repeat=N`: THE TRUNK ON A CLOCK, as cuda/rfd4p's own arm is - it compares nothing and gates nothing,
   // it prices a pass. The state is re-zeroed every time because the first cycle's input IS the init product
   // (trunk.mm says why), so a pass that inherited the last one's `s` would be timing a different computation.
   if (repeat > 0) {
+    if (D_.hasRecycle && D_.nRecycle > 1 && !cond1) die("a %d-recycle input with no in/cond1", D_.nRecycle);
     float* rs = allocT<float>((size_t)n * D_.D);
     Z rz;
-    if (HALF) rz.h = allocT<half>(nn * D_.P); else rz.f = allocT<float>(nn * D_.P);
+    if (D_.P > 0) {
+      if (HALF) rz.h = allocT<half>(nn * D_.P); else rz.f = allocT<float>(nn * D_.P);
+    }
     float* rbb = allocT<float>((size_t)n * 3);
-    float* rll = allocT<float>((size_t)n * 32);
-    float* rlg = allocT<float>((size_t)n * 147);
+    float* rll = allocT<float>((size_t)n * D_.latent);
+    float* rlg = (D_.hasSeqReadout && D_.types > 0) ? allocT<float>((size_t)n * D_.types) : nullptr;
     double ms = 0;
     for (int i = 0; i < repeat; ++i) {
       fill(rs, 0, (size_t)n * D_.D * 4);
-      fill(rz.h ? (void*)rz.h : (void*)rz.f, 0, nn * D_.P * (rz.h ? 2 : 4));
+      if (D_.P > 0 && rz.any()) fill(rz.h ? (void*)rz.h : (void*)rz.f, 0, nn * D_.P * (rz.h ? 2 : 4));
       mt::sync();
       const double t0 = now();
-      trunkForward(seqF, cond0, M.has("in/cond1") ? M.f("in/cond1") : cond0, pairF, pairCondF, D_.nRecycle,
+      trunkForward(seqF, cond0, cond1 ? cond1 : cond0, pairF, pairCondF, D_.nRecycle,
                    rs, rz, rbb, rll, rlg, nullptr);
       mt::sync();
       ms += (now() - t0) * 1e3;
@@ -822,6 +862,14 @@ int main(int argc, char** argv) {
   float* s = allocT<float>((size_t)n * D_.D);
 
   if (!oracle.empty()) {
+    const bool oracleHasSeqReadout = M.has("o/logits");
+    const bool oracleHasInsertion = M.has("o/insertion");
+    if (D_.hasSeqReadout != oracleHasSeqReadout)
+      die("rfd4p: sequence_readout head presence mismatch (model=%d, oracle=%d)",
+          (int)D_.hasSeqReadout, (int)oracleHasSeqReadout);
+    if (D_.hasInsertion != oracleHasInsertion)
+      die("rfd4p: insertion head presence mismatch (model=%d, oracle=%d)",
+          (int)D_.hasInsertion, (int)oracleHasInsertion);
     printf("held to %s (cpu/rfd4p/reference.js over these same weights):\n", oracle.c_str());
     // 🔴 1e-6 FOR A FLOAT32 ARM, WHICH IS A REORDERING BOUND AND NOT A TOLERANCE ANYBODY PICKED: the reference
     // sums a row in source order on the host and the GEMM sums it in tiles, so the two differ by float
@@ -859,16 +907,20 @@ int main(int argc, char** argv) {
     const double decChained = HALF ? 1e-2 : 1e-4;
     check("c", "c", c, (size_t)n * D_.C, bound);
     check("s_init", "sInit", sInit, (size_t)n * D_.D, bound);
-    check("z_init", "zInit", asFloat(zInit), nn * D_.P, bound);
+    if (D_.P > 0) check("z_init", "zInit", asFloat(zInit), nn * D_.P, bound);
     // 🔴 EVERY STAGE COMPARED THE MOMENT IT IS PRODUCED, so the first one that moves is the one named - and the
     // pair track is compared after each update rather than only at the end, which is how `cuda/rfd4p` found three
     // of its bugs (its README: "o/s0 rather than a finished trunk that was merely wrong").
     Z z;
-    if (HALF) z.h = allocT<half>(nn * D_.P); else z.f = allocT<float>(nn * D_.P);
+    if (D_.P > 0) {
+      if (HALF) z.h = allocT<half>(nn * D_.P); else z.f = allocT<float>(nn * D_.P);
+    }
     auto loadZ = [&](const std::string& key) {
+      if (D_.P <= 0 || !z.any()) return;
       if (z.h) toHalf(M.f(key), z.h, nn * D_.P);
       else copy(z.f, M.f(key), nn * D_.P * 4);
     };
+    const int effCycles = D_.hasRecycle ? D_.nRecycle : 1;
 
     // ---- arm 1: EVERY STAGE FROM THE ORACLE'S OWN INPUT ----------------------------------------------------
     // 🔴 THIS IS THE ARM THAT HOLDS THE KERNELS, AND THE CHAINED ONE BELOW CANNOT. Chained, a stage is handed
@@ -879,90 +931,81 @@ int main(int argc, char** argv) {
     // Fed the reference's own input, each stage answers for its own arithmetic alone - which is how a defect in
     // layer 11 stops being indistinguishable from drift, and is what bioemu2's oracle arm does.
     {
-      const float* cc = D_.nRecycle > 1 ? (condC(M.f("in/cond1"), c1, n), c1) : c;
-      const char* zFrom = "zInit";
-      // 🔴 LAYER 0 IS HELD ONLY AT ONE RECYCLE, AND THE REASON IS THE ORACLE'S AND NOT THIS PORT'S: the stages
-      // it records are the LAST cycle's, and that cycle's layer 0 reads s_init + Lin(RMSNorm(s of the cycle
-      // before)) rather than s_init itself. Nothing in the dump is that tensor, so feeding this arm `o/sInit` at
-      // two recycles compares the right kernel against the wrong input - measured 1.8e-1, which is what said so.
-      // The chained arm holds it instead, and s1 onwards are held here either way.
-      const int first = D_.nRecycle > 1 ? 1 : 0;
+      const float* cc = effCycles > 1 ? (condC(M.f("in/cond1"), c1, n), c1) : c;
+      std::string zFrom = "zInit";
+      const int first = effCycles > 1 ? 1 : 0;
       if (first) printf("  %-24s (the oracle records the last cycle only - held by the chained arm)\n", "stage s0, z0");
       if (first) { zFrom = "z0"; }
       for (int i = first; i < D_.layers; ++i) {
         const std::string sFrom = i == 0 ? "o/sInit" : "o/s" + std::to_string(i - 1);
         copy(s, M.f(sFrom), (size_t)n * D_.D * 4);
-        loadZ(std::string("o/") + zFrom);
+        if (D_.P > 0) loadZ("o/" + zFrom);
         tokenLayer(i, s, z, cc);
         check(("stage s" + std::to_string(i)).c_str(), "s" + std::to_string(i), s, (size_t)n * D_.D, bound);
-        if (i < D_.layers - 1 && i % 2 == 0) {
+        if (D_.P > 0 && i < (int)D_.hasPairUpdate.size() && D_.hasPairUpdate[(size_t)i]) {
           copy(s, M.f("o/s" + std::to_string(i)), (size_t)n * D_.D * 4);
           pairUpdate(i, s, z);
           check(("stage z" + std::to_string(i)).c_str(), "z" + std::to_string(i), asFloat(z), nn * D_.P, bound);
-          zFrom = strdup(("z" + std::to_string(i)).c_str());
+          zFrom = "z" + std::to_string(i);
         }
       }
       copy(s, M.f("o/s"), (size_t)n * D_.D * 4);
       heads(s, bbCaS, latentsS, logitsS, insertionS);
       check("stage bb_ca", "bbCa", bbCaS, (size_t)n * 3, bound);
-      check("stage local_latents", "localLatents", latentsS, (size_t)n * 32, bound);
-      check("stage logits", "logits", logitsS, (size_t)n * 147, bound);
-      check("stage insertion", "insertion", insertionS, nn, bound);
+      check("stage local_latents", "localLatents", latentsS, (size_t)n * D_.latent, bound);
+      if (logitsS) check("stage logits", "logits", logitsS, (size_t)n * D_.types, bound);
+      if (insertionS) check("stage insertion", "insertion", insertionS, nn, bound);
     }
 
     // ---- arm 2: the whole trunk, chained -------------------------------------------------------------------
-    // 🔴 EVERY CYCLE BUT THE LAST IS RUN WITHOUT COMPARING ANYTHING, because the oracle records the LAST cycle's
-    // stages: a two-recycle run writes one s0..s13 and it is the second pass's. So the stages of the earlier
-    // cycles are held only by the one they produce - which is why `--recycles=2` is the arm that exercises the
-    // cycle projections and the second conditioning at all, and why cuda/rfd4p runs both.
-    // 🔴 ITS OWN BUFFERS, ZEROED BY THE ALLOCATOR, AND NOT ARM 1'S ZEROED AGAIN. The first cycle's answer is a
-    // property of the state being zero (RMSNorm(0) is 0 and the projections have no bias, so the cycle's input
-    // IS the init product), and arm 1 leaves its own s and z in those buffers - which is how this read relRMS
-    // 1.9e-1 once, a plausible structure with every stage wrong and nothing in the recycle code touched.
-    // 🔴 AND ZEROING THEM WITH `fill` IS NOT THE FIX, WHICH COST AN HOUR TO SEE: `fill` memsets on the HOST
-    // when the device looks idle, so it can land while the dispatches that wrote those buffers are still in
-    // flight - the GPU's writes then arrive AFTER the zeroing and the state is not zero at all. It showed as a
-    // chained trunk that was right seven runs in eight and 7.2e-5 in the eighth, from the same bytes: a
-    // difference between runs is a race, never a precision question. A fresh allocation cannot be raced.
     float* sc = allocT<float>((size_t)n * D_.D);
     s = sc;
-    if (z.h) z.h = allocT<half>(nn * D_.P); else z.f = allocT<float>(nn * D_.P);
-    for (int cycle = 0; cycle < D_.nRecycle; ++cycle) {
-      recycleIn(sInit, zInit, s, z);
-      // the conditioning of every cycle after the first is built from the `recycleRemaining` features
+    if (D_.P > 0) {
+      if (z.h) z.h = allocT<half>(nn * D_.P); else z.f = allocT<float>(nn * D_.P);
+    }
+    for (int cycle = 0; cycle < effCycles; ++cycle) {
+      if (D_.hasRecycle) {
+        recycleIn(sInit, zInit, s, z);
+      } else {
+        copy(s, sInit, (size_t)n * D_.D * 4);
+        if (D_.P > 0 && z.any()) {
+          if (z.h) copy(z.h, zInit.h, nn * D_.P * 2);
+          else copy(z.f, zInit.f, nn * D_.P * 4);
+        }
+      }
       const float* cc = c;
       if (cycle > 0) {
         if (!M.has("in/cond1")) die("a %d-recycle input with no in/cond1", D_.nRecycle);
         condC(M.f("in/cond1"), c1, n);
         cc = c1;
       }
-      const bool last = cycle + 1 == D_.nRecycle;
+      const bool last = cycle + 1 == effCycles;
       for (int i = 0; i < D_.layers; ++i) {
         tokenLayer(i, s, z, cc);
         if (last) check(("chained s" + std::to_string(i)).c_str(), "s" + std::to_string(i), s, (size_t)n * D_.D, chainedBound);
-        if (i < D_.layers - 1 && i % 2 == 0) {
+        if (D_.P > 0 && i < (int)D_.hasPairUpdate.size() && D_.hasPairUpdate[(size_t)i]) {
           pairUpdate(i, s, z);
           if (last) check(("chained z" + std::to_string(i)).c_str(), "z" + std::to_string(i), asFloat(z), nn * D_.P, chainedBound);
         }
       }
     }
     float* bbCa = allocT<float>((size_t)n * 3);
-    float* latents = allocT<float>((size_t)n * 32);
-    float* logits = allocT<float>((size_t)n * 147);
-    float* insertion = allocT<float>(nn);
+    float* latents = allocT<float>((size_t)n * D_.latent);
+    float* logits = (D_.hasSeqReadout && D_.types > 0) ? allocT<float>((size_t)n * D_.types) : nullptr;
+    float* insertion = D_.hasInsertion ? allocT<float>(nn) : nullptr;
     heads(s, bbCa, latents, logits, insertion);
     check("chained bb_ca", "bbCa", bbCa, (size_t)n * 3, chainedBound);
-    check("chained local_latents", "localLatents", latents, (size_t)n * 32, chainedBound);
-    check("chained logits", "logits", logits, (size_t)n * 147, chainedBound);
+    check("chained local_latents", "localLatents", latents, (size_t)n * D_.latent, chainedBound);
+    if (logits) check("chained logits", "logits", logits, (size_t)n * D_.types, chainedBound);
     // 🔴 REPORTED, NOT GATED, AND THE ARM BELOW IS WHAT GATES IT. Measured: fed the reference's own single
     // track this head reads 4.8e-7, and fed ours it reads 1.5e-6 - a dot product over 768 channels of a track
     // carrying 6.3e-7, with the cancellation a difference of large sums brings, so it amplifies its input about
     // 2.4x. Holding the end-to-end number to the per-stage bound would be asking this kernel to be more exact
     // than its input, and widening the bound for every stage to let it through would hide the stages that
     // SHOULD hold. So the amplification is stated and the head is gated where it answers for itself.
-    check("chained insertion", "insertion", insertion, nn, 0);
+    if (insertion) check("chained insertion", "insertion", insertion, nn, 0);
     check("chained s", "s", s, (size_t)n * D_.D, chainedBound);
-    check("chained z", "z", asFloat(z), nn * D_.P, chainedBound);
+    if (D_.P > 0) check("chained z", "z", asFloat(z), nn * D_.P, chainedBound);
     // ---- the autoencoder's decoder ------------------------------------------------------------------------
     // 🔴 FED THE ORACLE'S OWN LATENTS AND ALPHA CARBONS (`in/zLatent`, `in/caNm`), not the trunk's, for the same
     // reason every stage above is: the decoder is a separate network and its residual should be its own. The
@@ -1010,14 +1053,12 @@ int main(int argc, char** argv) {
         }
       }
 
-      float* full = allocT<float>((size_t)n * DD_.D);
       auto scattered = [&](const float* src, int width) {
         float* out = scratch<float>("gate.scatter", (size_t)n * width);
         fill(out, 0, (size_t)n * width * 4);
         scatterRows(src, out, attnIdx, na, width);
         return out;
       };
-      (void)full;
       check("decoder s_init", "d/sInit", scattered(sInitD, DD_.D), (size_t)n * DD_.D, decBound);
       // layer 0's two internals: its input is the exact s_init, so these are per-stage numbers too
       check("decoder ada0", "d/ada0", scattered(ada0, DD_.D), (size_t)n * DD_.D, decBound);
@@ -1032,6 +1073,20 @@ int main(int argc, char** argv) {
 
     // ---- the autoencoder's encoder ------------------------------------------------------------------------
     if (M.has("e/feats")) {
+      auto requireEncLen = [](const char* key, size_t expected) {
+        if (!M.has(key)) die("rfd4p encoder: missing required input tensor %s", key);
+        if (M.len(key) != expected)
+          die("rfd4p encoder: input tensor %s has %zu elements, expected %zu", key, M.len(key), expected);
+      };
+      requireEncLen("e/coorsNm", (size_t)n * 37 * 3);
+      requireEncLen("e/atomMask", (size_t)n * 37);
+      requireEncLen("e/chainIid", (size_t)n);
+      requireEncLen("e/bondCounts", (size_t)n * 370);
+      requireEncLen("e/element", (size_t)n * 37);
+      requireEncLen("e/charge", (size_t)n * 37);
+      requireEncLen("in/tokenType", (size_t)n);
+      requireEncLen("in/attnMask", (size_t)n);
+      requireEncLen("e/emit", (size_t)n);
       checkEncoderDims();
       const int na = attnCount;
       float* ef = allocT<float>((size_t)n * ED_.feat);
