@@ -45,7 +45,12 @@ std::vector<size_t> writePdb(const std::string& path, const std::vector<float>& 
     while (std::getline(tf, line)) {
       if (line.size() >= 66 && (!line.compare(0, 4, "ATOM") || !line.compare(0, 6, "HETATM"))) {
         const size_t spill = templateSpill(line);
-        size_t slot = (size_t)std::lround(std::stod(line.substr(30, 8 + spill)));
+        const long slotSigned = std::lround(std::stod(line.substr(30, 8 + spill)));
+        if (slotSigned < 0 || (size_t)slotSigned >= atomSlots) {
+          fclose(f);
+          die("template.pdb slot %ld out of range [0, %zu)", slotSigned, atomSlots);
+        }
+        const size_t slot = (size_t)slotSigned;
         order.push_back(slot);
         char coords[64];
         snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f%6.2f%6.2f", x[slot * 3], x[slot * 3 + 1], x[slot * 3 + 2], 1.0,

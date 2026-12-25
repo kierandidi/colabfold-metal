@@ -100,14 +100,27 @@ int foldInput(const Opts& given) {
   // tensors, which bundleWeightBytes counts, so the trunk's stage subtracts what was counted here)
   if (!foldFits("ef2", ef2Peak((double)allocated(), KEEP_TOWER ? 0. : (double)M.bundleWeightBytes("c"),
                                (double)T * T * C * 4, parcae))) return 1;
+  float *lmZ = nullptr, *sInputs = nullptr, *zi = nullptr, *z = nullptr, *xd = nullptr;
+  Denoiser dn{};
+  bool hasDenoiser = false;
+  struct Ef2FoldGuard {
+    float*& lmZ; float*& sInputs; float*& zi; float*& z; float*& xd;
+    Denoiser& dn; bool& hasDenoiser;
+    ~Ef2FoldGuard() {
+      EF2_PASS_MSA = nullptr;
+      if (hasDenoiser) { freeDenoiser(dn); hasDenoiser = false; }
+      mt::sync();
+      for (float** p : {&lmZ, &sInputs, &zi, &z, &xd}) if (*p) { release(*p); *p = nullptr; }
+      releaseScratch();
+    }
+  } ef2Guard{lmZ, sInputs, zi, z, xd, dn, hasDenoiser};
   // the language model
-  float* lmZ = allocT<float>((size_t)T * T * C);
+  lmZ = allocT<float>((size_t)T * T * C);
   double t0 = now();
   if (o.profile) profileStart();
   const int* ids = Ii("lm/ids");
   if (opts.lmMask > 0 && !e.rows) {
     fprintf(stderr, "--lm-mask-rate masks the language model's rows, and this input has none (no protein chain)\n");
-    release(lmZ);
     return 1;
   }
   if (opts.lmMask > 0) {      // (cuda/ef2's maskLmK: the same draw from the seed)
@@ -123,14 +136,14 @@ int foldInput(const Opts& given) {
   // (the tower's matrices are its mapped codes, no allocation, and its few float tensors stay)
   // the inputs embedder
   int A = (int)M.meta("meta/atoms"), Si = (int)M.meta("meta/singleInputs");
-  float* sInputs = allocT<float>((size_t)T * Si);
+  sInputs = allocT<float>((size_t)T * Si);
   t0 = now();
   inputsEmbedder(T, A, sInputs, Si);
   printf("inputs embedder %.1f ms\n", ms(t0));
   releaseScratch({"atom.", "embed."});
   mem("language model");
   // z_init and the trunk
-  float* zi = allocT<float>((size_t)T * T * C);
+  zi = allocT<float>((size_t)T * T * C);
   // the experimental models' language-model dropout (cuda/ef2's zInitLmDropout): biohub's fold() sets lm_dropout 0.3
   // on this tier too, and EsmFold2ExperimentalModel drops out lm_z ONCE before adding it to z_init - one mask a fold,
   // the same draw as CUDA's (stream "LZ", indexed by the element's place in the pair). The released models' recycle
@@ -153,7 +166,7 @@ int foldInput(const Opts& given) {
     printf("msa encoder %.1f ms (%d rows)\n", ms(m0), std::min((int)M.meta("meta/msa_depth"), depth));
   }
   if (!parcae) { release(lmZ); lmZ = nullptr; }
-  float* z = allocT<float>((size_t)T * T * C);
+  z = allocT<float>((size_t)T * T * C);
   t0 = now();
   if (o.profile) profileStart();
   int loops = o.passes > 0 ? o.passes : M.has("meta/loops") ? (int)M.meta("meta/loops") + 1 : 4;
@@ -164,7 +177,7 @@ int foldInput(const Opts& given) {
   if (o.profile) profileReport("trunk", 25);
   printf("trunk %.1f ms\n", ms(t0));
   mem("trunk");
-  release(zi);
+  release(zi); zi = nullptr;
   releaseScratch({"ftri.", "ftr.", "frec.", "eln.", "trunk.", "zi."});     // (eln.: the emitted norm, held through the sampler before)
   if (o.saveEmbeddings) {
     const std::string stem = outStem(o.out);
@@ -177,7 +190,6 @@ int foldInput(const Opts& given) {
       closeNpy(f, name);
     }
     if (o.embeddingsOnly) {
-      release(z); release(sInputs);
       printf("embeddings: %s_single_inputs.npy, %s_pair_embeddings.npy\n", stem.c_str(), stem.c_str());
       return 0;
     }
@@ -200,7 +212,8 @@ int foldInput(const Opts& given) {
     rename((path + ".tmp").c_str(), path.c_str());
   }
   t0 = now();
-  Denoiser dn = makeDenoiser(T, A, z, sInputs);
+  dn = makeDenoiser(T, A, z, sInputs);
+  hasDenoiser = true;
   mem("denoiser built");
   int stepsRun = 0;
   std::function<void(const float*, int, int)> onStep;
@@ -237,12 +250,13 @@ int foldInput(const Opts& given) {
   if (o.profile) profileReport("sampler", 30);
   mem("sampler");
   freeDenoiser(dn);
+  hasDenoiser = false;
   releaseScratch({"dc.", "dtr.", "tb.", "dn.", "atom.", "ada."});
   if (NSAMP > 1) printf("sampler %.1f ms (%d steps x %d samples)\n", ms(t0), stepsRun, NSAMP);
   else printf("sampler %.1f ms (%d steps)\n", ms(t0), stepsRun);
   if (!M.has("f/confidence/pae")) die("the weights carry no confidence head");
   t0 = now();
-  float* xd = uploadNew(coords.data(), (size_t)A * 3);
+  xd = uploadNew(coords.data(), (size_t)A * 3);
   if (o.profile) profileStart();
   // (the head takes the trunk's z and builds its pair in place: with several samples a host copy of z is taken before
   // sample 0's call, which then runs exactly as a one-sample fold's, and each later sample gets a fresh z from it)
@@ -292,9 +306,6 @@ int foldInput(const Opts& given) {
     npy("_pair_chains_iptm.npy", conf.pairChainsIptm, {nc, nc});
   }
   printf("-> %s\n", o.out.c_str());
-  mt::sync();
-  for (const void* p : {(const void*)z, (const void*)sInputs, (const void*)xd}) release(p);
-  releaseScratch();
   return 0;
 }
 
@@ -437,10 +448,12 @@ int foldMain(int argc, char** argv) {
       }
       if (badFlag) return 1;               // (the job fails; the server stays up)
       if (jobDefaults && !jobPasses) j.passes = RUN_DEFAULT_PASSES;
+      struct JobCleanup {
+        std::string d0; int w0;
+        ~JobCleanup() { M.unloadInput(); EF2_MSA_DRAW = d0; INPUTS_HALF_WINDOW = w0; }
+      } cleanup{draw0, window0};
       M.loadInput(input); loadChainNames(input);   // (the job's chain ids, which the output files name chains by: cpp/structure.h)
-      int code = foldInput(j);
-      M.unloadInput();
-      return code;
+      return foldInput(j);
     });
     exit(0);
   }

@@ -86,6 +86,10 @@ template <class T> constexpr DT dtOf() { return std::is_same<T, half>::value ? F
 // and each update's own scale and offset are folded into the weights that read it (foldNorm): the input and, during the
 // first (in-place) update, the pair itself
 static struct { const void* src[2] = {nullptr, nullptr}; half* xhat = nullptr; } shared;
+void resetPairtrackState() {
+  for (auto& e : emitted) e = {};
+  shared = {};
+}
 static const half* sharedNorm(const void* x) {
   return shared.xhat && x && (x == shared.src[0] || x == shared.src[1]) ? shared.xhat : nullptr;
 }

@@ -94,6 +94,7 @@ void triangle(float* pair, const Masks& m, int n, int C, const std::string& pre,
 const half* triGateWeight(const std::string& pre, int C);     // the projection and gate as gemmTriGate's one weight
 void gridAttention(float* pair, const Masks& m, int n, int C, const std::string& pre, bool tr, bool swap,
                    bool untransposed = false, const std::string& nextNorm = "");
+void resetPairtrackState();     // drop cross-job LayerNorm caches (--serve)
 // next1, next2: the pair's next norms, emitted by the second GEMM (pairtrack.mm's pairLn takes them); `scratchPrefix`
 // names its working buffers' family (tr., the pair's; chai-1's MSA transition takes msatr., the msa's)
 void transition(float* x, size_t rows, int C, const std::string& pre, const std::string& next1 = "",

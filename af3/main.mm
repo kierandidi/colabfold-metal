@@ -149,6 +149,15 @@ static const double AF3_MSA_BLOCK_BYTES = 11.0 * ((size_t)64 << 20) * 2;      //
 static const double OPENDDE_STRUCTURAL_FACTOR = 6;    // (OpenDDE: per byte of the structural f32 pair - foldInput)
 int foldInput(const std::string& dir, Options o) {
   double t0 = now();
+  resetPairtrackState();
+  struct InputGuard {
+    ~InputGuard() {
+      mt::sync();
+      resetPairtrackState();
+      releaseScratch();
+      M.unloadInput();
+    }
+  } inputGuard;
   M.loadInput(dir);
   setOutputInput(dir);
   int n = (int)M.meta("batch.tokens"), dense = metaI("batch.dense");
@@ -193,7 +202,7 @@ int foldInput(const std::string& dir, Options o) {
       // (and the residue pair, kept through the diffusion for the confidence head)
       peak = std::max(peak, (double)allocated() + (OPENDDE_STRUCTURAL_FACTOR * ns * ns + (double)n * n) * metaI("trunk.embedder.pairChannels") * 4);
     }
-    if (!foldFits("af3", peak)) { M.unloadInput(); return 1; }
+    if (!foldFits("af3", peak)) return 1;
   }
   ADA_RAW = flag("trunk.dialect.chaiAtomStack");
   // the seeds: --seeds, else the job's modelSeeds, else the one seed
@@ -211,6 +220,16 @@ int foldInput(const std::string& dir, Options o) {
   double f0 = now();
   float* tf = buildTargetFeat();
   Trunk t = makeTrunk(tf, o.msaCap);
+  Structural st{};
+  struct Af3FoldGuard {
+    Trunk& t; Structural& st;
+    ~Af3FoldGuard() {
+      DIFF_EXTRA_BIAS = nullptr;
+      freeDiffusion();
+      freeStructural(st);
+      freeTrunk(t);
+    }
+  } af3Guard{t, st};
   // 🔴 A TRUNK A SEED, WHERE THE TRUNK DEPENDS ON THE SEED (cuda/af3's seedGroups): AlphaFold 3 runs its whole model
   // once a seed, so each seed's trunk draws its own MSA rows every pass (msa_draw.h). Where nothing is drawn every
   // seed's trunk is the same trunk, and it runs once for all of them.
@@ -315,9 +334,19 @@ int foldInput(const std::string& dir, Options o) {
   trunkMs += ms(g0);
   // OpenDDE: the expander and refiner, then the diffusion and its confidence head on the structural tokens (the
   // structural batch swapped in for them, and back out for the files)
-  Structural st{};
+  st = Structural{};
   int nD = n;
-  if (structural) { st = expandStructural(t); M.swapPrefix("batch.", "sbatch."); nD = st.n; }
+  struct SwapPrefixGuard {
+    bool swapped = false;
+    void engage() {
+      if (!swapped) { M.swapPrefix("batch.", "sbatch."); swapped = true; }
+    }
+    void restore() {
+      if (swapped) { M.swapPrefix("batch.", "sbatch."); swapped = false; }
+    }
+    ~SwapPrefixGuard() { restore(); }
+  } prefixGuard;
+  if (structural) { st = expandStructural(t); prefixGuard.engage(); nD = st.n; }
   // the diffusion: every (seed, sample) through the denoiser together, up to ten a batch
   double d0 = now();
   DIFF_EXTRA_BIAS = structural ? st.bias : nullptr;
@@ -338,11 +367,11 @@ int foldInput(const std::string& dir, Options o) {
     for (size_t k = 0; k < cn; ++k) batch.push_back(sampleSeed(runs[c0 + k].first, runs[c0 + k].second));
     double s0 = now();
     if (profiling()) profileStart();
-    if (structural && c0 > 0) M.swapPrefix("batch.", "sbatch.");      // (the structural tokens again, for this batch)
+    if (structural) prefixGuard.engage();      // (the structural tokens again, for this batch)
     FrameWriter frames;
     if (!o.frames.empty() && c0 == 0 && gi == 0) frames.start(dir, o.frames, o.steps, structural ? M.hostI("structural.residueAtomGather") : nullptr);     // (the first batch's first sample)
     std::vector<float> xs = sample(o.steps, batch, mask, [&](const float* d, int step, int) { frames.offer(d, step); });
-    if (structural) M.swapPrefix("batch.", "sbatch.");                 // (back to the residues, for the files)
+    if (structural) prefixGuard.restore();     // (back to the residues, for the files)
     if (profiling()) profileReport("diffusion", 30);
     reportStages();
     diffMs += ms(s0);
@@ -418,8 +447,6 @@ int foldInput(const std::string& dir, Options o) {
     for (size_t k = 0; k < v.size() && k < 16; ++k) printf(" %s %.0f", v[k].first.c_str(), v[k].second / 1e6);
     printf("\n");
   }
-  releaseScratch();
-  M.unloadInput();
   return 0;
 }
 }  // namespace

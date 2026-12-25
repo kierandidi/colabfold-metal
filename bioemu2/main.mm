@@ -146,11 +146,23 @@ int foldInput(const Opts& given) {
   const int C = dimW("sequence_embedder/z_init_1/weight", 0);
   if (!o.oracle.empty()) return oracleArm(o, Si);
   const size_t P = (size_t)T * T;
-  float* sInputs = allocT<float>((size_t)T * Si);
+  float *sInputs = nullptr, *sInit = nullptr, *zInit = nullptr, *s = nullptr, *z = nullptr;
+  Denoiser d{};
+  bool hasDenoiser = false;
+  struct FoldGuard {
+    float*& sInputs; float*& sInit; float*& zInit; float*& s; float*& z;
+    Denoiser& d; bool& hasDenoiser;
+    ~FoldGuard() {
+      if (hasDenoiser) { freeDenoiser(d); hasDenoiser = false; }
+      for (float** p : {&sInputs, &sInit, &zInit, &s, &z}) if (*p) { release(*p); *p = nullptr; }
+      releaseScratch();
+    }
+  } foldGuard{sInputs, sInit, zInit, s, z, d, hasDenoiser};
+  sInputs = allocT<float>((size_t)T * Si);
   inputEmbedder(sInputs, Si, nullptr);
-  float* sInit = allocT<float>((size_t)T * Cs); float* zInit = allocT<float>(P * C);
+  sInit = allocT<float>((size_t)T * Cs); zInit = allocT<float>(P * C);
   trunkInit(sInputs, Si, sInit, zInit, nullptr);
-  float* s = allocT<float>((size_t)T * Cs); float* z = allocT<float>(P * C);
+  s = allocT<float>((size_t)T * Cs); z = allocT<float>(P * C);
   mt::sync();
   printf("inputs %.1f ms\n", ms(t0)); t0 = now();
   if (o.profile) profileStart();
@@ -161,7 +173,8 @@ int foldInput(const Opts& given) {
   memReport("trunk");
   printf("trunk %.1f ms (%d passes)\n", ms(t0), o.passes); t0 = now();
   if (o.profile) profileReport("trunk", 2000);
-  release(sInit); release(zInit);
+  release(sInit); sInit = nullptr;
+  release(zInit); zInit = nullptr;
   const int B = dimW("distogram_module/distogram/weight", 0);
   float* logits = scratch<float>("be2.dg.logits", P * B);
   distogram(z, logits);
@@ -172,7 +185,8 @@ int foldInput(const Opts& given) {
     writeWhole(o.frames + "/contacts-00-of-01.u8", bytes.data(), bytes.size());
   }
   releaseScratch();      // (the trunk's buffers are the denoiser's room)
-  Denoiser d = staticContext(s, z, sInputs, Si, nullptr);
+  d = staticContext(s, z, sInputs, Si, nullptr);
+  hasDenoiser = true;
   mt::sync();
   printf("static context %.1f ms\n", ms(t0));
   if (o.samples > 0) {
@@ -231,9 +245,6 @@ int foldInput(const Opts& given) {
     writeConfidences(o.dir, o.out, T, contacts);
     printf("-> %s%s\n", o.out.c_str(), out.size() > 1 ? (" (+" + std::to_string(out.size() - 1) + " more samples)").c_str() : "");
   }
-  freeDenoiser(d);
-  for (float* p : {sInputs, s, z}) release(p);
-  releaseScratch();
   return 0;
 }
 
@@ -335,11 +346,9 @@ int foldMain(int argc, char** argv) {
         if (!flagInto(f, j)) { fprintf(stderr, "Error: a BioEmu2 job's flag %s is not one this port reads\n", f.c_str()); return 1; }
       if (samplerRefused(j)) return 1;
       if (j.steps < 2) { fprintf(stderr, "Error: BioEmu2 samples with at least 2 steps, got %d\n", j.steps); return 1; }
+      struct InputCleanup { ~InputCleanup() { mt::sync(); M.unloadInput(); } } inputCleanup;
       M.loadInput(input);
-      const int code = foldInput(j);
-      mt::sync();
-      M.unloadInput();
-      return code;
+      return foldInput(j);
     });
     return 0;
   }

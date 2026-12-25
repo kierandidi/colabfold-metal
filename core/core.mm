@@ -36,6 +36,16 @@ FILE* openOut(const std::string& path, const char* mode) {
   return f;
 }
 void die(const char* fmt, ...) {
+  char buf[1024];
+  va_list ap; va_start(ap, fmt);
+  vsnprintf(buf, sizeof buf, fmt, ap);
+  va_end(ap);
+  fprintf(stderr, "localfold-metal: %s\n", buf);
+  fflush(stdout); fflush(stderr);
+  if (!SERVE_DONE_PATH.empty()) throw JobFailure(buf);
+  _exit(1);
+}
+void dieFatal(const char* fmt, ...) {
   va_list ap; va_start(ap, fmt);
   fprintf(stderr, "localfold-metal: ");
   vfprintf(stderr, fmt, ap);
@@ -131,10 +141,10 @@ struct Device {
   Device() {
     @autoreleasepool {
       NSArray<id<MTLDevice>>* devices = MTLCopyAllDevices();
-      if (devices.count == 0) die("no Metal device");
+      if (devices.count == 0) dieFatal("no Metal device");
       dev = devices[0];
       if (![dev supportsFamily:MTLGPUFamilyMetal3] || ![dev supportsFamily:MTLGPUFamilyApple7])
-        die("this GPU (%s) is not an Apple-silicon GPU with Metal 3; LocalFold needs an M1 or later", dev.name.UTF8String);
+        dieFatal("this GPU (%s) is not an Apple-silicon GPU with Metal 3; LocalFold needs an M1 or later", dev.name.UTF8String);
       queue = [dev newCommandQueueWithMaxCommandBufferCount:64];
       if (@available(macOS 26.0, *)) tensorOps = [dev supportsFamily:APPLE10];
     }
@@ -150,6 +160,10 @@ struct Device {
   }
   void* alloc(size_t bytes) {
     std::lock_guard<std::recursive_mutex> l(mu);
+    struct AllocNameReset {
+      const char*& ref;
+      ~AllocNameReset() { ref = nullptr; }
+    } nameReset{allocName};
     size_t n = std::max<size_t>((bytes + 255) & ~(size_t)255, 256);
     // released buffers the work in flight may still read are kept until it is done; past a bound, wait for it rather
     // than hold both (a 522-token trunk pass held 0.9 GB of them beside its own 1.9)
@@ -259,7 +273,7 @@ struct Device {
     stats.syncMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     bury();
     std::lock_guard<std::mutex> g(errorMu);
-    if (!gpuError.empty()) die("the GPU failed: %s", gpuError.c_str());
+    if (!gpuError.empty()) dieFatal("the GPU failed: %s", gpuError.c_str());
   }
 
   // ---- kernels
@@ -268,22 +282,22 @@ struct Device {
     o.languageVersion = MTLLanguageVersion3_0;
     if (tensor) {
       if (@available(macOS 26.0, *)) o.languageVersion = LANGUAGE4;
-      else die("compiling %s: the tensor GEMM needs macOS 26", what.c_str());
+      else dieFatal("compiling %s: the tensor GEMM needs macOS 26", what.c_str());
     }
     o.fastMathEnabled = NO;
     NSError* e = nil;
     auto t0 = std::chrono::steady_clock::now();
     id<MTLLibrary> l = [dev newLibraryWithSource:[NSString stringWithUTF8String:source.c_str()] options:o error:&e];
     stats.compileMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if (!l) die("compiling %s:\n%s", what.c_str(), e ? e.localizedDescription.UTF8String : "?");
+    if (!l) dieFatal("compiling %s:\n%s", what.c_str(), e ? e.localizedDescription.UTF8String : "?");
     return l;
   }
   id<MTLComputePipelineState> pipelineOf(id<MTLLibrary> l, const std::string& name) {
     id<MTLFunction> f = [l newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]];
-    if (!f) die("no kernel %s", name.c_str());
+    if (!f) dieFatal("no kernel %s", name.c_str());
     NSError* e = nil;
     id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:f error:&e];
-    if (!p) die("%s: %s", name.c_str(), e ? e.localizedDescription.UTF8String : "?");
+    if (!p) dieFatal("%s: %s", name.c_str(), e ? e.localizedDescription.UTF8String : "?");
     return p;
   }
   id<MTLLibrary> portLib() {
@@ -456,7 +470,7 @@ void* scratchBytes(const std::string& name, size_t bytes) {
   if (sh != d.sharedName.end()) {
     Device::Slot& slot = d.slots[sh->second.first];
     if (slot.bytes < bytes) {     // grown: every holder's pointer is the new buffer's
-      d.release(slot.p);
+      void* old = slot.p; slot.p = nullptr; slot.bytes = 0; d.release(old);
       d.allocName = name.c_str();
       slot.p = d.alloc(bytes);
       d.allocName = nullptr;
@@ -468,8 +482,9 @@ void* scratchBytes(const std::string& name, size_t bytes) {
   auto it = d.scratch.find(name);
   if (it != d.scratch.end()) {
     if (it->second.second >= bytes) return it->second.first;
-    d.release(it->second.first);
+    void* old = it->second.first;
     d.scratch.erase(it);
+    d.release(old);
   }
   if (!fam.empty() && bytes >= d.sharedMin) {
     // the slot: one no buffer of this family or a nested one holds - the smallest that fits, else the largest (grown)
@@ -491,7 +506,7 @@ void* scratchBytes(const std::string& name, size_t bytes) {
     }
     Device::Slot& slot = d.slots[pick];
     if (slot.bytes < bytes) {
-      if (slot.p) d.release(slot.p);
+      if (slot.p) { void* old = slot.p; slot.p = nullptr; slot.bytes = 0; d.release(old); }
       d.allocName = name.c_str();
       slot.p = d.alloc(bytes);
       d.allocName = nullptr;
