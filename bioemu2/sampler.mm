@@ -148,6 +148,29 @@ std::vector<std::vector<std::vector<float>>> propagate(const Denoiser& d, const 
   return frames;
 }
 
+std::vector<std::vector<std::vector<float>>> propagateSteered(const Denoiser& d, const SamplerSettings& s,
+                                                              const std::string& sampler, const std::string& potentials,
+                                                              uint64_t seed, int n, int chain, const std::vector<float>& x0,
+                                                              int resamplingGroupSize) {
+  const int N = d.N;
+  const std::vector<float> mask = atomMask(N);
+  std::vector<std::vector<float>> prev(n, x0);
+  std::vector<std::vector<std::vector<float>>> frames(n);
+  for (int k = 0; k < chain; ++k) {
+    std::vector<std::vector<float>> comps = prev;
+    for (auto& c : comps) centreMasked(c, mask);
+    std::vector<std::vector<float>> end =
+        steeredFold(d, s, sampler, potentials, seed * 7919ull + (uint64_t)k, n, resamplingGroupSize, &comps, false);
+    for (int p = 0; p < n; ++p) {
+      rigidAlign(end[p], prev[p], mask, N);
+      for (int a = 0; a < N; ++a) if (!mask[a]) end[p][a * 3] = end[p][a * 3 + 1] = end[p][a * 3 + 2] = 0.f;
+      frames[p].push_back(end[p]);
+      prev[p] = std::move(end[p]);
+    }
+  }
+  return frames;
+}
+
 // the records of pdb.template (the featuriser's: an atom's index as x * 1000 + y) with these coordinates
 void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x) {
   std::ifstream in(templatePath);
