@@ -170,7 +170,7 @@ void Model::swapPrefix(const std::string& to, const std::string& from) {
       else std::swap(a->second, b->second);
     }
   };
-  swapIn(t, swapMovedT); swapIn(metaV, swapMovedM);
+  swapIn(t, swapMovedT); swapIn(metaV, swapMovedM); swapIn(metaRaw, swapMovedMRaw);
 }
 void Model::dropFloatCopies(const std::string& prefix) {
   for (auto& [name, x] : t)
@@ -492,8 +492,18 @@ void Model::loadBundleWalk(const std::string& dir, const std::vector<std::string
     return targets.back();
   };
   for (const std::string& line : lines) {
-    std::istringstream in(line); char kind; std::string name; in >> kind >> name;
-    if (kind == 'm') { double v; in >> v; metaV[name] = v; continue; }
+    std::istringstream in(line); char kind = 0; std::string name;
+    const int hdr = parseRecordHeader(in, kind, name);
+    if (hdr == 0) continue;
+    if (hdr < 0) die("the weight walk: malformed line '%s'", line.c_str());
+    if (kind == 'm') {
+      std::string raw; double v = 0.0;
+      if (!parseMetaValueFromStream(in, raw, v))
+        die("the weight walk: malformed metadata line for %s", name.c_str());
+      metaV[name] = v;
+      metaRaw[name] = raw;
+      continue;
+    }
     if (kind == 'b') {
       std::string from; size_t first, n; in >> from >> first >> n;
       auto it = src.find(from);
@@ -614,10 +624,34 @@ void Model::loadInput(const std::string& dir) {
   if (!idx) die("no %s/model.idx", dir.c_str());
   int fd = open((dir + "/model.bin").c_str(), O_RDONLY);
   if (fd < 0) die("no %s/model.bin", dir.c_str());
-  struct stat st; fstat(fd, &st);
+  struct LoadRollback {
+    Model& self;
+    int fd;
+    char* buf = nullptr;
+    size_t prevNames;
+    std::vector<std::string> addedTensors;
+    std::set<std::string> touchedMeta;
+    std::vector<std::string> addedMeta;
+    std::vector<std::pair<std::string, double>> savedMetaV;
+    std::vector<std::pair<std::string, std::string>> savedMetaRaw;
+    bool committed = false;
+    void closeFd() { if (fd >= 0) { close(fd); fd = -1; } }
+    ~LoadRollback() {
+      closeFd();
+      if (committed) return;
+      for (const auto& name : addedTensors) self.t.erase(name);
+      for (const auto& name : addedMeta) { self.metaV.erase(name); self.metaRaw.erase(name); }
+      for (const auto& kv : savedMetaV) self.metaV[kv.first] = kv.second;
+      for (const auto& kv : savedMetaRaw) self.metaRaw[kv.first] = kv.second;
+      self.inputNames.resize(prevNames);
+      if (buf) release(buf);
+    }
+  } guard{*this, fd, nullptr, inputNames.size(), {}, {}, {}, {}, {}, false};
+  struct stat st;
+  if (fstat(fd, &st) != 0 || st.st_size < 0) die("cannot stat %s/model.bin", dir.c_str());
   size_t bytes = (size_t)st.st_size;
   char* buf = (char*)alloc(std::max<size_t>(bytes, 16));
-  inputBuffers.push_back(buf);
+  guard.buf = buf;
   sync();                                   // (the buffer is written on the host)
   char* h = (char*)host(buf);
   // 🔴 AT MOST 1 GiB A CALL, BECAUSE macOS REFUSES A LARGER ONE. `read`/`pread` with a count above INT_MAX
@@ -637,20 +671,44 @@ void Model::loadInput(const std::string& dir) {
                    errno, strerror(errno));
     got += (size_t)r;
   }
-  close(fd);
+  guard.closeFd();
   std::string line;
   while (std::getline(idx, line)) {
-    std::istringstream ls(line); char kind; std::string name; ls >> kind >> name;
-    if (kind == 'm') { double v; ls >> v; metaV[name] = v; inputNames.push_back(name); continue; }
-    size_t off, n; ls >> off >> n;
-    if ((off + n) * 4 > bytes) die("%s/model.bin is shorter than its index", dir.c_str());
+    std::istringstream ls(line); char kind = 0; std::string name;
+    const int hdr = parseRecordHeader(ls, kind, name);
+    if (hdr == 0) continue;
+    if (hdr < 0) die("%s/model.idx: malformed line '%s'", dir.c_str(), line.c_str());
+    if (kind == 'm') {
+      std::string raw; double v = 0.0;
+      if (!parseMetaValueFromStream(ls, raw, v))
+        die("%s/model.idx: invalid metadata line for %s", dir.c_str(), name.c_str());
+      if (guard.touchedMeta.insert(name).second) {
+        if (auto it = metaV.find(name); it != metaV.end()) guard.savedMetaV.push_back(*it);
+        else guard.addedMeta.push_back(name);
+        if (auto it = metaRaw.find(name); it != metaRaw.end()) guard.savedMetaRaw.push_back(*it);
+      }
+      metaV[name] = v;
+      metaRaw[name] = raw;
+      inputNames.push_back(name);
+      continue;
+    }
+    if (kind != 'f' && kind != 'i')
+      die("%s/model.idx: unknown record kind '%c' for %s", dir.c_str(), kind, name.c_str());
+    size_t off = 0, n = 0;
+    std::string extra;
+    if (!(ls >> off >> n) || (ls >> extra))
+      die("%s/model.idx: malformed tensor line for %s", dir.c_str(), name.c_str());
+    if (!checkedWordRange(off, n, bytes)) die("%s/model.bin is shorter than its index", dir.c_str());
     Tensor x; x.n = n; x.shape = {(int64_t)n}; x.segment = 0;
     if (kind == 'i') x.i32 = (int*)(buf + off * 4);
     else x.f32 = (float*)(buf + off * 4);
     if (t.count(name)) die("%s is in two places", name.c_str());
     t[name] = x;
+    guard.addedTensors.push_back(name);
     inputNames.push_back(name);
   }
+  inputBuffers.push_back(buf);
+  guard.committed = true;
 }
 void Model::unloadInput() {
   for (auto& n : inputNames) {
@@ -660,6 +718,7 @@ void Model::unloadInput() {
       t.erase(it);
     }
     metaV.erase(n);
+    metaRaw.erase(n);
   }
   inputNames.clear();
   for (void* b : inputBuffers) release(b);
