@@ -509,8 +509,9 @@ kernel void af2_template_pair(constant TmplPairArgs& a [[buffer(0)]], uint3 tg [
   threadgroup float feat[44];
   threadgroup int aij[2];
   if (tid == 0) {
+    float mc = (!a.asym || a.asym[i] == a.asym[j]) ? 1.f : 0.f;
     int pi = a.aatype[i] == 7 ? 1 : 3, pj = a.aatype[j] == 7 ? 1 : 3;
-    float pb2d = a.mask[i * 37 + pi] * a.mask[j * 37 + pj];
+    float pb2d = a.mask[i * 37 + pi] * a.mask[j * 37 + pj] * mc;
     float d2 = 0;
     for (int k = 0; k < 3; ++k) { float d = a.pos[(i * 37 + pi) * 3 + k] - a.pos[(j * 37 + pj) * 3 + k]; d2 += d * d; }
     for (int b = 0; b < 39; ++b) {
@@ -522,7 +523,7 @@ kernel void af2_template_pair(constant TmplPairArgs& a [[buffer(0)]], uint3 tg [
     af2_frame(a.pos, a.mask, i, Ri, ti, mi); af2_frame(a.pos, a.mask, j, Rj, tj, mj);
     float d[3] = {tj[0] - ti[0], tj[1] - ti[1], tj[2] - ti[2]}, v[3];
     for (int k = 0; k < 3; ++k) v[k] = Ri[k] * d[0] + Ri[3 + k] * d[1] + Ri[6 + k] * d[2];
-    float nv = rsqrt(max(v[0] * v[0] + v[1] * v[1] + v[2] * v[2], 1e-12f)), bb = sqrt(mi * mj);
+    float nv = rsqrt(max(v[0] * v[0] + v[1] * v[1] + v[2] * v[2], 1e-12f)), bb = sqrt(mi * mj) * mc;
     for (int k = 0; k < 3; ++k) feat[40 + k] = v[k] * nv * bb;
     feat[43] = bb;
     aij[0] = clamp(a.aatype[i], 0, 21); aij[1] = clamp(a.aatype[j], 0, 21);

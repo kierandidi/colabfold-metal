@@ -5,6 +5,7 @@
 //   [--raw-confidences] [--use-dropout [--seed=N]] [--relax]
 //   cf-af2 --relax-pdb=<in.pdb> --out=<out.pdb>    (AlphaFold 2's amber relax alone, on any predicted PDB: relax.mm)
 #include "af2.h"
+#include "score_policy.h"
 #include "af2_weights.h"
 #include "host.h"
 #include "weights_dir.h"   // --weights=, and its old names rewritten
@@ -31,7 +32,8 @@ static inline char pdbChain(int k) {
   for (const auto& n : names) own &= n.size() == 1;
   if (own && k >= 0 && k < (int)names.size()) return names[k][0];
   static const char CHAINS[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-  return CHAINS[k % 62];
+  const int idx = ((k % 62) + 62) % 62;
+  return CHAINS[idx];
 }
 
 extern const char* PORT_SOURCE;
@@ -98,22 +100,25 @@ std::vector<float> plddtOf(const float* logits, int L) {
   }
   return out;
 }
-double tmScore(const float* tm, int L, const std::vector<int>& asym, bool interface) {
-  double best = 0;
-  for (int i = 0; i < L; ++i) {
-    double sum = 0, n = 0;
-    for (int j = 0; j < L; ++j) { if (interface && asym[i] == asym[j]) continue; sum += tm[(size_t)i * L + j]; n += 1; }
-    if (n > 0) best = std::max(best, sum / (n + 1e-8));
-  }
-  return best;
+double meanPlddtOf(const std::vector<float>& plddt, const std::vector<float>& seqMask) {
+  return af2_policy::meanPlddtOf(plddt, seqMask);
+}
+double tmScore(const float* tm, int L, const std::vector<int>& asym, const std::vector<float>& seqMask, bool interface) {
+  return af2_policy::tmScore(tm, L, asym, seqMask, interface);
+}
+
+static int firstLiveAsymOf(const std::vector<int>& asym, const std::vector<float>& seqMask) {
+  return af2_policy::firstLiveAsymOf(asym, seqMask);
 }
 
 std::string pdbText(const std::vector<float>& pos, const std::vector<float>& plddt, int L, const std::vector<int>& aatype,
-                    const std::vector<int>& asym, const std::vector<int>& ri, const float* mask37, const double* R = nullptr,
+                    const std::vector<int>& asym, const std::vector<int>& ri, const float* mask37,
+                    const std::vector<float>& seqMask, const double* R = nullptr,
                     const double* centre = nullptr, const double* ref = nullptr) {
-  int firstAsym = *std::min_element(asym.begin(), asym.end());
+  int firstAsym = firstLiveAsymOf(asym, seqMask);
   std::string out; char line[128]; int serial = 1;
   for (int i = 0; i < L; ++i) {
+    if (i < (int)seqMask.size() && seqMask[i] <= 0.f) continue;
     int aa = std::min(std::max(aatype[i], 0), 20);
     char chain = pdbChain(asym[i] - firstAsym);
     for (int a = 0; a < 37; ++a) {
@@ -210,10 +215,21 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
   if (SAVE_DISTOGRAM && !distogram) { fprintf(stderr, "--save-distogram: this checkpoint has no distogram head\n"); return 1; }
   std::vector<int> aatype(M.hostI("aatype"), M.hostI("aatype") + L), ri(M.hostI("residue_index"), M.hostI("residue_index") + L),
                    asym(M.hostI("asym_id"), M.hostI("asym_id") + L);
+  std::vector<int> outRi = M.has("output_residue_index")
+                               ? std::vector<int>(M.hostI("output_residue_index"), M.hostI("output_residue_index") + L)
+                               : ri;
   std::vector<float> seqMask(M.hostF("seq_mask"), M.hostF("seq_mask") + L);
   const float* mask37 = M.hostF("c/atom37_mask");
-  bool chains = false; for (int i = 1; i < L; ++i) chains |= asym[i] != asym[0];
-  float d0 = 1.24f * std::cbrt((float)std::max(L, 19) - 15.f) - 1.8f;
+  double seqSum = 0;
+  int firstLiveAsym = 0; bool haveLive = false, chains = false;
+  for (int i = 0; i < L; ++i) {
+    if (seqMask[i] <= 0.f) continue;
+    seqSum += seqMask[i];
+    if (!haveLive) { firstLiveAsym = asym[i]; haveLive = true; }
+    else chains |= asym[i] != firstLiveAsym;
+  }
+  int numRes = std::max(1, (int)std::lround(seqSum));
+  float d0 = 1.24f * std::cbrt((float)std::max(numRes, 19) - 15.f) - 1.8f;
   StructureOut so{};
   float* plddtLogits = allocT<float>((size_t)L * 50);
   float* paeD = allocT<float>(pairs); float* tmD = allocT<float>(pairs);
@@ -320,8 +336,8 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
     std::vector<float> pos = download(so.pos37, (size_t)L * 37 * 3);
     std::vector<float> plddt = plddtOf(download(plddtLogits, (size_t)L * 50).data(), L);
     std::vector<float> tm = download(tmD, pairs);
-    double mean = 0; for (float v : plddt) mean += v / L;
-    double ptm = tmScore(tm.data(), L, asym, false), iptm = chains ? tmScore(tm.data(), L, asym, true) : -1;
+    double mean = meanPlddtOf(plddt, seqMask);
+    double ptm = tmScore(tm.data(), L, asym, seqMask, false), iptm = chains ? tmScore(tm.data(), L, asym, seqMask, true) : -1;
     char said[200];
     int n = snprintf(said, sizeof said, "  pass %d/%d: mean pLDDT %.2f  pTM %.4f", pass + 1, passes, mean, ptm);
     if (iptm >= 0) n += snprintf(said + n, sizeof said - n, "  ipTM %.4f", iptm);
@@ -333,14 +349,18 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
       std::string base = FRAMES_DIR + "/", id = tag;
       std::vector<double> pts; double c[3] = {};
       for (int i = 0; i < L; ++i) {
+        if (seqMask[i] <= 0.f) continue;
         int aa = std::min(std::max(aatype[i], 0), 20);
         for (int q = 0; q < 37; ++q) if (mask37[aa * 37 + q] != 0) for (int d = 0; d < 3; ++d) pts.push_back(pos[((size_t)i * 37 + q) * 3 + d]);
       }
       size_t na = pts.size() / 3;
-      for (size_t k = 0; k < na; ++k) for (int d = 0; d < 3; ++d) c[d] += pts[k * 3 + d] / na;
-      for (size_t k = 0; k < na; ++k) for (int d = 0; d < 3; ++d) pts[k * 3 + d] -= c[d];
+      if (na > 0) {
+        for (size_t k = 0; k < na; ++k) for (int d = 0; d < 3; ++d) c[d] += pts[k * 3 + d] / na;
+        for (size_t k = 0; k < na; ++k) for (int d = 0; d < 3; ++d) pts[k * 3 + d] -= c[d];
+      }
       if (passRef.empty()) { passRef = pts; for (int d = 0; d < 3; ++d) passCentre[d] = c[d]; }
-      double R[9]; bestRotation(pts, passRef, R);
+      double R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+      if (na > 0 && passRef.size() == pts.size()) bestRotation(pts, passRef, R);
       std::vector<float> pae = download(paeD, pairs);
       std::vector<unsigned char> pae8(pairs);
       for (size_t k = 0; k < pairs; ++k) pae8[k] = (unsigned char)std::min(255.f, std::max(0.f, std::round(pae[k] / 0.125f)));
@@ -361,7 +381,7 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
       for (int i = 0; i < L; ++i) { char v[16]; snprintf(v, sizeof v, "%s%.2f", i ? ", " : "", plddt[i]); js += v; }
       js += "]}\n";
       writeWhole(base + "pass-" + id + ".json", js.data(), js.size());
-      std::string text = pdbText(pos, plddt, L, aatype, asym, ri, mask37, R, c, passCentre);
+      std::string text = pdbText(pos, plddt, L, aatype, asym, outRi, mask37, seqMask, R, c, passCentre);
       writeWhole(base + "pass-" + id + ".pdb", text.data(), text.size());     // (last: a reader keys on it)
     }
     lastPos = pos;
@@ -377,20 +397,20 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
   // the final pass's results
   std::vector<float> plddt = plddtOf(download(plddtLogits, (size_t)L * 50).data(), L);
   std::vector<float> pae = download(paeD, pairs), tm = download(tmD, pairs);
-  float ptm = (float)tmScore(tm.data(), L, asym, false), iptm = chains ? (float)tmScore(tm.data(), L, asym, true) : NAN;
-  double mean = 0; for (float v : plddt) mean += v; mean /= L;
+  float ptm = (float)tmScore(tm.data(), L, asym, seqMask, false), iptm = chains ? (float)tmScore(tm.data(), L, asym, seqMask, true) : NAN;
+  double mean = meanPlddtOf(plddt, seqMask);
   std::vector<float> pos = download(so.pos37, (size_t)L * 37 * 3);
-  std::string text = pdbText(pos, plddt, L, aatype, asym, ri, mask37);
+  std::string text = pdbText(pos, plddt, L, aatype, asym, outRi, mask37, seqMask);
   writeWhole(out, text.data(), text.size());
   // the chain-level scores as AlphaFold 3 defines them (ptm.h), as cuda/af2 writes them: its INTERFACE term (d0 from
   // the pair's own chains), every AF2 token a residue and so an anchor. One chain's interface d0 is every token's, so
   // its chain pTM is the pTM; a complex takes the term on the host off the last pass's logits (unified memory), as
   // ef2/ does - re-projected, for --raw-confidences' reason below
-  const ptm::Layout chainLayout = ptm::layout(asym.data(), nullptr, L);
+  const ptm::Layout chainLayout = ptm::layout(asym.data(), seqMask.data(), L);
   const int nc = chainLayout.nc();
   ptm::Chains chainScores;
   if (nc == 1) chainScores = {{(double)ptm}, {(double)ptm}, {(double)NAN}};
-  else {
+  else if (nc > 1) {
     float* pl = scratch<float>("head.paeChains", pairs * 64);
     linearB(t.pair, "predicted_aligned_error_head/logits", -1, pl, pairs, 128, 64);
     const std::vector<float> lg = download(pl, pairs * 64);
@@ -429,7 +449,7 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
   // the weights carry the distogram head, the token layout; the summary
   {
     std::string stem = out.size() > 4 && out.substr(out.size() - 4) == ".pdb" ? out.substr(0, out.size() - 4) : out;
-    int firstAsym = *std::min_element(asym.begin(), asym.end());
+    int firstAsym = firstLiveAsymOf(asym, seqMask);
     auto chainId = [&](int i) { return pdbChain(asym[i] - firstAsym); };
     std::vector<float> contact;
     if (distogram) {
@@ -451,6 +471,7 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
     std::string j = "{\"atom_chain_ids\": [", values;
     bool firstAtom = true;
     for (int i = 0; i < L; ++i) {
+      if (seqMask[i] <= 0.f) continue;
       int aa = std::min(std::max(aatype[i], 0), 20);
       for (int a = 0; a < 37; ++a) {
         if (mask37[aa * 37 + a] == 0) continue;
@@ -466,7 +487,7 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
     j += ",\n \"token_chain_ids\": [";
     for (int i = 0; i < L; ++i) { j += i ? ", \"" : "\""; j += chainId(i); j += "\""; }
     j += "],\n \"token_res_ids\": [";
-    for (int i = 0; i < L; ++i) { j += i ? ", " : ""; j += std::to_string(ri[i] + 1); }
+    for (int i = 0; i < L; ++i) { j += i ? ", " : ""; j += std::to_string(outRi[i] + 1); }
     j += "]}\n";
     writeWhole(stem + "_confidences.json", j.data(), j.size());
     // the summary, in cuda/af2's layout: chain_ptm, chain_iptm (a complex), chain_pair_iptm, chain_pair_pae_min and
@@ -488,13 +509,15 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
     };
     std::vector<double> paeMin((size_t)nc * nc, INFINITY), chainPlddt(nc, 0), count(nc, 0);
     for (int i = 0; i < L; ++i) {
-      chainPlddt[chainLayout.of[i]] += plddt[i]; count[chainLayout.of[i]] += 1;
+      if (seqMask[i] <= 0.f || chainLayout.of[i] < 0) continue;
+      chainPlddt[chainLayout.of[i]] += plddt[i] * seqMask[i]; count[chainLayout.of[i]] += seqMask[i];
       for (int j = 0; j < L; ++j) {
+        if (seqMask[j] <= 0.f || chainLayout.of[j] < 0) continue;
         double& m = paeMin[(size_t)chainLayout.of[i] * nc + chainLayout.of[j]];
         m = std::min(m, (double)pae[(size_t)i * L + j]);
       }
     }
-    for (int a = 0; a < nc; ++a) chainPlddt[a] /= count[a];
+    for (int a = 0; a < nc; ++a) chainPlddt[a] = count[a] > 0 ? chainPlddt[a] / count[a] : NAN;
     std::string sj = "{" + list("chain_ptm", chainScores.ptm) + (nc > 1 ? list("chain_iptm", chainScores.iptm) : "")
                      + square("chain_pair_iptm", chainScores.pair) + square("chain_pair_pae_min", paeMin)
                      + list("chain_plddt", chainPlddt);
