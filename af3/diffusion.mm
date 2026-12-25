@@ -592,17 +592,20 @@ bool samplerFlag(const char* f, SamplerOptions& o, bool* bad) {
   if (value("--update=", "euler", "exponential", o.exponential)) { o.multistep = false; o.given = true; return true; }
   if (!strcmp(f, "--no-churn")) { o.churn = false; o.given = true; return true; }
   if (!strncmp(f, "--step-scale=", 13)) {
-    o.stepScale = atof(f + 13);
-    if (o.stepScale <= 0) { fprintf(stderr, "--step-scale takes a positive number, not %s\n", f + 13); refuse(); }
+    if (!parseStrictDouble("--step-scale", f + 13, 0.0, false, o.stepScale)) refuse();
     o.given = true; return true;
   }
   if (!strncmp(f, "--motif=", 8)) { o.motifFile = f + 8; return true; }
-  if (!strncmp(f, "--motif-until=", 14)) { o.motifUntil = atof(f + 14); return true; }
-  if (!strncmp(f, "--multistep-below=", 18)) { o.multistepBelow = atof(f + 18); o.given = true; return true; }
+  if (!strncmp(f, "--motif-until=", 14)) {
+    if (!parseStrictDouble("--motif-until", f + 14, 0.0, true, o.motifUntil)) refuse();
+    return true;
+  }
+  if (!strncmp(f, "--multistep-below=", 18)) {
+    if (!parseStrictDouble("--multistep-below", f + 18, 0.0, true, o.multistepBelow)) refuse();
+    o.given = true; return true;
+  }
   if (!strncmp(f, "--schedule-split=", 17)) {
-    if (sscanf(f + 17, "%lf:%d", &o.splitAt, &o.splitAbove) != 2 || o.splitAt <= 0 || o.splitAbove < 1) {
-      fprintf(stderr, "--schedule-split=<A>:<steps above>, not %s\n", f + 17); refuse();
-    }
+    if (!parseScheduleSplit(f + 17, o.splitAt, o.splitAbove)) refuse();
     o.geometric = true; o.given = true; return true;
   }
   return false;

@@ -527,6 +527,7 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "host.h"
 
 extern const char* PORT_SOURCE;
 
@@ -609,7 +610,7 @@ int main(int argc, char** argv) {
     else if (!strncmp(a, "--job=", 6)) job = a + 6;
     else if (!strncmp(a, "--work-dir=", 11)) workDir = a + 11;
     else if (!strncmp(a, "--seed=", 7)) seed = a + 7;
-    else if (!strncmp(a, "--designs=", 10)) designs = atoi(a + 10);
+    else if (!strncmp(a, "--designs=", 10)) { if (!mt::parseStrictInt("--designs", a + 10, 1, 100000, designs)) return 1; }
     else if (!strncmp(a, "--metrics=", 10)) metricsPath = a + 10;
     else if (!strncmp(a, "--dump-sample=", 14)) dumpSample = a + 14;
     // 🔴 `--refold[=af3|af2]`: UPSTREAM'S REFOLDING ORACLE, which needs no change to the oracle ports at all -
@@ -620,8 +621,8 @@ int main(int argc, char** argv) {
     else if (!strcmp(a, "--refold")) refold = "af3";
     else if (!strncmp(a, "--refold=", 9)) refold = a + 9;
     // cuda/rfd4p's own flags, so a command that drives one port drives the other
-    else if (!strncmp(a, "--recycles=", 11)) recycles = atoi(a + 11);
-    else if (!strncmp(a, "--repeat=", 9)) repeat = atoi(a + 9);
+    else if (!strncmp(a, "--recycles=", 11)) { if (!mt::parseStrictInt("--recycles", a + 11, 1, 1000, recycles)) return 1; }
+    else if (!strncmp(a, "--repeat=", 9)) { if (!mt::parseStrictInt("--repeat", a + 9, 0, 100000, repeat)) return 1; }
     else if (!strcmp(a, "--no-insertion")) NO_INSERTION = true;
     // 🔴 ...AND THE FEATURISER'S OWN, FORWARDED RATHER THAN REFUSED. `--config=` and `--example=` are read by
     // the featuriser and by nothing in this port, which is why cuda/rfd4p keeps a FEATURISER_ONLY list: a flag

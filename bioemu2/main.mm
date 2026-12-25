@@ -237,20 +237,20 @@ int foldInput(const Opts& given) {
   return 0;
 }
 
-// a fold's own flags, the command line's and a served job's alike (false: not one of them)
-bool flagInto(const std::string& f, Opts& o) {
+// a fold's own flags, the command line's and a served job's alike: 1 taken, 0 not one of them, -1 refused
+int flagInto(const std::string& f, Opts& o) {
   if (!f.compare(0, 6, "--out=")) o.out = f.substr(6);
   else if (!f.compare(0, 7, "--seed=")) { o.seed = strtoull(f.c_str() + 7, nullptr, 10); o.seedGiven = true; }
-  else if (!f.compare(0, 8, "--steps=")) o.steps = atoi(f.c_str() + 8);
+  else if (!f.compare(0, 8, "--steps=")) { if (!parseStrictInt("--steps", f.c_str() + 8, 2, 100000, o.steps)) return -1; }
   else if (!f.compare(0, 10, "--samples=")) { o.samples = atoi(f.c_str() + 10); o.samplesGiven = true; }
   else if (f == "--defaults") o.defaults = true;    // the vendor's `bioemu2` CLI where unset (samplerRefused)
-  else if (!f.compare(0, 13, "--step-scale=")) o.stepScale = atof(f.c_str() + 13);
-  else if (!f.compare(0, 9, "--passes=")) o.passes = atoi(f.c_str() + 9);
+  else if (!f.compare(0, 13, "--step-scale=")) { if (!parseStrictDouble("--step-scale", f.c_str() + 13, 0.0, false, o.stepScale)) return -1; }
+  else if (!f.compare(0, 9, "--passes=")) { if (!parseStrictInt("--passes", f.c_str() + 9, 1, 1000, o.passes)) return -1; }
   else if (!f.compare(0, 10, "--sampler=")) o.sampler = f.substr(10);
   else if (!f.compare(0, 13, "--potentials=")) o.potentials = f.substr(13);
   else if (!f.compare(0, 9, "--frames=")) o.frames = f.substr(9);
-  else return false;
-  return true;
+  else return 0;
+  return 1;
 }
 // a sampler this port has, said by name otherwise (refused, not folded as though it had not been asked)
 // (and --defaults, applied here once every flag is read: the vendor CLI's --num-samples 8 - its edm sampler, 200 steps
@@ -298,7 +298,7 @@ int foldMain(int argc, char** argv) {
     else if (!strncmp(a, "--wait-input", 12)) waitInput = true;   // (the featuriser still writing the input: standalone.h)
     else if (!strncmp(a, "--serve=", 8)) serveDir = a + 8;
     else if (!strncmp(a, "--oracle=", 9)) o.oracle = a + 9;
-    else if (flagInto(a, o)) {}
+    else if (int r = flagInto(a, o)) { if (r < 0) return 1; }
     // (the float32 reference arm: what --oracle's float32 dump holds; --exact is the shared front end's name for it)
     else if (!strcmp(a, "--f32") || !strcmp(a, "--exact")) { HALF = false; exact |= !strcmp(a, "--exact"); }
     else if (!strcmp(a, "--profile")) o.profile = true;     // (every labelled dispatch timed: proportions, not speed)
@@ -331,8 +331,11 @@ int foldMain(int argc, char** argv) {
     // each job its input directory and its flags
     serveJobs("bioemu2", serveDir, [&](const std::string& input, const std::vector<std::string>& flags) {
       Opts j = o; j.dir = input; j.out = "fold.pdb"; j.oracle.clear(); j.frames.clear();
-      for (auto& f : flags)
-        if (!flagInto(f, j)) { fprintf(stderr, "Error: a BioEmu2 job's flag %s is not one this port reads\n", f.c_str()); return 1; }
+      for (auto& f : flags) {
+        const int r = flagInto(f, j);
+        if (r < 0) return 1;
+        if (!r) { fprintf(stderr, "Error: a BioEmu2 job's flag %s is not one this port reads\n", f.c_str()); return 1; }
+      }
       if (samplerRefused(j)) return 1;
       if (j.steps < 2) { fprintf(stderr, "Error: BioEmu2 samples with at least 2 steps, got %d\n", j.steps); return 1; }
       M.loadInput(input);

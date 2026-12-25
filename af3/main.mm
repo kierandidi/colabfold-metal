@@ -462,10 +462,10 @@ int foldMain(int argc, char** argv) {
     else if (!strncmp(a, "--family=", 9)) family = a + 9;
     else if (!strncmp(a, "--esm-weights=", 14)) esmBundle = a + 14;     // chai-1's ESM2 3B (af3-any-model's lm/esm2.bin.zst)
     else if (!strncmp(a, "--out=", 6)) o.out = a + 6;
-    else if (!strncmp(a, "--steps=", 8)) { o.steps = atoi(a + 8); setSteps = true; }
-    else if (!strncmp(a, "--recycles=", 11)) { o.recycles = atoi(a + 11); setR = true; }
+    else if (!strncmp(a, "--steps=", 8)) { if (!parseStrictInt("--steps", a + 8, 1, 100000, o.steps)) return 1; setSteps = true; }
+    else if (!strncmp(a, "--recycles=", 11)) { if (!parseStrictInt("--recycles", a + 11, 0, 1000, o.recycles)) return 1; setR = true; }
     else if (!strncmp(a, "--samples=", 10)) { o.samples = atoi(a + 10); setS = true; }
-    else if (!strncmp(a, "--msa=", 6)) { o.msaCap = atoi(a + 6); o.msaGiven = true; }
+    else if (!strncmp(a, "--msa=", 6)) { if (!parseStrictInt("--msa", a + 6, 1, INT_MAX, o.msaCap)) return 1; o.msaGiven = true; }
     else if (!strncmp(a, "--msa-draw=", 11)) {     // which rows a pass reads: pass (AF3's), once, prefix
       MSA_DRAW = a + 11;
       if (MSA_DRAW != "slot" && MSA_DRAW != "pass" && MSA_DRAW != "once" && MSA_DRAW != "prefix")
@@ -474,11 +474,11 @@ int foldMain(int argc, char** argv) {
     else if (!strncmp(a, "--seed=", 7)) { o.seed = strtoull(a + 7, nullptr, 10); o.seedGiven = true; }
     else if (!strncmp(a, "--seeds=", 8)) o.seedsArg = a + 8;
     else if (!strncmp(a, "--frames=", 9)) o.frames = a + 9;
-    else if (!strncmp(a, "--recycle-tolerance=", 20)) o.recycleTolerance = atof(a + 20);
+    else if (!strncmp(a, "--recycle-tolerance=", 20)) { if (!parseStrictDouble("--recycle-tolerance", a + 20, 0.0, true, o.recycleTolerance)) return 1; }
     else if (!strncmp(a, "--serve=", 8)) serveDir = a + 8;
     else if (!strcmp(a, "--flow")) { fprintf(stderr, "--flow: Flow was removed - every fold samples with diffusion (docs/AF3.md, \"Flow removed\")\n"); return 1; }
     else if (samplerFlag(a, SAMPLER)) {}
-    else if (!strncmp(a, "--sigma-max=", 12)) SAMPLER.sigmaMax = atof(a + 12);
+    else if (!strncmp(a, "--sigma-max=", 12)) { if (!parseStrictDouble("--sigma-max", a + 12, 0.0, false, SAMPLER.sigmaMax)) return 1; }
     else if (!strcmp(a, "--af3-defaults")) af3Defaults = true;
     else if (!strcmp(a, "--defaults")) modelDefaults = true;      // the model's own package's (cpp/featurise/run_defaults.h)
     else if (!strncmp(a, "--score-pdb=", 12)) return scorePdbMain(a + 12);
@@ -550,15 +550,15 @@ int foldMain(int argc, char** argv) {
         const char* a = f.c_str();
         if (!strncmp(a, "--out=", 6)) j.out = a + 6;
         else if (!strncmp(a, "--samples=", 10)) { j.samples = atoi(a + 10); jS = true; }
-        else if (!strncmp(a, "--steps=", 8)) { j.steps = atoi(a + 8); jSteps = true; }
+        else if (!strncmp(a, "--steps=", 8)) { if (!parseStrictInt("--steps", a + 8, 1, 100000, j.steps)) return 1; jSteps = true; }
         else if (!strcmp(a, "--af3-defaults")) jAf3 = true;
         else if (!strcmp(a, "--defaults")) jModel = true;
         else if (!strcmp(a, "--flow")) { fprintf(stderr, "--flow: Flow was removed (docs/AF3.md, \"Flow removed\")\n"); return 1; }
         else if (samplerFlag(a, SAMPLER, &badFlag)) {}
-        else if (!strncmp(a, "--sigma-max=", 12)) SAMPLER.sigmaMax = atof(a + 12);
+        else if (!strncmp(a, "--sigma-max=", 12)) { if (!parseStrictDouble("--sigma-max", a + 12, 0.0, false, SAMPLER.sigmaMax)) return 1; }
         else if (!strncmp(a, "--frames=", 9)) j.frames = a + 9;
-        else if (!strncmp(a, "--recycles=", 11)) { j.recycles = atoi(a + 11); jR = true; }
-        else if (!strncmp(a, "--recycle-tolerance=", 20)) j.recycleTolerance = atof(a + 20);
+        else if (!strncmp(a, "--recycles=", 11)) { if (!parseStrictInt("--recycles", a + 11, 0, 1000, j.recycles)) return 1; jR = true; }
+        else if (!strncmp(a, "--recycle-tolerance=", 20)) { if (!parseStrictDouble("--recycle-tolerance", a + 20, 0.0, true, j.recycleTolerance)) return 1; }
         else if (!strncmp(a, "--seed=", 7)) { j.seed = strtoull(a + 7, nullptr, 10); j.seedGiven = true; }
         else if (!strncmp(a, "--seeds=", 8)) j.seedsArg = a + 8;
         else if (!strcmp(a, "--chai-second-order")) CHAI_SECOND_ORDER = true;
