@@ -91,14 +91,17 @@ struct RfdAdalnRowsLnArgs { CP(float) x; DP(float) y; DP(half) yh; CP(float) gam
 struct RfdRowsArgs { CP(float) in; DP(float) out; CP(int) idx; u64 rows; int C; uint pad; };
 // the pair track's distance bins, rebuilt from the current alpha carbons each step: for every pair row the
 // one-hot of `torch.bucketize(|ca_i - ca_j|, limits, right=False)` over `dim` columns at `off` of a `stride`-wide
-// row (`limits` holds the `dim - 1` double-precision edges narrowed to float, matching featurise.cpp bit-for-bit)
-struct RfdPairDistArgs { CP(float) caNm; CP(float) limits; DP(float) pair; u64 rows; uint n, dim, off, stride; };
+// row (the dim - 1 limits are dmin + (dmax - dmin) * k / (dim - 2))
+struct RfdPairDistArgs { CP(float) caNm; DP(float) pair; u64 rows; uint n, dim, off, stride; float dmin, dmax; };
 // one Euler(-Maruyama) step of one modality, in place on x, with the clean estimate x1 out (flow.js's
-// `simulationStep`). The host precomputes `oneMinusT`, `oneMinusTEps`, and the linear update coefficients
-// (`alphaX`, `alphaV`, `sigmaEps`) in double precision via `rfd4p_policy::computeSimStepCoefs` so near-1
-// log schedules never suffer float32 `1 - t` truncation or `0/0` NaNs.
+// `simulationStep`): mode 0 vf_tsr, 1 vf, 2 sc; `eps` null on a deterministic step.
+// For v-parameterized steps away from float32 (1 - t) == 0 (`param == 0 && useLinear == 0`), the kernel
+// evaluates the exact main float32 update so shipped checkpoints stay bit-identical to main. For x_1
+// parameterization or near-1 / extreme-TSR steps (`param != 0 || useLinear != 0`), it uses the
+// host-precomputed double-precision linear coefficients (`alphaX`, `alphaV`, `sigmaEps`) to avoid 0/0 NaNs.
 struct RfdStepArgs { DP(float) x; DP(float) x1; CP(float) v; CP(float) eps; CP(float) emit; u64 n;
-                     uint dim, param; float oneMinusT, oneMinusTEps, alphaX, alphaV, sigmaEps, pad; };
+                     uint dim, mode, stochastic, param, useLinear, pad;
+                     float t, dt, gt, std, r, vsCoef, oneMinusT, oneMinusTEps, alphaX, alphaV, sigmaEps, pad2; };
 // `_force_zero_com`: (x - the emitted tokens' mean) * emit, a threadgroup a channel
 struct RfdCenterArgs { DP(float) x; CP(float) emit; u64 tokens; uint dim, pad; };
 // the same three, over HALF buffers: the pair track's operands stay half from the norm to the contraction, so

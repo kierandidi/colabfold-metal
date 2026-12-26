@@ -77,13 +77,24 @@ struct Dims {
 extern Dims D_;
 
 // Exact integer metadata readers shared across main.mm and sampler.mm: validate both the parsed
-// double and (when present) the raw model.idx decimal token so values like 1.00000000000000001 fail.
+// double and (when Model::metaRawToken is available) the raw model.idx decimal token so values
+// like 1.00000000000000001 fail while remaining standalone-buildable against main's mt::Model.
+template <class ModelT>
+inline auto tryMetaRawToken(const ModelT& model, const std::string& key, int)
+    -> decltype(model.metaRawToken(key)) {
+  return model.metaRawToken(key);
+}
+template <class ModelT>
+inline const std::string* tryMetaRawToken(const ModelT&, const std::string&, long) {
+  return nullptr;
+}
+
 inline int exactIntMetaRequired(const std::string& key) {
   const double raw = M.meta(key);
   int parsed = 0;
   if (!rfd4p_policy::parseExactIntMeta(raw, parsed))
     die("rfd4p: metadata %s must be a finite exact integer, got %g", key.c_str(), raw);
-  if (const std::string* rawTok = M.metaRawToken(key)) {
+  if (const std::string* rawTok = tryMetaRawToken(M, key, 0)) {
     int parsedRaw = 0;
     if (!rfd4p_policy::parseExactIntMetaString(*rawTok, parsedRaw) || parsedRaw != parsed)
       die("rfd4p: metadata %s must be an exact integer token, got '%s'", key.c_str(), rawTok->c_str());

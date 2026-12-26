@@ -109,16 +109,23 @@ Modality modalitySchedule(const char* tag, int nsteps) {
   if (!rfd4p_policy::validTsrParams(c.step.tsrK, c.step.tsrSigma))
     die("rfd4p: invalid %s vf_tsr parameters (tsr_k=%g, tsr_sigma=%g; require tsr_k > 0 and tsr_sigma >= 0)",
         tag, c.step.tsrK, c.step.tsrSigma);
+  const rfd4p::Schedule sch = rfd4p::buildSchedule(c, nsteps);
   Modality m;
-  m.ts = rfd4p::withTail(mode == 0, c.schedule, nsteps);
-  rfd4p::StepCfg baseStep = c.step;
-  if (mode == 0) baseStep.mode = "vf";
-  m.gt = rfd4p::noiseSchedule(m.ts, c.gt, baseStep);
-  if (mode == 0) {
-    for (size_t i = 0; i < m.gt.size(); ++i)
-      m.gt[i] = rfd4p_policy::scaleTsrGt(m.gt[i], m.ts[i], c.step.tsrK, c.step.tsrSigma);
-  } else {
-    for (double& g : m.gt) if (!std::isfinite(g) || g < 0.0) g = 0.0;
+  m.ts = sch.ts;
+  m.gt = sch.gt;
+  bool needSafeGt = false;
+  for (double g : m.gt) if (!std::isfinite(g) || g < 0.0) { needSafeGt = true; break; }
+  if (needSafeGt) {
+    if (mode == 0) {
+      rfd4p::StepCfg baseStep = c.step;
+      baseStep.mode = "vf";
+      const std::vector<double> baseGt = rfd4p::noiseSchedule(m.ts, c.gt, baseStep);
+      for (size_t i = 0; i < m.gt.size(); ++i)
+        if (!std::isfinite(m.gt[i]) || m.gt[i] < 0.0)
+          m.gt[i] = rfd4p_policy::scaleTsrGt(baseGt[i], m.ts[i], c.step.tsrK, c.step.tsrSigma);
+    } else {
+      for (double& g : m.gt) if (!std::isfinite(g) || g < 0.0) g = 0.0;
+    }
   }
   m.mode = mode;
   const int cfgParam = std::strcmp(tag, "Bb") == 0 ? D_.cfgBbParam : D_.cfgLlParam;
@@ -538,11 +545,6 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   float* eLl = outerBufs.track(uploadNew(emitLl, (size_t)n));
   float* grpDev = grpOff >= 0 ? outerBufs.track(allocT<float>((size_t)n * 37)) : nullptr;
   float* chirDev = chiral ? outerBufs.track(allocT<float>((size_t)n * 18)) : nullptr;
-  float* distLimitsDev = nullptr;
-  if (pairF && distOff >= 0 && distDim >= 3) {
-    const std::vector<float> limits = rfd4p_policy::pairDistLimits(distDim, distMin, distMax);
-    distLimitsDev = outerBufs.track(uploadNew(limits.data(), limits.size()));
-  }
 
   for (int design = 0; design < std::max(designs, 1); ++design) {
   BufGuard designBufs;
@@ -789,10 +791,11 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
       copy2d(seqF + chirOff, (size_t)seqDim * 4, chirDev, 18 * 4, 18 * 4, (size_t)n);
     }
     // and the pair track's distance bins from the same coordinates
-    if (pairF && distOff >= 0 && distDim > 0 && distLimitsDev) {
+    if (pairF && distOff >= 0 && distDim >= 3) {
       RfdPairDistArgs pd{};
-      pd.caNm = xBb; pd.limits = distLimitsDev; pd.pair = pairF; pd.rows = nn; pd.n = (uint)n;
+      pd.caNm = xBb; pd.pair = pairF; pd.rows = nn; pd.n = (uint)n;
       pd.dim = (uint)distDim; pd.off = (uint)distOff; pd.stride = (uint)pairDim;
+      pd.dmin = (float)distMin; pd.dmax = (float)distMax;
       run1d("rfd4p_pair_dists", nn, pd);
     }
     // 🔴 AND NOT FOR A CORRUPTED MODE, BECAUSE THE REFERENCE BUILT THEM FOR A DIFFERENT START. See the note
@@ -828,11 +831,19 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
       const Modality& m = dm == 0 ? bbM : llM;
       const int dim = dm == 0 ? 3 : latent;
       const bool stochastic = stoch[st * 2 + dm] != 0;
-      const double t = m.ts[(size_t)st], dt = m.ts[(size_t)st + 1] - t;
-      // Precompute linear update coefficients (alphaX, alphaV, sigmaEps) in double precision on the host
-      // so near-1 log schedules never suffer float32 (1 - t) truncation or dt == 0 / gt == NaN blowups.
-      const rfd4p_policy::SimStepCoefs sc = rfd4p_policy::computeSimStepCoefs(
-          m.mode, stochastic, t, dt, m.gt[(size_t)st], m.scn, m.tsrK, m.tsrSigma);
+      const double tRaw = m.ts[(size_t)st], dt = m.ts[(size_t)st + 1] - tRaw;
+      const float tF = (float)tRaw;
+      const double t = tF;
+      const double A = (t * t) / ((1 - t) * (1 - t)) * m.tsrSigma * m.tsrSigma;
+      const double r = m.mode == 0 ? (A + 1) / (A / m.tsrK + 1) : 1.5;
+      const double oneMinusR = m.mode == 0 ? A * (1 - m.tsrK) / m.tsrK / (A / m.tsrK + 1) : 1 - 1.5;
+      const double vsCoef = t != 0 ? oneMinusR / t : 0.0;
+      const double gt = m.gt[(size_t)st];
+      const double stdVal = stochastic ? std::sqrt(2 * gt * m.scn * dt) : 0.0;
+      const bool legacyExact = m.outputParam == 0 && (1.f - tF) > 0.f && dt > 0.0 &&
+                               std::isfinite(gt) && std::isfinite(r) && std::isfinite(vsCoef) &&
+                               std::isfinite(stdVal) && std::isfinite((float)r) &&
+                               std::isfinite((float)vsCoef) && std::isfinite((float)stdVal);
       RfdStepArgs a{};
       a.x = dm == 0 ? xBb : xLl;
       a.x1 = dm == 0 ? x1Bb : x1Ll;
@@ -840,12 +851,26 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
       a.emit = dm == 0 ? eBb : eLl;
       a.n = (size_t)n * dim;
       a.dim = (uint)dim;
+      a.mode = (uint)m.mode;
+      a.stochastic = stochastic ? 1u : 0u;
       a.param = (uint)m.outputParam;
-      a.oneMinusT = (float)(1.0 - t);
-      a.oneMinusTEps = (float)(1.0 - t + 1e-5);
-      a.alphaX = (float)sc.alphaX;
-      a.alphaV = (float)sc.alphaV;
-      a.sigmaEps = (float)sc.sigmaEps;
+      a.useLinear = legacyExact ? 0u : 1u;
+      if (legacyExact) {
+        a.t = tF;
+        a.dt = (float)dt;
+        a.gt = (float)gt;
+        a.std = (float)stdVal;
+        a.r = (float)r;
+        a.vsCoef = (float)vsCoef;
+      } else {
+        const rfd4p_policy::SimStepCoefs sc = rfd4p_policy::computeSimStepCoefs(
+            m.mode, stochastic, tRaw, dt, gt, m.scn, m.tsrK, m.tsrSigma);
+        a.oneMinusT = (float)(1.0 - tRaw);
+        a.oneMinusTEps = (float)(1.0 - tRaw + 1e-5);
+        a.alphaX = (float)sc.alphaX;
+        a.alphaV = (float)sc.alphaV;
+        a.sigmaEps = (float)sc.sigmaEps;
+      }
       if (stochastic) {
         // 🔴 A VIEW INTO THE WHOLE STREAM, UPLOADED ONCE - NOT AN UPLOAD A STEP. A per-step `uploadNew` was a
         // host-to-device copy issued while sixty steps of work were queued, and it made the fold

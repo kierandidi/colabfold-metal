@@ -290,16 +290,17 @@ kernel void rfd4p_scatter_rows(LF_ARGS(RfdRowsArgs)) {
 // a thread a pair row: the previous step's one-hot cleared and this step's written
 kernel void rfd4p_pair_dists(LF_ARGS(RfdPairDistArgs)) {
   const ulong r = LF_INDEX;
-  if (r >= a.rows || a.dim < 3u || !a.limits) return;
+  if (r >= a.rows || a.dim < 3u) return;
   const uint i = lf_udiv((uint)r, a.n), j = (uint)r - i * a.n;
   const float dx = a.caNm[i * 3] - a.caNm[j * 3];
   const float dy = a.caNm[i * 3 + 1] - a.caNm[j * 3 + 1];
   const float dz = a.caNm[i * 3 + 2] - a.caNm[j * 3 + 2];
   const float d = sqrt(dx * dx + dy * dy + dz * dz);
-  // bucketize(right=false): the first precomputed double-precision limit NOT below d
+  // bucketize(right=false): the first limit NOT below d
   const uint limits = a.dim - 1u;
+  const float step = (a.dmax - a.dmin) / (float)(a.dim - 2u);
   uint bin = 0u;
-  while (bin < limits && a.limits[bin] < d) bin += 1u;
+  while (bin < limits && a.dmin + step * (float)bin < d) bin += 1u;
   device float* row = a.pair + r * a.stride + a.off;
   for (uint k = 0; k < a.dim; ++k) row[k] = k == bin ? 1.f : 0.f;
 }
@@ -310,6 +311,27 @@ kernel void rfd4p_sim_step(LF_ARGS(RfdStepArgs)) {
   const ulong token = t / a.dim;
   const float live = a.emit[token] != 0.f ? 1.f : 0.f;
   const float x = a.x[t], raw = a.v[t];
+  if (a.param == 0u && a.useLinear == 0u) {
+    const float v = raw;
+    a.x1[t] = live != 0.f ? x + (1.f - a.t) * v : 0.f;
+    // `vf_tsr` at t = 0 leaves x where it is (the rescaled velocity is zero there)
+    if (a.mode == 0u && a.t == 0.f) { if (live == 0.f) a.x[t] = 0.f; return; }
+    float delta;
+    if (a.mode == 1u) {
+      delta = v * a.dt;
+    } else {
+      const float score = (a.t * v - x) / (1.f - a.t);
+      if (a.mode == 2u && a.stochastic) {
+        delta = (v + a.gt * score) * a.dt + a.std * a.eps[t];
+      } else {
+        const float ss = score * a.r;
+        const float vs = x * a.vsCoef + a.r * v;
+        delta = a.stochastic ? (vs + a.gt * ss) * a.dt + a.std * a.eps[t] : vs * a.dt;
+      }
+    }
+    a.x[t] = live != 0.f ? x + delta : 0.f;
+    return;
+  }
   const float v = a.param != 0u ? (raw - x) / a.oneMinusTEps : raw;
   a.x1[t] = live != 0.f ? (a.param != 0u ? raw : x + a.oneMinusT * v) : 0.f;
   const float vTerm = a.alphaV != 0.f ? a.alphaV * v : 0.f;
