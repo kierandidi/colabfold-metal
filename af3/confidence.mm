@@ -67,7 +67,7 @@ ConfidenceOut confidenceHead(Trunk& t, const float* pseudoBeta, bool lastSample)
   // The blocks over a half pair, as the trunk's stack (trunk.mm runTrunk): the f32 pair given back while the pair track
   // holds its scratch - the fold's top stage (1044 tokens 4.76 -> 4.48 GB). (A float pair where the width is not a
   // multiple of 8.)
-  const bool useHalf = (C % 8 == 0) && !((flag("trunk.dialect.pairMixer") || flag("trunk.dialect.structuralTokens")) && n <= 2560);
+  const bool useHalf = C % 8 == 0;
   const bool reembed = flag("trunk.dialect.reembedConfidencePair");
   const bool globalNorm = flag("trunk.dialect.confidenceGlobalNorm");
   const bool directHalfInit = useHalf && !reembed && !globalNorm;
@@ -193,8 +193,10 @@ ConfidenceOut confidenceHead(Trunk& t, const float* pseudoBeta, bool lastSample)
       headFromLn(dst, w, interW);
     }
   };
+  // The PDE (the distance-error head, its projection and expectation, and protenix2's and boltz2's symmetrised pair) is
+  // not made: no output file or ranking reads it - the confidences carry the PAE, pLDDT, pTM and ipTM (colabfold-cuda
+  // #81). The PAE's own LayerNorm is still taken beside the PDE's where the two share a read (the same arithmetic).
   float* pae = scratch<float>("conf.pae", pairs);
-  float* pde = nullptr;
   bool preSym = flag("trunk.dialect.preSymmetrisedPde");
   if (hasW(P + ".interHalfDistanceLogits") && !preSym) die("split PDE heads need the pre-symmetrised PDE");
   half* lnPae = nullptr;
@@ -207,21 +209,6 @@ ConfidenceOut confidenceHead(Trunk& t, const float* pseudoBeta, bool lastSample)
     else
       layerNormDual(pair, dst, W(P + ".logitsLnScale"), W(P + ".logitsLnOffset"),
                     lnPae, W(P + ".paeLogitsLnScale"), W(P + ".paeLogitsLnOffset"), pairs, C);
-  }
-  if (hasW(P + ".leftHalfDistanceLogits")) {
-    pde = scratch<float>("conf.pde", pairs);
-    if (preSym) {
-      float* sym = scratch<float>("conf.sym", pairs * C);
-      run1d("af3_symmetrise", (C & 3) ? pairs * C : pairs * (C >> 2), SymmetriseArgs{pair, zh, sym, (uint)n, (uint)C, 1.f, 0});
-      head(sym, nullptr, "logitsLn", "leftHalfDistanceLogits", "interHalfDistanceLogits");
-      releaseScratch({"conf.sym"});
-    } else if (lnPae) {
-      headFromLn(lnPair, "leftHalfDistanceLogits", "interHalfDistanceLogits");
-    } else {
-      head(pair, zh, "logitsLn", "leftHalfDistanceLogits", "interHalfDistanceLogits");
-    }
-    run1d("af3_expectation", pairs,
-          ExpectationArgs{logits, pde, t.pairMask, dCentres, nullptr, nullptr, pairs, (uint)NB, preSym ? 0u : (uint)n, 1.f, 0});
   }
   if (lnPae) headFromLn(lnPae, "paeLogits", "paeInterLogits");
   else head(pair, zh, "paeLogitsLn", "paeLogits", "paeInterLogits");
@@ -330,7 +317,6 @@ ConfidenceOut confidenceHead(Trunk& t, const float* pseudoBeta, bool lastSample)
     out.plddt.swap(ranked);
   }
   out.pae = download(pae, pairs);
-  if (pde) out.pde = download(pde, pairs);
   const float* mask = M.hostF("batch.predDenseAtomMask");
   double sum = 0, count = 0;
   for (size_t i = 0; i < out.plddt.size(); ++i) if (mask[i]) { sum += out.plddt[i]; count += 1; }

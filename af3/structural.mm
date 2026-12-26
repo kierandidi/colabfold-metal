@@ -121,7 +121,7 @@ DdeConfidence ddeConfidence(Structural& st, const float* coords, int dense, int 
   copy(sn, st.single, (size_t)n * Cs * 4);
   run1d("af3_clamp", (size_t)n * Cs, ClampArgs{sn, (u64)n * Cs, 512.f, 0});
   ln(sn, sn, n, Cs, P + "inputStrunkLnScale", P + "inputStrunkLnOffset");
-  const bool useHalf = (C % 8 == 0) && !((flag("trunk.dialect.pairMixer") || flag("trunk.dialect.structuralTokens")) && n <= 2560);
+  const bool useHalf = C % 8 == 0;
   float* pair = useHalf ? nullptr : scratch<float>("ddc.pair", pairs * C);
   half* zh = useHalf ? scratch<half>("ddc.zh", pairs * C) : nullptr;
   if (!useHalf) copy(pair, st.pair, pairs * C * 4);
