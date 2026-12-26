@@ -20,7 +20,6 @@ struct ShimNormAccArgs {
   CP(float) x; CP(float) shimScale; CP(float) shimOffset; CP(float) attnScale; CP(float) attnOffset; CP(float) finalScale;
   DP(float) mixXn; DP(half) attnXn; uint rows, C, first; float weight;
 };
-struct SoftmaxSeqArgs { DP(float) S; CP(int) seq; uint rows, total; float scale; uint pad; };
 struct EsmcAttendArgs { CP(float) q; CP(float) k; CP(float) v; CP(int) seq; DP(half) ctx; uint rows, C, ldv, pad; };
 struct ScatterRowsArgs { CP(float) rows; CP(int) tokenToRow; CP(float) zero; DP(float) out; uint T, C; };
 struct PairJoinArgs { CP(float) s; DP(half) out; uint T, i0, bi, C; };
@@ -46,7 +45,6 @@ struct PwaSoftmaxArgs { CP(float) flat; DP(float) w; uint T, heads; };
 struct PwaHeadsArgs { CP(float) in; DP(float) out; CP(float) gate; uint S, T, heads, d; };
 struct SymRowsArgs { CP(float) z; DP(float) out; u64 p0, cnt; uint T, C; };
 struct ContactsArgs { CP(float) logits; CP(int) contactBins; DP(float) out; u64 pairs; uint bins, pad; };
-struct QuantiseArgs { CP(float) x; DP(uchar) out; u64 n; float scale; uint pad; };
 
 // ---------------------------------------------------------------- the atoms
 struct AtomFeaturesArgs { CP(float) pos; CP(float) charge; CP(float) mask; CP(int) element; CP(int) nameChars; DP(float) out; DP(half) outH; uint A, pad; };
@@ -67,14 +65,12 @@ struct TailInputsArgs { CP(float) aatype; CP(float) profile; CP(float) delMean; 
 
 // ---------------------------------------------------------------- the diffusion module
 struct JoinPairRelArgs { CP(float) z; RelIdx rel; DP(float) out; u64 p0, n; uint T, C; CP(float) scale; CP(float) offset; DP(half) outH; };
-struct SiluMulArgs { DP(float) a; CP(float) b; u64 n; };
 struct FourierArgs { CP(float) w; CP(float) b; CP(float) level; DP(float) out; uint n, pad; };
 struct AddRowArgs { CP(float) base; CP(float) row; DP(float) x; u64 rows; uint C, pad; };
 struct CoordsInputArgs { CP(float) x; CP(float) level; DP(float) out; DP(half) outH; uint A, C; CP(float) c0; CP(half) wH; CP(float) mod; DP(half) xmh; };
 struct AdaCombineArgs { DP(float) an; CP(float) g; CP(float) gb; CP(float) sh; DP(half) out; CP(float) resY; CP(float) resGate; uint T, C, ld, pad; };
 struct SigmoidMulArgs { DP(float) x; CP(float) g; CP(float) gb; DP(float) dst; uint T, C, ld, pad; };
 struct ScaleCopiesArgs { CP(float) x; CP(float) scales; DP(float) out; DP(half) outH; uint rows, C, n, pad; CP(float) offsets; };
-struct BiasSoftmaxArgs { DP(float) S; CP(half) bias; uint T; float scale; };
 struct PairToHeadsArgs { CP(float) pb; DP(half) out; u64 P; uint H, T, stride, blocks; };
 struct GatherTokensArgs { CP(float) perToken; CP(int) atomToToken; CP(float) mask; DP(float) q; uint A, C; CP(float) mod; DP(half) xmh; };
 struct EdmArgs { CP(float) xNoisy; CP(float) r; DP(float) out; CP(float) level; uint n, pad; };
@@ -89,7 +85,6 @@ struct DistEmbedArgs { DP(float) z; CP(float) x; CP(int) rep; CP(float) edges; C
                        DP(half) zh; DP(half) lnOut; CP(float) lnScale; CP(float) lnOffset; };
 struct AddHalfArgs { DP(float) z; CP(half) h; u64 n4; };
 struct RowPoolArgs { CP(float) z; DP(float) score; DP(float) pooled; uint T, C; CP(float) w; };
-struct GatherAtomsArgs { CP(float) tok; CP(int) atomToToken; DP(float) out; uint A, C; };
 struct PlddtArgs { CP(float) s; CP(int) atomToToken; CP(int) slot; CP(float) table; DP(float) plddt; uint A, C, bins, pad; };
 struct PaeArgs { CP(float) logits; DP(float) pae; DP(float) tm; u64 P; uint bins; float width, d0, pad; };
 struct TmRowsArgs { CP(float) tm; CP(int) asym; DP(float) rows; uint T, pad; };

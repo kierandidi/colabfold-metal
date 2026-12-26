@@ -103,7 +103,6 @@ struct Be2StackArgs { CP(half) a; CP(half) b; DP(half) out; u64 na, nb; };
 
 // ---------------------------------------------------------------- the denoiser
 struct Be2ScaleMaskedArgs { CP(float) x; CP(int) mask; DP(float) r; u64 N, n; float s; uint pad0; };
-struct Be2EdmOutArgs { CP(float) x; CP(float) out; DP(float) d; u64 n; float skip, cout; };
 struct Be2QInitArgs { CP(float) x; CP(int) mask; CP(float) q0; CP(float) wR; CP(float) cond; CP(float) coordsCond;
                       CP(float) wC; DP(float) q; u64 rows; uint N, Ca; float cIn, dynGate;
                       CP(float) alpha; CP(float) beta; CP(int) map; DP(half) yh; uint ldc, pad0; };
