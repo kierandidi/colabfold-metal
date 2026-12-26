@@ -692,7 +692,7 @@ void Model::loadInput(const std::string& dir) {
       inputNames.push_back(name);
       continue;
     }
-    if (kind != 'f' && kind != 'i')
+    if (kind != 'f' && kind != 'i' && kind != 't')
       die("%s/model.idx: unknown record kind '%c' for %s", dir.c_str(), kind, name.c_str());
     size_t off = 0, n = 0;
     std::string extra;

@@ -105,19 +105,28 @@ void expectLoadFailsAndRollsBack(mt::Model& m, const fs::path& dir, const char* 
 int main() {
   mt::Model m;
 
-  // 1. Valid input loads and unloads cleanly.
+  // 1. Valid input (including 't' float records emitted by cpp/featurise/entries.h) loads and unloads cleanly.
   {
     TempDir d("valid");
-    d.writeBin(8);
-    d.writeIdx("m meta/steps 4\n\nf a 0 4\ni b 4 4\n");
+    d.writeBin(12);
+    d.writeIdx("m meta/steps 4\n\nf a 0 4\ni b 4 4\nt c 8 4\n");
     m.loadInput(d.path.string());
     assert(m.has("meta/steps") && m.meta("meta/steps") == 4.0);
     assert(m.metaRawToken("meta/steps") && *m.metaRawToken("meta/steps") == "4");
     assert(m.has("a") && m.len("a") == 4);
     assert(m.has("b") && m.len("b") == 4);
+    assert(m.has("c") && m.len("c") == 4 && m.f("c") != nullptr);
     m.unloadInput();
-    assert(!m.has("meta/steps") && !m.metaRawToken("meta/steps") && !m.has("a") && !m.has("b"));
+    assert(!m.has("meta/steps") && !m.metaRawToken("meta/steps") && !m.has("a") && !m.has("b") && !m.has("c"));
     assert(g_liveAllocs.empty());
+  }
+
+  // 1b. Out-of-bounds 't' float record must be rejected and rolled back identically to 'f'.
+  {
+    TempDir d("truncated_t");
+    d.writeBin(2);
+    d.writeIdx("m meta_before_bad 1\nt ok_before_bad 0 2\nt bad 1 2\n");
+    expectLoadFailsAndRollsBack(m, d.path, "truncated_t_bin");
   }
 
   // 2. Wrap-around overflow in (off + n) * 4 > bytes must be rejected and rolled back.
