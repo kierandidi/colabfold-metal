@@ -1,6 +1,7 @@
 // Host pieces every native port's driver shares: a file written whole, the frames' superposition, and the resident
 // --serve mode the worker drives.
 #pragma once
+#include <cctype>
 #include <cerrno>
 #include <climits>
 #include <cmath>
@@ -13,9 +14,14 @@
 #include <vector>
 
 namespace mt {
-// strict CLI numeric parsers: reject empty, NaN/Inf, out-of-range, leading sign/space, and trailing characters
+// strict CLI numeric parsers: reject empty, NaN/Inf, hex floats, out-of-range, leading sign/whitespace, and trailing characters
+inline bool isHexFloatPrefix(const char* s) {
+  if (!s) return false;
+  if (s[0] == '-') ++s;
+  return s[0] == '0' && (s[1] == 'x' || s[1] == 'X');
+}
 inline bool parseStrictInt(const char* flag, const char* s, int minVal, int maxVal, int& out) {
-  if (!s || !*s || s[0] == '+' || s[0] == ' ' || s[0] == '\t') {
+  if (!s || !*s || s[0] == '+' || std::isspace((unsigned char)s[0])) {
     fprintf(stderr, "%s=%s: expected integer\n", flag, s ? s : "");
     return false;
   }
@@ -31,7 +37,7 @@ inline bool parseStrictInt(const char* flag, const char* s, int minVal, int maxV
   return true;
 }
 inline bool parseStrictDouble(const char* flag, const char* s, double minVal, bool inclusive, double& out) {
-  if (!s || !*s || s[0] == '+' || s[0] == ' ' || s[0] == '\t') {
+  if (!s || !*s || s[0] == '+' || std::isspace((unsigned char)s[0]) || isHexFloatPrefix(s)) {
     fprintf(stderr, "%s=%s: expected finite number\n", flag, s ? s : "");
     return false;
   }
@@ -55,8 +61,8 @@ inline bool parseScheduleSplit(const char* s, double& splitAt, int& splitAbove) 
   }
   std::string aStr(s, (size_t)(colon - s));
   const char* kStr = colon + 1;
-  if (aStr[0] == '+' || aStr[0] == ' ' || aStr[0] == '\t' ||
-      kStr[0] == '+' || kStr[0] == ' ' || kStr[0] == '\t') {
+  if (aStr[0] == '+' || std::isspace((unsigned char)aStr[0]) || isHexFloatPrefix(aStr.c_str()) ||
+      kStr[0] == '+' || std::isspace((unsigned char)kStr[0])) {
     fprintf(stderr, "--schedule-split=<A>:<steps above>, not %s\n", s);
     return false;
   }
