@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <climits>
 #include <sstream>
 #include <tuple>
 
@@ -138,6 +139,8 @@ ConfidenceOut structuralConfidence(Structural& st, const float* coords, std::vec
   ck.pae = std::move(dc.pae); ck.pde = std::move(dc.pde);
   std::vector<float> term = std::move(dc.tmTerm), chainTerm = std::move(dc.tmChain);
   const std::vector<char> frame = tokenFrameMask(nRes);   // (pTM's anchors: AF3's pae_single_mask)
+  ck.hasFrames = false;
+  for (int i = 0; i < nRes; ++i) if (frame[i]) { ck.hasFrames = true; break; }
   auto reduce = [&](bool interOnly) {
     double bestTm = -1e30; bool any = false;
     for (int i = 0; i < nRes; ++i) {
@@ -147,7 +150,7 @@ ConfidenceOut structuralConfidence(Structural& st, const float* coords, std::vec
       if (cnt && std::isnan(tot / cnt)) return (double)NAN;     // (std::max passes a NaN by: the score must not)
       if (cnt) { any = true; bestTm = std::max(bestTm, tot / cnt); }
     }
-    return any ? bestTm : (interOnly ? (double)NAN : 0.0);
+    return any ? bestTm : (double)NAN;
   };
   ck.ptm = reduce(false); ck.iptm = familyIptm(reduce(true));
   ck.tmTerm = std::move(chainTerm);   // (the chain-level scores': the interface term)
@@ -252,7 +255,8 @@ int foldInput(const std::string& dir, Options o) {
   bool many = seeds.size() * (size_t)o.samples > 1;
   std::string ext = o.out.size() > 4 && o.out.substr(o.out.size() - 4) == ".cif" ? ".cif" : ".pdb";
   std::string stem = o.out.size() > 4 && o.out.substr(o.out.size() - 4) == ext ? o.out.substr(0, o.out.size() - 4) : o.out;
-  double trunkMs = 0, diffMs = 0, confMs = 0, bestScore = -1e30;
+  double trunkMs = 0, diffMs = 0, confMs = 0, bestScore = -1e30, bestRank = -1e30;
+  bool haveBest = false;
   ConfidenceOut best; std::vector<float> bestX, bestContact; Scores bestS{false, 0}; uint64_t bestSeed = 0; int bestSample = 0;
   std::vector<std::string> ranking;
   int runsAll = 0;
@@ -397,9 +401,13 @@ int foldInput(const std::string& dir, Options o) {
         char row[96]; snprintf(row, sizeof row, "%llu,%d,%.17g", (unsigned long long)sd, sk, score);
         ranking.push_back(row);
       }
-      if (!std::isfinite(score) || !std::isfinite(ck.meanPlddt) || ck.ptm < -1)
+      bool coordsFinite = true;
+      for (float v : xk) if (!std::isfinite(v)) { coordsFinite = false; break; }
+      if (!coordsFinite || !std::isfinite(ck.meanPlddt) || (ck.hasFrames && (!std::isfinite(score) || ck.ptm < -1)))
         die("sample %d: the fold is not finite (pLDDT %f, pTM %f) - a NaN upstream", sk, ck.meanPlddt, ck.ptm);
-      if (score > bestScore) {
+      const double rankKey = ck.hasFrames ? score : ck.meanPlddt;
+      if (!haveBest || rankKey > bestRank) {
+        haveBest = true; bestRank = rankKey;
         bestScore = score; best = std::move(ck); bestX = std::move(xk); bestS = ss; bestSeed = sd; bestSample = sk;
         bestContact = contact;           // (its own trunk's: one a seed)
       }
@@ -481,10 +489,10 @@ int foldMain(int argc, char** argv) {
     else if (!strncmp(a, "--family=", 9)) family = a + 9;
     else if (!strncmp(a, "--esm-weights=", 14)) esmBundle = a + 14;     // chai-1's ESM2 3B (af3-any-model's lm/esm2.bin.zst)
     else if (!strncmp(a, "--out=", 6)) o.out = a + 6;
-    else if (!strncmp(a, "--steps=", 8)) { o.steps = atoi(a + 8); setSteps = true; }
-    else if (!strncmp(a, "--recycles=", 11)) { o.recycles = atoi(a + 11); setR = true; }
+    else if (!strncmp(a, "--steps=", 8)) { if (!parseIntArg("--steps", a + 8, 1, INT_MAX, o.steps)) return 1; setSteps = true; }
+    else if (!strncmp(a, "--recycles=", 11)) { if (!parseIntArg("--recycles", a + 11, 0, INT_MAX, o.recycles)) return 1; setR = true; }
     else if (!strncmp(a, "--samples=", 10)) { if (!parseIntArg("--samples", a + 10, 1, 10000, o.samples)) return 1; setS = true; }
-    else if (!strncmp(a, "--msa=", 6)) { o.msaCap = atoi(a + 6); o.msaGiven = true; }
+    else if (!strncmp(a, "--msa=", 6)) { if (!parseIntArg("--msa", a + 6, 1, INT_MAX, o.msaCap)) return 1; o.msaGiven = true; }
     else if (!strncmp(a, "--msa-draw=", 11)) {     // which rows a pass reads: pass (AF3's), once, prefix
       MSA_DRAW = a + 11;
       if (MSA_DRAW != "slot" && MSA_DRAW != "pass" && MSA_DRAW != "once" && MSA_DRAW != "prefix")
@@ -493,11 +501,11 @@ int foldMain(int argc, char** argv) {
     else if (!strncmp(a, "--seed=", 7)) { if (!parseU64Arg("--seed", a + 7, o.seed)) return 1; o.seedGiven = true; o.seedsArg.clear(); }
     else if (!strncmp(a, "--seeds=", 8)) { std::vector<uint64_t> tmp; if (!parseSeedsList("--seeds", a + 8, tmp)) return 1; o.seedsArg = a + 8; o.seedGiven = false; }
     else if (!strncmp(a, "--frames=", 9)) o.frames = a + 9;
-    else if (!strncmp(a, "--recycle-tolerance=", 20)) o.recycleTolerance = atof(a + 20);
+    else if (!strncmp(a, "--recycle-tolerance=", 20)) { if (!parseDoubleArg("--recycle-tolerance", a + 20, 0.0, 1e9, o.recycleTolerance)) return 1; }
     else if (!strncmp(a, "--serve=", 8)) serveDir = a + 8;
     else if (!strcmp(a, "--flow")) { fprintf(stderr, "--flow: Flow was removed - every fold samples with diffusion (docs/AF3.md, \"Flow removed\")\n"); return 1; }
     else if (samplerFlag(a, SAMPLER)) {}
-    else if (!strncmp(a, "--sigma-max=", 12)) SAMPLER.sigmaMax = atof(a + 12);
+    else if (!strncmp(a, "--sigma-max=", 12)) { if (!parseDoubleArg("--sigma-max", a + 12, 0.0, 1e9, SAMPLER.sigmaMax)) return 1; }
     else if (!strcmp(a, "--af3-defaults")) af3Defaults = true;
     else if (!strcmp(a, "--defaults")) modelDefaults = true;      // the model's own package's (cpp/featurise/run_defaults.h)
     else if (!strncmp(a, "--score-pdb=", 12)) return scorePdbMain(a + 12);
@@ -575,15 +583,15 @@ int foldMain(int argc, char** argv) {
         const char* a = f.c_str();
         if (!strncmp(a, "--out=", 6)) j.out = a + 6;
         else if (!strncmp(a, "--samples=", 10)) { if (!parseIntArg("--samples", a + 10, 1, 10000, j.samples)) return 1; jS = true; }
-        else if (!strncmp(a, "--steps=", 8)) { j.steps = atoi(a + 8); jSteps = true; }
+        else if (!strncmp(a, "--steps=", 8)) { if (!parseIntArg("--steps", a + 8, 1, INT_MAX, j.steps)) return 1; jSteps = true; }
         else if (!strcmp(a, "--af3-defaults")) jAf3 = true;
         else if (!strcmp(a, "--defaults")) jModel = true;
         else if (!strcmp(a, "--flow")) { fprintf(stderr, "--flow: Flow was removed (docs/AF3.md, \"Flow removed\")\n"); return 1; }
         else if (samplerFlag(a, SAMPLER, &badFlag)) {}
-        else if (!strncmp(a, "--sigma-max=", 12)) SAMPLER.sigmaMax = atof(a + 12);
+        else if (!strncmp(a, "--sigma-max=", 12)) { if (!parseDoubleArg("--sigma-max", a + 12, 0.0, 1e9, SAMPLER.sigmaMax)) return 1; }
         else if (!strncmp(a, "--frames=", 9)) j.frames = a + 9;
-        else if (!strncmp(a, "--recycles=", 11)) { j.recycles = atoi(a + 11); jR = true; }
-        else if (!strncmp(a, "--recycle-tolerance=", 20)) j.recycleTolerance = atof(a + 20);
+        else if (!strncmp(a, "--recycles=", 11)) { if (!parseIntArg("--recycles", a + 11, 0, INT_MAX, j.recycles)) return 1; jR = true; }
+        else if (!strncmp(a, "--recycle-tolerance=", 20)) { if (!parseDoubleArg("--recycle-tolerance", a + 20, 0.0, 1e9, j.recycleTolerance)) return 1; }
         else if (!strncmp(a, "--seed=", 7)) { if (!parseU64Arg("--seed", a + 7, j.seed)) return 1; j.seedGiven = true; j.seedsArg.clear(); }
         else if (!strncmp(a, "--seeds=", 8)) { std::vector<uint64_t> tmp; if (!parseSeedsList("--seeds", a + 8, tmp)) return 1; j.seedsArg = a + 8; j.seedGiven = false; }
         else if (!strcmp(a, "--chai-second-order")) CHAI_SECOND_ORDER = true;

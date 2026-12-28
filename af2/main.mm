@@ -557,8 +557,8 @@ int foldMain(int argc, char** argv) {
     const char* a = argv[i];
     if (!strncmp(a, "--weights=", 10)) bundleDir = a + 10;   // af3-any-model's alphafold2/<model>
     else if (!strncmp(a, "--out=", 6)) out = a + 6;
-    else if (!strncmp(a, "--recycles=", 11)) { if (!mt::parseIntArg(a + 11, "--recycles", 0, INT_MAX, recycles)) return 1; }
-    else if (!strncmp(a, "--tolerance=", 12)) { if (!mt::parseDoubleArg(a + 12, "--tolerance", 0.0, 1e9, TOLERANCE)) return 1; }
+    else if (!strncmp(a, "--recycles=", 11)) { if (!mt::parseIntArg("--recycles", a + 11, 0, INT_MAX, recycles)) return 1; }
+    else if (!strncmp(a, "--tolerance=", 12)) { if (!mt::parseDoubleArg("--tolerance", a + 12, 0.0, 1e9, TOLERANCE)) return 1; }
     else if (!strncmp(a, "--frames=", 9)) FRAMES_DIR = a + 9;
     else if (!strncmp(a, "--serve=", 8)) serveDir = a + 8;
     else if (!strncmp(a, "--wait-input", 12)) waitInput = true;
@@ -625,8 +625,8 @@ int foldMain(int argc, char** argv) {
       DropoutOptions jobDropout{dropout.enabled};
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) jobOut = f.substr(6);
-        else if (!f.compare(0, 11, "--recycles=")) { if (!mt::parseIntArg(f.c_str() + 11, "--recycles", 0, INT_MAX, jobRecycles)) return 1; }
-        else if (!f.compare(0, 12, "--tolerance=")) { if (!mt::parseDoubleArg(f.c_str() + 12, "--tolerance", 0.0, 1e9, TOLERANCE)) return 1; }
+        else if (!f.compare(0, 11, "--recycles=")) { if (!mt::parseIntArg("--recycles", f.c_str() + 11, 0, INT_MAX, jobRecycles)) return 1; }
+        else if (!f.compare(0, 12, "--tolerance=")) { if (!mt::parseDoubleArg("--tolerance", f.c_str() + 12, 0.0, 1e9, TOLERANCE)) return 1; }
         else if (!f.compare(0, 9, "--frames=")) FRAMES_DIR = f.substr(9);
         else if (f == "--save-distogram") SAVE_DISTOGRAM = true;
         else if (f == "--no-save-distogram") SAVE_DISTOGRAM = false;

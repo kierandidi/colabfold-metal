@@ -247,17 +247,18 @@ int foldInput(const Opts& given) {
 // a fold's own flags, the command line's and a served job's alike (0: not one of them, 1: parsed, -1: bad value)
 int flagInto(const std::string& f, Opts& o) {
   if (!f.compare(0, 6, "--out=")) o.out = f.substr(6);
-  else if (!f.compare(0, 7, "--seed=")) { if (!mt::parseU64Arg(f.c_str() + 7, "--seed", o.seed)) return -1; o.seedGiven = true; }
-  else if (!f.compare(0, 8, "--steps=")) { if (!mt::parseIntArg(f.c_str() + 8, "--steps", 2, INT_MAX, o.steps)) return -1; }
-  else if (!f.compare(0, 10, "--samples=")) { if (!mt::parseIntArg(f.c_str() + 10, "--samples", 0, INT_MAX, o.samples)) return -1; o.samplesGiven = true; }
+  else if (!f.compare(0, 7, "--seed=")) { if (!mt::parseU64Arg("--seed", f.c_str() + 7, o.seed)) return -1; o.seedGiven = true; }
+  else if (!f.compare(0, 8, "--steps=")) { if (!mt::parseIntArg("--steps", f.c_str() + 8, 2, INT_MAX, o.steps)) return -1; }
+  else if (!f.compare(0, 10, "--samples=")) { if (!mt::parseIntArg("--samples", f.c_str() + 10, 0, INT_MAX, o.samples)) return -1; o.samplesGiven = true; }
   else if (f == "--defaults") o.defaults = true;    // the vendor's `bioemu2` CLI where unset (samplerRefused)
   else if (!f.compare(0, 13, "--step-scale=")) {
-    if (!mt::parseDoubleArg(f.c_str() + 13, "--step-scale", 0.0, 1e6, o.stepScale) || !(o.stepScale > 0.0)) {
+    if (!mt::parseDoubleArg("--step-scale", f.c_str() + 13, 0.0, 1e6, o.stepScale)) return -1;
+    if (!(o.stepScale > 0.0)) {
       fprintf(stderr, "--step-scale=S takes S > 0\n");
       return -1;
     }
   }
-  else if (!f.compare(0, 9, "--passes=")) { if (!mt::parseIntArg(f.c_str() + 9, "--passes", 1, INT_MAX, o.passes)) return -1; }
+  else if (!f.compare(0, 9, "--passes=")) { if (!mt::parseIntArg("--passes", f.c_str() + 9, 1, INT_MAX, o.passes)) return -1; }
   else if (!f.compare(0, 10, "--sampler=")) o.sampler = f.substr(10);
   else if (!f.compare(0, 13, "--potentials=")) o.potentials = f.substr(13);
   else if (!f.compare(0, 9, "--frames=")) o.frames = f.substr(9);

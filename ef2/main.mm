@@ -329,11 +329,11 @@ void refuseExact() {
 constexpr int RUN_DEFAULT_PASSES = 21;
 // --passes=N: the trunk's passes (N >= 1: anything else would have been the checkpoint's in silence)
 bool passesFlag(const char* a, int& passes) {
-  return mt::parseIntArg(a + 9, "--passes", 1, INT_MAX, passes);
+  return mt::parseIntArg("--passes", a + 9, 1, INT_MAX, passes);
 }
 // --samples=N, 1 <= N <= 64 (cuda/ef2's)
 bool samplesFlag(const char* v, int& n) {
-  return mt::parseIntArg(v, "--samples", 1, 64, n);
+  return mt::parseIntArg("--samples", v, 1, 64, n);
 }
 int foldMain(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: cf-ef2 <input dir> --weights=<dir> --esmc-weights=<dir> [--out=fold.pdb]\n"); return 1; }
@@ -345,8 +345,8 @@ int foldMain(int argc, char** argv) {
     if (!strncmp(a, "--weights=", 10)) foldBundle = a + 10;              // af3-any-model's esmfold2/<name>
     else if (!strncmp(a, "--esmc-weights=", 15)) esmcBundle = a + 15;    // ...and its ESM-C tower
     else if (!strncmp(a, "--out=", 6)) o.out = a + 6;
-    else if (!strncmp(a, "--seed=", 7)) { if (!mt::parseU64Arg(a + 7, "--seed", o.seed)) return 1; o.seedGiven = true; }
-    else if (!strncmp(a, "--steps=", 8)) { if (!mt::parseIntArg(a + 8, "--steps", 1, INT_MAX, o.sampler.steps)) return 1; o.stepsGiven = true; }
+    else if (!strncmp(a, "--seed=", 7)) { if (!mt::parseU64Arg("--seed", a + 7, o.seed)) return 1; o.seedGiven = true; }
+    else if (!strncmp(a, "--steps=", 8)) { if (!mt::parseIntArg("--steps", a + 8, 1, INT_MAX, o.sampler.steps)) return 1; o.stepsGiven = true; }
     else if (!strncmp(a, "--samples=", 10)) { if (!samplesFlag(a + 10, o.samples)) return 1; }
     else if (samplerFlag(a, o.sampler)) {}                       // --schedule=, --update=, --no-churn (diffusion.mm)
     else if (!strncmp(a, "--frames=", 9)) o.frames = a + 9;
@@ -361,7 +361,7 @@ int foldMain(int argc, char** argv) {
     else if (!strcmp(a, "--embeddings-only")) o.saveEmbeddings = o.embeddingsOnly = true;
     else if (!strcmp(a, "--mem")) setMemoryReport(true);
     else if (!strcmp(a, "--detach-output")) DETACH = true;
-    else if (!strncmp(a, "--inputs-window=", 16)) { int w = 0; if (!mt::parseIntArg(a + 16, "--inputs-window", 0, INT_MAX, w)) return 1; INPUTS_HALF_WINDOW = w > 0 ? w / 2 : 1 << 30; }
+    else if (!strncmp(a, "--inputs-window=", 16)) { int w = 0; if (!mt::parseIntArg("--inputs-window", a + 16, 0, INT_MAX, w)) return 1; INPUTS_HALF_WINDOW = w > 0 ? w / 2 : 1 << 30; }
     else if (!strcmp(a, "--exact")) { refuseExact(); return 1; }
     // (--fast: the one path; --no-fp8: Apple GPUs have no FP8; --warm=: the front end's, read by nothing here)
     else if (!strcmp(a, "--fast") || !strcmp(a, "--no-fp8") || !strncmp(a, "--warm=", 7)) {}
@@ -433,15 +433,15 @@ int foldMain(int argc, char** argv) {
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) j.out = f.substr(6);
         else if (f == "--defaults") jobDefaults = true;
-        else if (!f.compare(0, 7, "--seed=")) { if (!mt::parseU64Arg(f.c_str() + 7, "--seed", j.seed)) return 1; j.seedGiven = true; }
-        else if (!f.compare(0, 8, "--steps=")) { if (!mt::parseIntArg(f.c_str() + 8, "--steps", 1, INT_MAX, j.sampler.steps)) return 1; j.stepsGiven = true; }
+        else if (!f.compare(0, 7, "--seed=")) { if (!mt::parseU64Arg("--seed", f.c_str() + 7, j.seed)) return 1; j.seedGiven = true; }
+        else if (!f.compare(0, 8, "--steps=")) { if (!mt::parseIntArg("--steps", f.c_str() + 8, 1, INT_MAX, j.sampler.steps)) return 1; j.stepsGiven = true; }
         else if (!f.compare(0, 10, "--samples=")) { if (!samplesFlag(f.c_str() + 10, j.samples)) return 1; }
         else if (!f.compare(0, 9, "--passes=")) { jobPasses = true; if (!passesFlag(f.c_str(), j.passes)) return 1; }
         else if (samplerFlag(f.c_str(), j.sampler, &badFlag)) {}
         else if (!f.compare(0, 9, "--frames=")) j.frames = f.substr(9);
         else if (int r = j.options.flag(f)) { if (r < 0) return 1; }     // (inference.h, --save-distogram among them)
         else if (msaDrawFlag(f.c_str())) {}
-        else if (!f.compare(0, 16, "--inputs-window=")) { int w = 0; if (!mt::parseIntArg(f.c_str() + 16, "--inputs-window", 0, INT_MAX, w)) return 1; INPUTS_HALF_WINDOW = w > 0 ? w / 2 : 1 << 30; }
+        else if (!f.compare(0, 16, "--inputs-window=")) { int w = 0; if (!mt::parseIntArg("--inputs-window", f.c_str() + 16, 0, INT_MAX, w)) return 1; INPUTS_HALF_WINDOW = w > 0 ? w / 2 : 1 << 30; }
         else if (f == "--fast") {}         // (the only path this port has)
         else {     // 🔴 refused by name: a flag this loop did not know folded as though it were not there
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --seed, "

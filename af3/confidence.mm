@@ -240,6 +240,8 @@ ConfidenceOut confidenceHead(Trunk& t, const float* pseudoBeta, bool lastSample)
         others = interfaceTmTerm(lg.data(), n, NB, centres.data(), asymH, seq.data(), asymH, seq.data(), n, true);
     }
     const std::vector<char> frame = tokenFrameMask(n);
+    out.hasFrames = false;
+    for (int i = 0; i < n; ++i) if (frame[i] && seq[i] > 0) { out.hasFrames = true; break; }
     auto reduceOver = [&](const std::vector<float>& tm, bool interOnly) {
       double best = -1e30; bool any = false;
       for (int i = 0; i < n; ++i) {
@@ -252,7 +254,7 @@ ConfidenceOut confidenceHead(Trunk& t, const float* pseudoBeta, bool lastSample)
         if (cnt && std::isnan(tot / cnt)) return (double)NAN;     // (std::max passes a NaN by: the score must not)
         if (cnt) { any = true; best = std::max(best, tot / cnt); }
       }
-      return any ? best : (interOnly ? (double)NAN : 0.0);
+      return any ? best : (double)NAN;
     };
     auto reduce = [&](bool interOnly) { return reduceOver(term, interOnly); };
     out.ptm = reduce(false); out.iptm = familyIptm(reduce(true));     // (protenix's: one chain's ipTM is 0)

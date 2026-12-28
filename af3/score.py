@@ -72,7 +72,15 @@ def ca(path, chain=None):
             if line.startswith("ENDMDL"):
                 break
             rec = line[:6].strip()
-            if rec not in ("ATOM", "HETATM") or len(line) < 54 or line[12:16].strip() != "CA":
+            if rec == "ATOM":
+                if len(line) < 54 or line[12:16].strip() != "CA":
+                    continue
+            elif rec == "HETATM":
+                if (len(line) < 54 or line[12:16] != " CA "
+                        or line[17:20].strip() == "CA"
+                        or line[76:78].strip().upper() == "CA"):
+                    continue
+            else:
                 continue
             if chain is None:
                 chain = line[21]

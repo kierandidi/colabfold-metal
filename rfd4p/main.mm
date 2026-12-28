@@ -612,8 +612,8 @@ int main(int argc, char** argv) {
     else if (!strncmp(a, "--out=", 6)) outPath = a + 6;
     else if (!strncmp(a, "--job=", 6)) job = a + 6;
     else if (!strncmp(a, "--work-dir=", 11)) workDir = a + 11;
-    else if (!strncmp(a, "--seed=", 7)) { if (!mt::parseU64Arg(a + 7, "--seed", seedVal)) return 2; seed = a + 7; seedGiven = true; }
-    else if (!strncmp(a, "--designs=", 10)) { if (!mt::parseIntArg(a + 10, "--designs", 1, INT_MAX, designs)) return 2; }
+    else if (!strncmp(a, "--seed=", 7)) { if (!mt::parseU64Arg("--seed", a + 7, seedVal)) return 2; seed = a + 7; seedGiven = true; }
+    else if (!strncmp(a, "--designs=", 10)) { if (!mt::parseIntArg("--designs", a + 10, 1, INT_MAX, designs)) return 2; }
     else if (!strncmp(a, "--metrics=", 10)) metricsPath = a + 10;
     else if (!strncmp(a, "--dump-sample=", 14)) dumpSample = a + 14;
     // 🔴 `--refold[=af3|af2]`: UPSTREAM'S REFOLDING ORACLE, which needs no change to the oracle ports at all -
@@ -624,8 +624,8 @@ int main(int argc, char** argv) {
     else if (!strcmp(a, "--refold")) refold = "af3";
     else if (!strncmp(a, "--refold=", 9)) refold = a + 9;
     // cuda/rfd4p's own flags, so a command that drives one port drives the other
-    else if (!strncmp(a, "--recycles=", 11)) { if (!mt::parseIntArg(a + 11, "--recycles", 0, INT_MAX, recycles)) return 2; }
-    else if (!strncmp(a, "--repeat=", 9)) { if (!mt::parseIntArg(a + 9, "--repeat", 0, INT_MAX, repeat)) return 2; }
+    else if (!strncmp(a, "--recycles=", 11)) { if (!mt::parseIntArg("--recycles", a + 11, 0, INT_MAX, recycles)) return 2; }
+    else if (!strncmp(a, "--repeat=", 9)) { if (!mt::parseIntArg("--repeat", a + 9, 0, INT_MAX, repeat)) return 2; }
     else if (!strcmp(a, "--no-insertion")) NO_INSERTION = true;
     // 🔴 ...AND THE FEATURISER'S OWN, FORWARDED RATHER THAN REFUSED. `--config=` and `--example=` are read by
     // the featuriser and by nothing in this port, which is why cuda/rfd4p keeps a FEATURISER_ONLY list: a flag

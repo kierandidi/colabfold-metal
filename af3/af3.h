@@ -280,7 +280,7 @@ extern bool CHAI_SECOND_ORDER;     // --chai-second-order: chai-1's sampler as c
 
 // ---------------------------------------------------------------- the confidence head (confidence.mm)
 // tmTerm: AF3's INTERFACE TM term (frames.h) - the chain-level scores' (output.mm); ptm and iptm off the global one
-struct ConfidenceOut { std::vector<float> plddt, pae, pde, tmTerm; double meanPlddt, ptm, iptm; };
+struct ConfidenceOut { std::vector<float> plddt, pae, pde, tmTerm; double meanPlddt, ptm, iptm; bool hasFrames = true; };
 ConfidenceOut confidenceHead(Trunk& t, const float* pseudoBeta, bool lastSample = false);
 
 // ---------------------------------------------------------------- OpenDDE's structural tokens (structural.mm)

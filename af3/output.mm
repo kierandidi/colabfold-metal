@@ -212,7 +212,7 @@ void writeConfidences(const std::string& pdbPath, const std::vector<size_t>& ord
   }
   fprintf(f, "],\n");
   if (std::isfinite(iptm)) fprintf(f, "  \"iptm\": %.2f,\n", iptm);
-  fprintf(f, "  \"ptm\": %.2f,\n  \"ranking_score\": %.2f,\n", ptm, ranking);
+  fprintf(f, "  \"ptm\": "); numOut(f, ptm); fprintf(f, ",\n  \"ranking_score\": "); numOut(f, ranking); fprintf(f, ",\n");
   fprintf(f, "  \"fraction_disordered\": %.2f,\n  \"has_clash\": %.1f,\n  \"mean_plddt\": %.2f\n}\n", fractionDisorder,
           hasClashed ? 1.0 : 0.0, meanPlddt);
   mt::closeOut(f, stem + "_summary_confidences.json");

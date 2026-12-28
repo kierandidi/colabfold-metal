@@ -797,12 +797,12 @@ bool gemmTensorRun(DT tc_, GemmArgs a, int batch, bool accFloat, const char* lab
   return lnEmit;
 }
 bool gemmRun(DT ta_, DT tb_, DT tc_, GemmArgs a, int batch, bool halfMma, bool accFloat, const char* label) {
-  if (a.m <= 0 || a.n <= 0 || a.k <= 0 || batch <= 0) return false;
+  if (a.m <= 0 || a.n <= 0 || a.k < 0 || batch <= 0) return false;
   ++D().stats.gemms;
-  if (ta_ == F16 && tb_ == F16 && tensorWanted()) return gemmTensorRun(tc_, a, batch, accFloat, label);
+  if (ta_ == F16 && tb_ == F16 && a.k > 0 && tensorWanted()) return gemmTensorRun(tc_, a, batch, accFloat, label);
   // a float X the caller lets be staged in half (lf_gemm's hmma rounds it to half on the way in): rounded to half here
   // instead, into one reused buffer (stream order keeps it), and the product on the matrix units
-  if (ta_ == F16 && tb_ == F32 && halfMma && !a.ptrs) {
+  if (ta_ == F16 && tb_ == F32 && halfMma && !a.ptrs && a.k > 0) {
     const size_t span = (size_t)(batch - 1) * a.sb + (a.tb ? (size_t)(a.k - 1) * a.ldb + a.n : (size_t)(a.n - 1) * a.ldb + a.k);
     static half* xh = nullptr; static size_t xhCap = 0;
     if (span > xhCap) { if (xh) release(xh); xhCap = span + span / 4; xh = allocT<half>(xhCap); }

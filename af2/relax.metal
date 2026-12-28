@@ -46,7 +46,7 @@ struct RxAmber {
     const int d = j - i;
     if (A.p.w != 0 && A.p.w == B.w) return false;   // (within a disulfide's C-S-S-C)
     if (NEAR && d <= (int)RX_EXW) { const ulong w = d <= 64 ? A.m0 : A.m1; if ((w >> (ulong)((d - 1) & 63)) & 1ul) return false; }
-    if (r2 <= 1e-12f) return false;
+    if (!(r2 > 1e-12f)) { e = INFINITY; g = 0.f; return true; }
     const float ir = rsqrt(r2), ir2 = ir * ir, sg = A.p.y + B.y, ep4 = A.p.z * B.z, s2 = sg * sg * ir2, s6 = s2 * s2 * s2;
     const float qq = A.p.x * B.x * ir;
     e = fma(ep4, fma(s6, s6, -s6), qq); g = fma(6.f * ep4, s6 * fma(2.f, s6, -1.f), qq) * ir2;
@@ -59,7 +59,8 @@ struct RxHydrogen {
   static I i(constant RxTilesArgs& a, int k) { return {(uint)a.mobile[k]}; }
   static J j(constant RxTilesArgs& a, int k) { return {(uint)a.mobile[k]}; }
   template <bool NEAR> static bool pair(thread const I& A, threadgroup const J& B, int, int, float r2, thread float& e, thread float& g) {
-    if (!(A.m | B.m) || r2 <= 1e-12f || r2 >= 1.f) return false;
+    if (!(A.m | B.m) || r2 >= 1.f) return false;
+    if (!(r2 > 1e-12f)) { e = INFINITY; g = 0.f; return true; }
     const float ir2 = 1.f / r2; e = 0.01f * ir2 * ir2; g = 4.f * e * ir2; return true;
   }
 };

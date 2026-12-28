@@ -28,7 +28,7 @@ void closeOut(FILE* f, const std::string& path);
 void* alloc(size_t bytes);                  // zero-filled
 void release(const void* p);                // (kept alive until the work issued so far is done)
 template <class T> T* allocT(size_t n) { return (T*)alloc(n * sizeof(T)); }
-// RAII guard for local device buffers so throws (e.g. JobFailure in --serve) release them
+// RAII guard for local device buffers so early returns and std::exception unwinds release them
 template <class T> struct DeviceBufGuard {
   T* p = nullptr;
   DeviceBufGuard() = default;
