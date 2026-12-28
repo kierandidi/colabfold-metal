@@ -31,7 +31,7 @@ void Model::retire(const std::string& name) {
   Tensor& x = it->second;
   if (!x.owned) return;
   for (const void* p : {(const void*)x.f16, (const void*)x.f32}) if (p) release(p);   // (its own, and any conversion)
-  weightHeld -= x.n * (x.f16 ? 2 : 4);
+  weightHeld -= x.n * (x.f32 && !x.madeF32 ? 4 : 2);
   x.f16 = nullptr; x.f32 = nullptr; x.i32 = nullptr; x.madeF32 = false;
 }
 // The walk's allocations rebuilt without the retired tensors (the live ones copied over in stream order, the old
@@ -450,9 +450,9 @@ std::map<std::string, Src> blobSources(const std::string& blob, int32_t* convent
     size_t at = 0;
     for (;;) {
       int32_t h[5];
-      size_t got = fread(h, 4, 5, f);
-      if (got == 0) break;
-      if (got != 5) { fclose(f); die("%s: a truncated record", shard.c_str()); }
+      size_t got = fread(h, 1, 20, f);
+      if (got == 0 && !ferror(f)) break;
+      if (got != 20) { fclose(f); die("%s: a truncated record", shard.c_str()); }
       if (h[0] < 0 || h[1] < 0 || h[2] < 0 || h[3] < 0 ||
           h[0] > (1 << 24) || h[1] > (1 << 24) || h[2] > (1 << 24) || h[3] > 64) {
         fclose(f);

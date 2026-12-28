@@ -168,7 +168,7 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
   double t0 = now();
   Trunk t{};
   t.L = (int)M.meta("meta/tokens"); t.N = (int)M.meta("meta/msa_rows"); t.E = (int)M.meta("meta/extra_rows");
-  if (t.L <= 0 || t.N < 0 || t.E < 0)
+  if (t.L <= 0 || t.N <= 0 || t.E < 0)
     die("af2: invalid input dimensions (tokens=%d, msa_rows=%d, extra_rows=%d)", t.L, t.N, t.E);
   t.opmFirst = M.meta("meta/opm_first", 0) != 0;
   int templates = (int)M.meta("meta/templates", 0);

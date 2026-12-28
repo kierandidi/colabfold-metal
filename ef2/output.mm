@@ -37,6 +37,10 @@ void writePdb(const std::string& templatePath, const std::string& out, const std
   while (std::getline(*in, line)) {
     if ((line.rfind("ATOM", 0) == 0 || line.rfind("HETATM", 0) == 0) && line.size() >= 66) {
       int atom = (int)lround(atof(line.substr(30, 8).c_str())) * 1000 + (int)lround(atof(line.substr(38, 8).c_str()));
+      if (atom < 0 || (size_t)atom >= x.size() / 3 || (bfactor && (size_t)atom >= bfactor->size())) {
+        fclose(f);
+        die("%s: atom index %d out of range for %zu atoms", templatePath.c_str(), atom, x.size() / 3);
+      }
       char coords[64];
       snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f  1.00%6.2f", x[atom * 3], x[atom * 3 + 1], x[atom * 3 + 2],
                bfactor ? (*bfactor)[atom] : 0.0);
@@ -68,7 +72,6 @@ void writeConfidences(const std::string& pdb, int T, const Confidence& conf, con
   bool chains = false; for (int t = 1; t < T; ++t) chains |= asym[t] != asym[0];
   int first = *std::min_element(asym.begin(), asym.end());
   FILE* f = mt::openOut(stem + "_confidences.json");
-  if (!f) die("cannot write %s_confidences.json", stem.c_str());
   {
     std::string j = "{\"pae\": ";
     appendMatrix2(j, conf.pae.data(), T);

@@ -37,7 +37,7 @@ struct Json {
         if (c == 'n') out += '\n'; else if (c == 't') out += '\t'; else if (c == 'r') out += '\r';
         else if (c == 'b') out += '\b'; else if (c == 'f') out += '\f';
         else if (c == 'u') {
-          if (i + 4 >= s.size()) throw std::runtime_error("JSON short \\u escape");
+          if (s.size() - i <= 4) throw std::runtime_error("JSON short \\u escape");
           for (size_t k = 1; k <= 4; ++k)
             if (!isxdigit((unsigned char)s[i + k])) throw std::runtime_error("JSON invalid \\u escape");
           unsigned code = (unsigned)strtoul(s.substr(i + 1, 4).c_str(), nullptr, 16); i += 4;

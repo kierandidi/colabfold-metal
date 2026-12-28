@@ -212,7 +212,12 @@ void writeConfidences(const std::string& dir, const std::string& pdb, int T, con
     if (!in) die("no %s/confidence.template.json (the featuriser writes it)", dir.c_str());
     rawJson.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   }
-  Json j = Json::parse(rawJson);
+  Json j;
+  try {
+    j = Json::parse(rawJson);
+  } catch (const std::exception& e) {
+    die("invalid %s/confidence.template.json: %s", dir.c_str(), e.what());
+  }
   const Json* tokField = j.get("tokens");
   const Json* idsField = j.get("token_chain_ids");
   const Json* resField = j.get("token_res_ids");

@@ -1346,12 +1346,12 @@ kernel void ef2_row_pool(constant RowPoolArgs& a [[buffer(0)]], uint3 tg [[threa
 kernel void ef2_plddt_atom(constant PlddtArgs& a [[buffer(0)]], uint3 tg [[threadgroup_position_in_grid]],
                            uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
                            uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float red[4];
   uint at = tg.x;
   if (a.bins == 0) { if (tid == 0) a.plddt[at] = 0.f; return; }
   device const float* s = a.s + (ulong)(uint)a.atomToToken[at] * a.C;
   device const float* tb = a.table + (ulong)a.slot[at] * a.C * a.bins;
   if (a.bins <= 64) {
-    threadgroup float red[4];
     float lg = -INFINITY, mx = -INFINITY;
     if (tid < a.bins) {
       float acc = 0;
@@ -1373,7 +1373,6 @@ kernel void ef2_plddt_atom(constant PlddtArgs& a [[buffer(0)]], uint3 tg [[threa
     if (tid == 0) a.plddt[at] = (red[2] + red[3]) / (red[0] + red[1]);
     return;
   }
-  threadgroup float red[4];
   float mx = -INFINITY;
   for (uint b = tid; b < a.bins; b += 64) {
     float acc = 0;

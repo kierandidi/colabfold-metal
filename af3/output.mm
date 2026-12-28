@@ -229,7 +229,19 @@ void setOutputInput(const std::string& dir) {
     af3out::TEMPLATE_PDB.assign((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
     af3out::HAS_TEMPLATE_PDB = true;
   }
-  if (mt::M.has("batch.asymId")) af3out::foldAtoms();
+  if (mt::M.has("batch.asymId")) {
+    const int n = (int)mt::M.meta("batch.tokens", 0), dense = (int)mt::M.meta("batch.dense", 0);
+    if (n <= 0 || dense <= 0) mt::die("af3: invalid input dimensions (tokens=%d, dense=%d)", n, dense);
+    if (af3out::HAS_TEMPLATE_PDB) {
+      std::istringstream checkTf(af3out::TEMPLATE_PDB);
+      for (const auto& a : af3out::pdbAtoms(checkTf, nullptr)) {
+        const size_t token = a.slot / (size_t)dense;
+        if (token >= (size_t)n)
+          mt::die("af3: template.pdb atom slot %zu out of range for tokens=%d dense=%d", a.slot, n, dense);
+      }
+    }
+    af3out::foldAtoms();
+  }
 }
 std::vector<size_t> writeStructure(const std::string& path, const std::vector<float>& x, const float* bfactors) {
   return af3out::writeStructure(path, x, bfactors);
