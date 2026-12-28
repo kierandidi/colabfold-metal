@@ -31,20 +31,36 @@ def _centre(v):
     return [[r[k] - c[k] for k in range(3)] for r in v]
 
 
-def _jacobi4(a):
+def _two_sum(a, b):
+    s = a + b
+    v = s - a
+    return s, (a - (s - v)) + (b - v)
+
+
+def _sum3_hi_lo(a, b, c):
+    xs = sorted((a, b, c), key=abs, reverse=True)
+    s1, e1 = _two_sum(xs[1], xs[2])
+    s, e2 = _two_sum(xs[0], s1)
+    return s, e1 + e2
+
+
+def _jacobi4(a, diag_lo=None):
     """Largest-eigenvalue unit eigenvector of a real symmetric 4 x 4 matrix (Jacobi rotations)."""
     m = [row[:] for row in a]
+    b = [a[i][i] for i in range(4)]
+    z = list(diag_lo) if diag_lo is not None else [0.0, 0.0, 0.0, 0.0]
     v = [[1.0 if i == j else 0.0 for j in range(4)] for i in range(4)]
     for _ in range(64):
-        p, q, top = 0, 1, 0.0
+        p, q, top = -1, -1, 0.0
         for i in range(4):
             for j in range(i + 1, 4):
                 val = abs(m[i][j])
-                if val > top:
+                diff = (b[j] - b[i]) + (z[j] - z[i])
+                if val > 0.0 and val > 1e-15 * abs(diff) and val > top:
                     p, q, top = i, j, val
-        if top <= 1e-16:
+        if p < 0:
             break
-        diff = m[q][q] - m[p][p]
+        diff = (b[q] - b[p]) + (z[q] - z[p])
         if abs(m[p][q]) <= 1e-30 * abs(diff):
             t = m[p][q] / diff
         else:
@@ -52,9 +68,11 @@ def _jacobi4(a):
             t = (1.0 if tau >= 0.0 else -1.0) / (abs(tau) + math.hypot(1.0, tau))
         c = 1.0 / math.hypot(1.0, t)
         s = t * c
-        mpq = m[p][q]
-        m[p][p] -= t * mpq
-        m[q][q] += t * mpq
+        h = t * m[p][q]
+        z[p] -= h
+        z[q] += h
+        m[p][p] = b[p] + z[p]
+        m[q][q] = b[q] + z[q]
         m[p][q] = m[q][p] = 0.0
         for k in range(4):
             if k != p and k != q:
@@ -65,7 +83,10 @@ def _jacobi4(a):
             vkp, vkq = v[k][p], v[k][q]
             v[k][p] = c * vkp - s * vkq
             v[k][q] = s * vkp + c * vkq
-    best = max(range(4), key=lambda i: m[i][i])
+    best = 0
+    for i in range(1, 4):
+        if (b[i] - b[best]) + (z[i] - z[best]) > 0.0:
+            best = i
     vec = [v[k][best] for k in range(4)]
     norm = math.sqrt(sum(x * x for x in vec))
     return [x / norm for x in vec] if norm > 0.0 else [1.0, 0.0, 0.0, 0.0]
@@ -75,9 +96,9 @@ def _quat_rot(q):
     """Proper 3 x 3 rotation matrix from unit quaternion (w, x, y, z)."""
     w, x, y, z = q
     return [
-        [w * w + x * x - y * y - z * z, 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)],
-        [2.0 * (x * y + w * z), w * w - x * x + y * y - z * z, 2.0 * (y * z - w * x)],
-        [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), w * w - x * x - y * y + z * z],
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)],
+        [2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x)],
+        [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)],
     ]
 
 
@@ -120,7 +141,7 @@ def _chains(path):
 
 
 def ca(path, chain=None):
-    """{(residue number, insertion code): (name, xyz)} for one chain (the first one by default)."""
+    """{residue number (with insertion code if present): (name, xyz)} for one chain."""
     out = {}
     with open(path) as f:
         for line in f:
@@ -132,7 +153,9 @@ def ca(path, chain=None):
                 chain = line[21]
             if line[21] != chain:
                 continue
-            key = (int(line[22:26]), line[26] if len(line) > 26 else " ")
+            number = int(line[22:26])
+            ins = line[26] if len(line) > 26 else " "
+            key = (number, ins) if ins != " " else number
             if key in out:
                 continue          # an alternate location: the first one counts
             out[key] = (line[17:20], [float(line[30:38]), float(line[38:46]), float(line[46:54])])
@@ -143,7 +166,10 @@ def paired(pred, ref):
     """CA pairs by aligning the two chains' residue-name sequences (a gap or a numbering jump in
     the reference shifts no residue), and the predicted chain's CAs in order."""
     import difflib
-    pk, rk = sorted(pred), sorted(ref)
+    # Stable sort keeps insertions at the same number in file order.
+    def number(k):
+        return k[0] if isinstance(k, tuple) else k
+    pk, rk = sorted(pred, key=number), sorted(ref, key=number)
     match = difflib.SequenceMatcher(None, [pred[k][0] for k in pk], [ref[k][0] for k in rk], autojunk=False)
     pairs = [(pk[a + i], rk[b + i]) for a, b, size in match.get_matching_blocks() for i in range(size)]
     p = [pred[i][1] for i, _ in pairs]
@@ -163,6 +189,8 @@ def kabsch_rmsd(p, q):
         p = p - p.mean(0)
         q = q - q.mean(0)
         scale = float(max(np.abs(p).max(), np.abs(q).max()))
+        if not math.isfinite(scale):
+            raise ValueError("non-finite coordinates")
         if scale == 0.0:
             return 0.0
         ps = p / scale
@@ -177,23 +205,28 @@ def kabsch_rmsd(p, q):
         raise ValueError("non-finite coordinates")
     p, q = _centre(p), _centre(q)
     scale = max(max(abs(v) for row in p for v in row), max(abs(v) for row in q for v in row))
+    if not math.isfinite(scale):
+        raise ValueError("non-finite coordinates")
     if scale == 0.0:
         return 0.0
-    inv_scale = 1.0 / scale
-    ps = [[v * inv_scale for v in row] for row in p]
-    qs = [[v * inv_scale for v in row] for row in q]
+    ps = [[v / scale for v in row] for row in p]
+    qs = [[v / scale for v in row] for row in q]
     n = len(ps)
     h = [[sum(ps[t][i] * qs[t][j] for t in range(n)) for j in range(3)] for i in range(3)]
     sxx, sxy, sxz = h[0]
     syx, syy, syz = h[1]
     szx, szy, szz = h[2]
+    d0, e0 = _sum3_hi_lo(sxx, syy, szz)
+    d1, e1 = _sum3_hi_lo(sxx, -syy, -szz)
+    d2, e2 = _sum3_hi_lo(-sxx, syy, -szz)
+    d3, e3 = _sum3_hi_lo(-sxx, -syy, szz)
     kmat = [
-        [sxx + syy + szz, syz - szy, szx - sxz, sxy - syx],
-        [syz - szy, sxx - syy - szz, sxy + syx, szx + sxz],
-        [szx - sxz, sxy + syx, -sxx + syy - szz, syz + szy],
-        [sxy - syx, szx + sxz, syz + szy, -sxx - syy + szz],
+        [d0, syz - szy, szx - sxz, sxy - syx],
+        [syz - szy, d1, sxy + syx, szx + sxz],
+        [szx - sxz, sxy + syx, d2, syz + szy],
+        [sxy - syx, szx + sxz, syz + szy, d3],
     ]
-    rot = _quat_rot(_jacobi4(kmat))
+    rot = _quat_rot(_jacobi4(kmat, [e0, e1, e2, e3]))
     err2 = 0.0
     for t in range(n):
         pt, qt = ps[t], qs[t]
@@ -216,8 +249,8 @@ def main():
         for k, rc in enumerate(refChains):
             pk, rk, order = paired(ca(sys.argv[1], predChains[k]), ca(sys.argv[2], rc))
             steps = _steps(order)
-            med = f"{_median(steps):.3f}" if steps else "n/a"
-            alone.append(f"{rc} {kabsch_rmsd(pk, rk):.3f} A over {len(pk)} (CA-CA median {med})")
+            median = f"{_median(steps):.3f}" if steps else "-"
+            alone.append(f"{rc} {kabsch_rmsd(pk, rk):.3f} A over {len(pk)} (CA-CA median {median})")
             ps.append(pk); rs.append(rk)
         cat = (lambda xs: np.concatenate(xs)) if np is not None else (lambda xs: [r for x in xs for r in x])
         print(f"complex CA RMSD {kabsch_rmsd(cat(ps), cat(rs)):.3f} A over "
@@ -226,11 +259,8 @@ def main():
     p, r, chainOrder = paired(ca(sys.argv[1]), ca(sys.argv[2] if len(sys.argv) > 2 else "fixtures/6mrr-crystal.pdb",
                                                   refChains[0]))
     steps = _steps(chainOrder)
-    if steps:
-        spacing = f"CA-CA median {_median(steps):.3f} min {min(steps):.3f} max {max(steps):.3f}"
-    else:
-        spacing = "CA-CA median n/a min n/a max n/a"
-    print(f"CA RMSD {kabsch_rmsd(p, r):.3f} A over {len(p)}   {spacing}")
+    stats = f"{_median(steps):.3f} min {min(steps):.3f} max {max(steps):.3f}" if steps else "- min - max -"
+    print(f"CA RMSD {kabsch_rmsd(p, r):.3f} A over {len(p)}   CA-CA median {stats}")
 
 
 if __name__ == "__main__":

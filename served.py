@@ -96,30 +96,33 @@ def _cif_atoms(path):
         for raw in f:
             line = raw.strip()
             if not line or line.startswith("#"):
-                if in_loop and out:
-                    break
-                in_loop = False
-                cols = []
                 continue
-            if line == "loop_":
+            low = line.lower()
+            if low == "loop_":
                 if in_loop and out:
                     break
                 in_loop = True
+                cols = []
+                continue
+            if low.startswith(("data_", "save_")) or low in ("stop_", "global_"):
+                if in_loop and out:
+                    break
+                in_loop = False
                 cols = []
                 continue
             if in_loop and line.startswith("_atom_site."):
                 cols.append(line[len("_atom_site."):])
                 continue
             if in_loop and cols:
-                if line.startswith(("_", "data_", "save_")):
+                if line.startswith("_"):
                     if out:
                         break
                     in_loop = False
                     cols = []
                     continue
                 toks = _cif_tokenize(line)
-                if len(toks) < len(cols):
-                    continue
+                if len(toks) != len(cols):
+                    raise ValueError(f"malformed _atom_site row in {path} ({len(toks)} != {len(cols)} columns)")
                 row = dict(zip(cols, toks))
                 if row.get("group_PDB") not in ("ATOM", "HETATM", None):
                     continue
@@ -155,13 +158,29 @@ def _reject_nonfinite(tok):
 def compare(cold, warm):
     """The warm fold's atoms against the cold one's, in place (no superposition: one seed, one frame): (rms, max) or
     a problem."""
-    a, b = atoms(cold), atoms(warm)
+    try:
+        a, b = atoms(cold), atoms(warm)
+    except ValueError as e:
+        return str(e)
     if not a or not b:
         return f"empty structure ({len(a)} cold atoms, {len(b)} warm)"
     if len(a) != len(b) or any(x[0] != y[0] for x, y in zip(a, b)):
         return f"{len(b)} atoms where the cold fold has {len(a)} (or in another order)"
     d = [math.dist(x[1:], y[1:]) for x, y in zip(a, b)]
+    if any(not math.isfinite(v) for v in d):
+        return "non-finite coordinates"
     return math.sqrt(sum(v * v for v in d) / len(d)), max(d)
+
+
+def same_bytes(left, right):
+    """Compare even quadratic confidence matrices with bounded host memory."""
+    with open(left, "rb") as a, open(right, "rb") as b:
+        while True:
+            block = a.read(1024 * 1024)
+            if block != b.read(1024 * 1024):
+                return False
+            if not block:
+                return True
 
 
 def check_outputs(port, flags, cold, out, server_flags=()):
@@ -186,13 +205,16 @@ def check_outputs(port, flags, cold, out, server_flags=()):
         return detail
 
     def identical(suffix):
+        left, right = cold_stem + suffix, out_stem + suffix
         try:
-            with open(cold_stem + suffix, "rb") as a, open(out_stem + suffix, "rb") as b:
-                ba, bb = a.read(), b.read()
+            same = same_bytes(left, right)
             if suffix.endswith(".json"):
-                json.loads(ba.decode("utf-8"), parse_constant=_reject_nonfinite)
-                json.loads(bb.decode("utf-8"), parse_constant=_reject_nonfinite)
-            if ba != bb:
+                with open(left, "r", encoding="utf-8") as a:
+                    json.load(a, parse_constant=_reject_nonfinite)
+                if not same:
+                    with open(right, "r", encoding="utf-8") as b:
+                        json.load(b, parse_constant=_reject_nonfinite)
+            if not same:
                 problems.append(f"{suffix} differs from its cold fold")
         except (OSError, ValueError) as e:
             problems.append(f"{suffix}: {e}")
@@ -267,7 +289,14 @@ def check_outputs(port, flags, cold, out, server_flags=()):
     return detail, problems
 
 
-def served(port, server, cases, tmp):
+def _read_text(path):
+    with open(path) as f:
+        return f.read()
+
+
+def served(port, server, cases, tmp, startup_timeout=300):
+    if not cases:
+        return [f"{port}: no cases to run"]
     problems = []
     root = os.path.join(tmp, f"served-{port}")
     shutil.rmtree(root, ignore_errors=True)
@@ -284,50 +313,60 @@ def served(port, server, cases, tmp):
             problems.append(f"{name}: featurising failed: {(p.stdout + p.stderr).strip()[-300:]}")
     if problems:
         return problems
-    log = open(os.path.join(root, "server.log"), "w")
-    proc = subprocess.Popen([*server, f"--serve={jobs}"], cwd=REPO, stdout=log, stderr=subprocess.STDOUT)
-    try:
-        while "serving" not in open(log.name).read():
-            if proc.poll() is not None:
-                return [f"the {port} server exited: {open(log.name).read()[-400:]}"]
-            time.sleep(0.05)
-        order = list(cases) + [cases[0]]                  # ...and the first again, after everything else
-        for k, (name, featurise, fold, cold) in enumerate(order):
-            ext = _split_ext(cold)[1]
-            out = os.path.join(root, f"{name}-{k}{ext}")
-            job = os.path.join(jobs, f"{k:03d}")
-            with open(job + ".tmp", "w") as f:
-                f.write("\n".join([os.path.join(root, name), f"--out={out}", *fold]) + "\n")
-            os.rename(job + ".tmp", job + ".job")
-            while not os.path.exists(job + ".done"):
+    log_path = os.path.join(root, "server.log")
+    with open(log_path, "w") as log:
+        proc = subprocess.Popen([*server, f"--serve={jobs}"], cwd=REPO, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + startup_timeout
+            while "serving" not in _read_text(log_path):
                 if proc.poll() is not None:
-                    said = open(job + ".log").read().strip() if os.path.exists(job + ".log") else ""
-                    print(f"  served #{k + 1:<2d} {name:24s} the server died", flush=True)
-                    return problems + [f"{name} (served #{k + 1}, after {', '.join(c[0] for c in order[:k]) or 'nothing'}):"
-                                       f" the {port} server died: {(said or open(log.name).read())[-400:]}"]
-                time.sleep(0.01)
-            code = int(open(job + ".done").read())
-            said = open(job + ".log").read() if os.path.exists(job + ".log") else ""
-            if code or not os.path.exists(out):
-                problems.append(f"{name} (served #{k + 1}): exit {code}: {said.strip()[-300:]}")
-                print(f"  served #{k + 1:<2d} {name:24s} FAILED", flush=True)
-                continue
-            detail, errors = check_outputs(port, [*featurise, *fold], cold, out, server_flags=server[1:])
-            print(f"  served #{k + 1:<2d} {name:24s} against its cold fold: "
-                  + (f"FAILED: {errors[0]}" if errors else f"{detail}  ok"), flush=True)
-            if errors:
-                after = ", ".join(c[0] for c in order[:k]) or "nothing"
-                problems.extend(f"{name} (served #{k + 1}, after {after}): {e}" for e in errors)
-    finally:
-        if proc.poll() is None:
-            with open(os.path.join(jobs, "~quit.tmp"), "w") as f:
-                f.write("quit\n")
-            os.rename(os.path.join(jobs, "~quit.tmp"), os.path.join(jobs, "~quit.job"))
-            try:
-                proc.wait(60)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-        log.close()
+                    return [f"the {port} server exited: {_read_text(log_path)[-400:]}"]
+                if time.monotonic() >= deadline:
+                    return [f"the {port} server did not start within {startup_timeout}s: {_read_text(log_path)[-400:]}"]
+                time.sleep(0.05)
+            order = list(cases) + [cases[0]]                  # ...and the first again, after everything else
+            for k, (name, featurise, fold, cold) in enumerate(order):
+                ext = _split_ext(cold)[1]
+                out = os.path.join(root, f"{name}-{k}{ext}")
+                job = os.path.join(jobs, f"{k:03d}")
+                with open(job + ".tmp", "w") as f:
+                    f.write("\n".join([os.path.join(root, name), f"--out={out}", *fold]) + "\n")
+                os.rename(job + ".tmp", job + ".job")
+                while not os.path.exists(job + ".done"):
+                    if proc.poll() is not None:
+                        said = _read_text(job + ".log").strip() if os.path.exists(job + ".log") else ""
+                        print(f"  served #{k + 1:<2d} {name:24s} the server died", flush=True)
+                        return problems + [f"{name} (served #{k + 1}, after {', '.join(c[0] for c in order[:k]) or 'nothing'}):"
+                                           f" the {port} server died: {(said or _read_text(log_path))[-400:]}"]
+                    time.sleep(0.01)
+                raw_code = _read_text(job + ".done")
+                try:
+                    code = int(raw_code)
+                except ValueError:
+                    problems.append(f"{name} (served #{k + 1}): invalid exit status {raw_code!r}")
+                    print(f"  served #{k + 1:<2d} {name:24s} FAILED", flush=True)
+                    continue
+                said = _read_text(job + ".log") if os.path.exists(job + ".log") else ""
+                if code or not os.path.exists(out):
+                    problems.append(f"{name} (served #{k + 1}): exit {code}: {said.strip()[-300:]}")
+                    print(f"  served #{k + 1:<2d} {name:24s} FAILED", flush=True)
+                    continue
+                detail, errors = check_outputs(port, [*featurise, *fold], cold, out, server_flags=server[1:])
+                print(f"  served #{k + 1:<2d} {name:24s} against its cold fold: "
+                      + (f"FAILED: {errors[0]}" if errors else f"{detail}  ok"), flush=True)
+                if errors:
+                    after = ", ".join(c[0] for c in order[:k]) or "nothing"
+                    problems.extend(f"{name} (served #{k + 1}, after {after}): {e}" for e in errors)
+        finally:
+            if proc.poll() is None:
+                with open(os.path.join(jobs, "~quit.tmp"), "w") as f:
+                    f.write("quit\n")
+                os.rename(os.path.join(jobs, "~quit.tmp"), os.path.join(jobs, "~quit.job"))
+                try:
+                    proc.wait(60)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
     return problems
 
 
@@ -338,6 +377,8 @@ def batched(port, command, cases, tmp):
     folding and the batch exiting 1.
       command  the standalone and the flags every line shares ([.../cf-af3, --model=boltz2, ...])
       cases    [(name, the line's flags (its input's and its own settings), the cold fold's PDB)]"""
+    if not cases:
+        return [f"{port}: no cases to run"]
     root = os.path.join(tmp, f"batch-{port}-{len(cases)}-{cases[0][0]}")
     shutil.rmtree(root, ignore_errors=True)
     os.makedirs(root)
@@ -377,6 +418,10 @@ def batched(port, command, cases, tmp):
 def batch_arm(port, cases, tmp, shared=()):
     """A gate's `batch` arm: its fold cases [(name, flags, cold PDB)] as one --batch a model (--model is the command's),
     each held to its cold fold (batched above). Prints and returns the number of problems."""
+    if not cases:
+        print(f"{'batch':24s} FAILED: {port}: no cases to run", flush=True)
+        print(f"{'batch':24s} 1 problem(s)", flush=True)
+        return 1
     by_model = {}
     for name, flags, cold in cases:
         model = next((f for f in flags if f.startswith("--model=")), None)
