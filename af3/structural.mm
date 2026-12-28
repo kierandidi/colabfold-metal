@@ -40,6 +40,9 @@ Structural expandStructural(Trunk& t) {
   // the pair: each structural pair through the matrix its two roles name (49 of them), one GEMM per matrix over the
   // pairs sorted by it
   const int* hr = M.hostI("structural.role");
+  for (int i = 0; i < n; ++i)
+    if (hr[i] < 0 || hr[i] >= ROLES)
+      die("af3: structural.role[%d] = %d out of range [0, %d)", i, hr[i], ROLES);
   std::vector<int> order(pairs), start(ROLES * ROLES + 1, 0);
   for (size_t ij = 0; ij < pairs; ++ij) ++start[hr[ij / n] * ROLES + hr[ij % n] + 1];
   for (int k = 0; k < ROLES * ROLES; ++k) start[k + 1] += start[k];

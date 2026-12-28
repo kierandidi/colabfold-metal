@@ -10,6 +10,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -25,6 +26,8 @@ struct HostModel {        // what scores.cuh reads off `M`: the input's bytes on
 };
 HostModel M;
 std::string DATA_DIR;
+std::string TEMPLATE_PDB;
+bool HAS_TEMPLATE_PDB = false;
 std::vector<size_t> writePdb(const std::string& path, const std::vector<float>& x, const float* bfactors);
 #ifndef LF_TLS
 #define LF_TLS        // (cuda/af2's per-thread globals: one fold a process here)
@@ -38,11 +41,15 @@ std::vector<size_t> writePdb(const std::string& path, const std::vector<float>& 
   // (the structure's coordinates checked before a record reads one: cuda/af3's 11e4b10)
   const size_t atomSlots = (size_t)M.meta("batch.tokens") * (size_t)M.meta("batch.dense");
   if (x.size() < atomSlots * 3) die("the structure to write has %zu coordinates where %zu atom slots want %zu", x.size(), atomSlots, atomSlots * 3);
-  std::ifstream tf(DATA_DIR + "/template.pdb");
+  std::istringstream cachedTf;
+  std::ifstream diskTf;
+  std::istream* tf = nullptr;
+  if (HAS_TEMPLATE_PDB) { cachedTf.str(TEMPLATE_PDB); tf = &cachedTf; }
+  else { diskTf.open(DATA_DIR + "/template.pdb"); if (diskTf) tf = &diskTf; }
   if (tf) {
     FILE* f = mt::openOut(path);
     std::string line;
-    while (std::getline(tf, line)) {
+    while (std::getline(*tf, line)) {
       if (line.size() >= 66 && (!line.compare(0, 4, "ATOM") || !line.compare(0, 6, "HETATM"))) {
         const size_t spill = templateSpill(line);
         size_t slot = (size_t)std::lround(std::stod(line.substr(30, 8 + spill)));
@@ -54,7 +61,7 @@ std::vector<size_t> writePdb(const std::string& path, const std::vector<float>& 
       }
       fprintf(f, "%s\n", line.c_str());
     }
-    fclose(f);
+    mt::closeOut(f, path);
     return order;
   }
   static const char* RES[20] = {"ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
@@ -81,7 +88,7 @@ std::vector<size_t> writePdb(const std::string& path, const std::vector<float>& 
               x[i * 3 + 1], x[i * 3 + 2], 1.0, bfactors ? bfactors[i] : 0.0, el);
     }
   fprintf(f, "END\n");
-  fclose(f);
+  mt::closeOut(f, path);
   return order;
 }
 
@@ -122,7 +129,7 @@ void writeConfidences(const std::string& pdbPath, const std::vector<size_t>& ord
   j += "]}\n";
   FILE* f = mt::openOut(stem + "_confidences.json");
   fwrite(j.data(), 1, j.size(), f);
-  fclose(f);
+  mt::closeOut(f, stem + "_confidences.json");
   std::vector<int> chains;
   for (int i = 0; i < n; ++i) if (seq[i] > 0 && std::find(chains.begin(), chains.end(), asym[i]) == chains.end()) chains.push_back(asym[i]);
   std::sort(chains.begin(), chains.end());
@@ -208,11 +215,22 @@ void writeConfidences(const std::string& pdbPath, const std::vector<size_t>& ord
   fprintf(f, "  \"ptm\": %.2f,\n  \"ranking_score\": %.2f,\n", ptm, ranking);
   fprintf(f, "  \"fraction_disordered\": %.2f,\n  \"has_clash\": %.1f,\n  \"mean_plddt\": %.2f\n}\n", fractionDisorder,
           hasClashed ? 1.0 : 0.0, meanPlddt);
-  fclose(f);
+  mt::closeOut(f, stem + "_summary_confidences.json");
 }
 }  // namespace af3out
 
-void setOutputInput(const std::string& dir) { af3out::DATA_DIR = dir; ++af3out::SCORE_ATOMS_GEN; af3out::loadChainNames(dir); }   // (the job's chain ids, which the output files name chains by: cpp/structure.h)
+void setOutputInput(const std::string& dir) {
+  af3out::DATA_DIR = dir;
+  ++af3out::SCORE_ATOMS_GEN;
+  af3out::loadChainNames(dir);   // (the job's chain ids, which the output files name chains by: cpp/structure.h)
+  af3out::TEMPLATE_PDB.clear();
+  af3out::HAS_TEMPLATE_PDB = false;
+  if (std::ifstream tf(dir + "/template.pdb"); tf) {
+    af3out::TEMPLATE_PDB.assign((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
+    af3out::HAS_TEMPLATE_PDB = true;
+  }
+  if (mt::M.has("batch.asymId")) af3out::foldAtoms();
+}
 std::vector<size_t> writeStructure(const std::string& path, const std::vector<float>& x, const float* bfactors) {
   return af3out::writeStructure(path, x, bfactors);
 }

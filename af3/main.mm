@@ -14,6 +14,7 @@
 #include "standalone_api.h"
 #include "msa_draw.h"
 #include <unistd.h>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -399,7 +400,7 @@ int foldInput(const std::string& dir, Options o) {
     FILE* rf = openOut(stem + "_ranking_scores.csv");
     fprintf(rf, "seed,sample,ranking_score\n");
     for (auto& r : ranking) fprintf(rf, "%s\n", r.c_str());
-    fclose(rf);
+    closeOut(rf, stem + "_ranking_scores.csv");
     printf("  best: seed %llu sample %d\n", (unsigned long long)bestSeed, bestSample);
   }
   std::vector<size_t> order;
@@ -533,9 +534,15 @@ int foldMain(int argc, char** argv) {
   printf("weights: %.0f ms\n", ms(t0));
   if (memoryReport()) { mt::sync(); printf("memory: weights %.0f MB, allocated %.0f MB, live peak %.0f MB\n", M.weightBytes() / 1e6, allocated() / 1e6, peakLive() / 1e6); }
   if (waitInput) {      // the featuriser writes model.idx last (by a rename), or model.failed
-    std::string idx = std::string(argv[1]) + "/model.idx", failed = std::string(argv[1]) + "/model.failed";
+    std::string dir = argv[1];
+    std::string idx = dir + "/model.idx", failed = dir + "/model.failed";
+    const pid_t parent = getppid();
+    bool dirSeen = false;
     while (access(idx.c_str(), R_OK) != 0) {
       if (access(failed.c_str(), F_OK) == 0) { fprintf(stderr, "af3: the input's export failed\n"); return 1; }
+      if (getppid() != parent) { fprintf(stderr, "af3: its parent is gone while waiting for %s\n", dir.c_str()); return 1; }
+      if (access(dir.c_str(), F_OK) == 0) dirSeen = true;
+      else if (dirSeen && errno == ENOENT) { fprintf(stderr, "af3: %s is gone\n", dir.c_str()); return 1; }
       usleep(1000);
     }
   }

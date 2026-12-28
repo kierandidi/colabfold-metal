@@ -621,7 +621,7 @@ constant float CHI_PI_PERIODIC[21 * 4] = {
 kernel void af2_template_torsion(LF_ARGS(TorsionFeatArgs)) {
   uint i = (uint)LF_INDEX;
   if (i >= a.L) return;
-  int aaRaw = a.aatype[i], aa = min(aaRaw, 20);
+  int aaRaw = a.aatype[i], aa = max(0, min(aaRaw, 20));
   device const float* p = a.pos + (ulong)i * 37 * 3; device const float* m = a.mask + (ulong)i * 37;
   float prev[9], pm[3];
   for (int k = 0; k < 9; ++k) prev[k] = i > 0 ? a.pos[(ulong)(i - 1) * 37 * 3 + k] : 0.f;     // (N, CA, C of the residue before)

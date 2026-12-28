@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -167,6 +168,8 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
   double t0 = now();
   Trunk t{};
   t.L = (int)M.meta("meta/tokens"); t.N = (int)M.meta("meta/msa_rows"); t.E = (int)M.meta("meta/extra_rows");
+  if (t.L <= 0 || t.N < 0 || t.E < 0)
+    die("af2: invalid input dimensions (tokens=%d, msa_rows=%d, extra_rows=%d)", t.L, t.N, t.E);
   t.opmFirst = M.meta("meta/opm_first", 0) != 0;
   int templates = (int)M.meta("meta/templates", 0);
   bool multimer = M.meta("meta/multimer", 0) != 0;
@@ -634,9 +637,15 @@ int foldMain(int argc, char** argv) {
     exit(0);
   }
   if (waitInput) {
-    std::string idx = std::string(argv[1]) + "/model.idx", failed = std::string(argv[1]) + "/model.failed";
+    std::string dir = argv[1];
+    std::string idx = dir + "/model.idx", failed = dir + "/model.failed";
+    const pid_t parent = getppid();
+    bool dirSeen = false;
     while (access(idx.c_str(), R_OK) != 0) {
       if (access(failed.c_str(), F_OK) == 0) { fprintf(stderr, "af2: the input's export failed\n"); return 1; }
+      if (getppid() != parent) { fprintf(stderr, "af2: its parent is gone while waiting for %s\n", dir.c_str()); return 1; }
+      if (access(dir.c_str(), F_OK) == 0) dirSeen = true;
+      else if (dirSeen && errno == ENOENT) { fprintf(stderr, "af2: %s is gone\n", dir.c_str()); return 1; }
       usleep(1000);
     }
   }

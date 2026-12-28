@@ -65,7 +65,11 @@ int relaxMain(int argc, char** argv) {
     auto t0 = std::chrono::steady_clock::now();
     RelaxResult r = relaxProtein(readPdb(text), opt);
     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::ofstream(out) << writePdb(r.relaxed);
+    {
+        std::ofstream os(out);
+        os << writePdb(r.relaxed);
+        if (!os.flush() || !os) { fprintf(stderr, "Error: cannot write %s\n", out.c_str()); return 1; }
+    }
     printf("{\"initial_energy\": %.4f, \"final_energy\": %.4f, \"rmsd\": %.4f, \"passes\": %d, \"evaluations\": %d, \"residues_with_violations\": %d, \"excluded\": %d, \"seconds\": %.3f}\n",
            r.einit, r.efinal, r.rmsd, r.passes, r.evaluations, r.violatingResidues, r.excluded, dt);
     return 0;

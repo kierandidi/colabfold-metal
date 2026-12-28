@@ -15,12 +15,14 @@ static RelIdx relIdx() {
 Trunk makeTrunk(const float* targetFeat, int msaCap) {
   Trunk t{};
   t.n = (int)M.meta("batch.tokens");
+  if (t.n <= 0) die("af3: invalid batch.tokens (%d)", t.n);
   t.C = metaI("trunk.embedder.pairChannels"); t.Cs = metaI("trunk.embedder.singleChannels");
   t.Cm = metaI("trunk.embedder.msaChannels"); t.F = metaI("trunk.embedder.targetFeatWidth");
   // S of the pool's P rows a pass: --msa=, and the featuriser's own batch.numMsa (AF3's num_msa, the page's depth)
   t.P = (int)M.meta("batch.sequences");
   t.S = std::min(t.P, msaCap);
   if (M.has("batch.numMsa")) t.S = std::min(t.S, (int)M.meta("batch.numMsa"));
+  if (t.P <= 0 || t.S <= 0) die("af3: invalid MSA depth (sequences=%d, S=%d)", t.P, t.S);
   // 🔴 A FRESH DRAW OF THOSE S EVERY PASS (AF3's shuffle_msa in each pass; cuda/af3 trunk.cuh drawMsa) - not for
   // chai-1, which does not shuffle, nor a batch read from an AF3 dump (no batch.numMsa): those keep the first S rows
   // 🔴 AND THE SLOT DRAW OVER IT, every fold's default (cuda/af3 trunk.cuh, msa_draw.h msaSlotSources): each chain's
@@ -826,6 +828,7 @@ static float contactAngstroms(int a, int b) {
   return BY_KIND[ka][kb];
 }
 static const int* contactBins(int n, int bins) {
+  if (bins < 3) die("af3: distogram requires at least 3 bins, got %d", bins);
   const int CLASSES = 23;
   // AF3's distogram breaks, as float32 - and OpenDDE's (v1 and v2), which run from 2.25 to 25.75 A
   // (opendde 1.1.1 config/model_base.py:255; colabfold-cuda 6c99cc1): AF3's range put the 8 A cut near 9 there

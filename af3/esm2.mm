@@ -85,16 +85,28 @@ static void embedChain(const int* ids, int n, float* out) {
 float* esmEmbeddings(int tokens, int& E) {
   E = (int)M.meta("e/esm2/embed/weights#1");
   const int* ids = M.hostI("esm.ids"); const int* lens = M.hostI("esm.chainLengths");
-  size_t chains = M.len("esm.chainLengths"), total = 0;
-  for (size_t c = 0; c < chains; ++c) total += lens[c];
+  const size_t idsLen = M.len("esm.ids");
+  const int vocab = (int)M.meta("e/esm2/embed/weights#0");
+  size_t chains = M.len("esm.chainLengths"), total = 0, needIds = 0;
+  for (size_t c = 0; c < chains; ++c) {
+    if (lens[c] < 0) die("af3: esm.chainLengths[%zu] = %d is negative", c, lens[c]);
+    const size_t L = (size_t)lens[c];
+    if (L > idsLen || needIds > idsLen - L || 2 > idsLen - needIds - L)
+      die("af3: esm.chainLengths exceeds esm.ids (%zu)", idsLen);
+    total += L;
+    needIds += L + 2;
+  }
+  for (size_t k = 0; k < needIds; ++k)
+    if (ids[k] < 0 || ids[k] >= vocab)
+      die("af3: esm.ids[%zu] = %d out of range [0, %d)", k, ids[k], vocab);
   float* rows = scratch<float>("esm.rows", std::max<size_t>(1, total) * E);
   size_t row = 0, at = 0;
   for (size_t c = 0; c < chains; ++c) {
     int L = lens[c];
-    int* d = scratch<int>("esm.ids", L + 2);
-    upload(d, ids + at, (size_t)(L + 2) * 4);
+    int* d = scratch<int>("esm.ids", (size_t)L + 2);
+    upload(d, ids + at, ((size_t)L + 2) * 4);
     embedChain(d, L, rows + row * E);
-    row += L; at += L + 2;
+    row += (size_t)L; at += (size_t)L + 2;
   }
   float* out = scratch<float>("esm.emb", (size_t)tokens * E);
   run1d("af3_gather_esm", (size_t)tokens * E, GatherEsmArgs{rows, M.i("esm.tokenRow"), out, (uint)tokens, (uint)E});
