@@ -22,8 +22,11 @@ void loadWeights(const std::string& dir) {
     const size_t slash = rec.rfind('/');
     if (slash == std::string::npos || !rec.compare(0, 9, "__meta__/")) continue;
     const std::string name = "w/" + rec.substr(0, slash) + "." + rec.substr(slash + 1);
-    long long n = 1;
-    for (long long d : shape) n *= d;
+    size_t n = 1;
+    for (long long d : shape) {
+      if (d < 0 || (d > 0 && n > SIZE_MAX / (size_t)d)) die("rfd4p: weight tensor shape overflow for %s", rec.c_str());
+      n *= (size_t)d;
+    }
     lines.push_back("b " + name + " " + rec + " 0 " + std::to_string(n));
     lines.push_back("m " + name + "#r " + std::to_string(shape.size()));
     for (size_t k = 0; k < shape.size(); ++k) lines.push_back("m " + name + "#" + std::to_string(k) + " " + std::to_string(shape[k]));

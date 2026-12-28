@@ -13,7 +13,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # git ls-files --recurse-submodules) has it empty
 [ -f "$here/cpp/featurise/featurise.cpp" ] || { echo "cpp/ is empty: run  git submodule update --init  (it is sokrypton/colabfold-cpp)" >&2; exit 1; }
 ports=("$@"); [ ${#ports[@]} -gt 0 ] || ports=(ef2)
-opt="${LOCALFOLD_METAL_OPT:--O2}"
+read -r -a opt_flags <<< "${LOCALFOLD_METAL_OPT:--O2}"
 flags=(-std=c++17 -fobjc-arc -Wall -Wno-unused-function -Wno-deprecated-declarations -Wno-unused-result)
 link=(-framework Metal -framework Foundation)
 build="$here/build"
@@ -39,9 +39,15 @@ PY
 zstd_lib="$build/zstd/libzstd-dec.a"
 if [ ! -f "$zstd_lib" ]; then
   zdir="$build/zstd"; mkdir -p "$zdir"
-  [ -f "$zdir/zstd.tar.gz" ] || curl -sL -o "$zdir/zstd.tar.gz" https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-1.5.6.tar.gz
-  echo "8c29e06cf42aacc1eafc4077ae2ec6c6fcb96a626157e0593d5e82a34fd403c1  $zdir/zstd.tar.gz" | shasum -a 256 -c - >/dev/null \
-    || { echo "zstd-1.5.6.tar.gz: checksum mismatch" >&2; exit 1; }
+  if [ ! -f "$zdir/zstd.tar.gz" ]; then
+    curl -fsSL -o "$zdir/zstd.tar.gz.tmp" https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-1.5.6.tar.gz
+    echo "8c29e06cf42aacc1eafc4077ae2ec6c6fcb96a626157e0593d5e82a34fd403c1  $zdir/zstd.tar.gz.tmp" | shasum -a 256 -c - >/dev/null \
+      || { rm -f "$zdir/zstd.tar.gz.tmp"; echo "zstd-1.5.6.tar.gz: checksum mismatch" >&2; exit 1; }
+    mv "$zdir/zstd.tar.gz.tmp" "$zdir/zstd.tar.gz"
+  else
+    echo "8c29e06cf42aacc1eafc4077ae2ec6c6fcb96a626157e0593d5e82a34fd403c1  $zdir/zstd.tar.gz" | shasum -a 256 -c - >/dev/null \
+      || { rm -f "$zdir/zstd.tar.gz"; echo "zstd-1.5.6.tar.gz: checksum mismatch" >&2; exit 1; }
+  fi
   tar xzf "$zdir/zstd.tar.gz" -C "$zdir"
   zsrc="$zdir/zstd-1.5.6/lib"; objs=()
   for c in common/debug.c common/entropy_common.c common/error_private.c common/fse_decompress.c common/xxhash.c \
@@ -75,7 +81,7 @@ fi
 core_objs=()
 for f in core.mm model.cpp host.cpp; do
   o="$build/core-${f%.*}.o"
-  clang++ "${flags[@]}" $opt -I "$here/core" -x objective-c++ -c "$here/core/$f" -o "$o"
+  clang++ "${flags[@]}" ${opt_flags[@]+"${opt_flags[@]}"} -I "$here/core" -x objective-c++ -c "$here/core/$f" -o "$o"
   core_objs+=("$o")
 done
 embed "mt::GEMM_SOURCE" "$here/core/args.h" "$here/core/gemm.metal" | sed 's/extern const char\* mt::GEMM_SOURCE;/namespace mt { extern const char* GEMM_SOURCE; }/' > "$build/gemm-source.cpp"
@@ -115,14 +121,14 @@ for port in "${ports[@]}"; do
     # featuriser includes `cpp/featurise`'s json and zstd readers - so a fix in one of those left the object
     # untouched and the run reported the OLD message with the source plainly corrected. cuda/build.sh's own
     # comment says the same thing about a stamp that named five files.
-    if [ ! -f "$pobj" ] || [ -n "$(find "$(dirname "$pfeat")" "$here/cpp/featurise" -newer "$pobj" \( -name '*.h' -o -name '*.inc' -o -name '*.cpp' \) | head -1)" ]; then
+    if [ ! -f "$pobj" ] || [ -n "$(find "$(dirname "$pfeat")" "$here/cpp/featurise" -newer "$pobj" \( -name '*.h' -o -name '*.inc' -o -name '*.cpp' \) -print -quit)" ]; then
       clang++ -std=c++17 -O2 -ffp-contract=off -pthread -DRFD4P_FEATURISE_NO_MAIN -c "$pfeat" -o "$pobj"
     fi
     extra+=("$pobj")
   fi
   if [ "$port" != selftest ]; then
     sobj="$here/cpp/featurise/standalone.o"
-    if [ ! -f "$sobj" ] || [ -n "$(find "$here/cpp/featurise" -newer "$sobj" \( -name '*.h' -o -name '*.inc' -o -name '*.cpp' \) | head -1)" ]; then
+    if [ ! -f "$sobj" ] || [ -n "$(find "$here/cpp/featurise" -newer "$sobj" \( -name '*.h' -o -name '*.inc' -o -name '*.cpp' \) -print -quit)" ]; then
       clang++ -std=c++17 -O2 -ffp-contract=off -pthread -c "$here/cpp/featurise/standalone.cpp" -o "$sobj"
     fi
     # (appended, not assigned: a port's own featuriser object above is part of this list too)
@@ -140,7 +146,7 @@ for port in "${ports[@]}"; do
   # (af2 links AlphaFold 2's amber relax - cf-af2 --relax: the procedure is cpp/relax's, shared with colabfold-cuda,
   # and this port's relax_backend.h, relax.mm and relax.metal its device half)
   [ "$port" != af2 ] || inc+=(-I "$here/cpp/relax")
-  clang++ "${flags[@]}" $opt "${inc[@]}" -x objective-c++ "${srcs[@]}" "$build/$port-source.cpp" \
+  clang++ "${flags[@]}" ${opt_flags[@]+"${opt_flags[@]}"} "${inc[@]}" -x objective-c++ "${srcs[@]}" "$build/$port-source.cpp" \
     -x none "${core_objs[@]}" "${extra[@]}" "${link[@]}" -o "$here/cf-$port.building"
   mv "$here/cf-$port.building" "$here/cf-$port"
   echo "built cf-$port"

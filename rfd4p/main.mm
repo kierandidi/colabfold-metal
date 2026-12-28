@@ -514,8 +514,10 @@
 //   * the whole trunk and the decoder CHAINED, reported at 2e-6 and 1e-4;
 //   * the sampler against the reference's own per-step trajectory at 1e-4.
 #include "rfd4p.h"
+#include "host.h"
 #include "fetch.h"       // (cpp/featurise: a --job naming no weights fetches af3-any-model's)
 #include "weights_dir.h"   // --weights=, and its old names rewritten
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -597,6 +599,8 @@ int main(int argc, char** argv) {
   int recycles = 0, repeat = 0;
   std::string refold;
   int designs = 1;
+  uint64_t seedVal = 0;
+  bool seedGiven = false;
   bool fast = false, exact = false;
   for (int i = 1; i < argc; ++i) {
     const char* a = argv[i];
@@ -608,8 +612,8 @@ int main(int argc, char** argv) {
     else if (!strncmp(a, "--out=", 6)) outPath = a + 6;
     else if (!strncmp(a, "--job=", 6)) job = a + 6;
     else if (!strncmp(a, "--work-dir=", 11)) workDir = a + 11;
-    else if (!strncmp(a, "--seed=", 7)) seed = a + 7;
-    else if (!strncmp(a, "--designs=", 10)) designs = atoi(a + 10);
+    else if (!strncmp(a, "--seed=", 7)) { if (!mt::parseU64Arg(a + 7, "--seed", seedVal)) return 2; seed = a + 7; seedGiven = true; }
+    else if (!strncmp(a, "--designs=", 10)) { if (!mt::parseIntArg(a + 10, "--designs", 1, INT_MAX, designs)) return 2; }
     else if (!strncmp(a, "--metrics=", 10)) metricsPath = a + 10;
     else if (!strncmp(a, "--dump-sample=", 14)) dumpSample = a + 14;
     // 🔴 `--refold[=af3|af2]`: UPSTREAM'S REFOLDING ORACLE, which needs no change to the oracle ports at all -
@@ -620,8 +624,8 @@ int main(int argc, char** argv) {
     else if (!strcmp(a, "--refold")) refold = "af3";
     else if (!strncmp(a, "--refold=", 9)) refold = a + 9;
     // cuda/rfd4p's own flags, so a command that drives one port drives the other
-    else if (!strncmp(a, "--recycles=", 11)) recycles = atoi(a + 11);
-    else if (!strncmp(a, "--repeat=", 9)) repeat = atoi(a + 9);
+    else if (!strncmp(a, "--recycles=", 11)) { if (!mt::parseIntArg(a + 11, "--recycles", 0, INT_MAX, recycles)) return 2; }
+    else if (!strncmp(a, "--repeat=", 9)) { if (!mt::parseIntArg(a + 9, "--repeat", 0, INT_MAX, repeat)) return 2; }
     else if (!strcmp(a, "--no-insertion")) NO_INSERTION = true;
     // 🔴 ...AND THE FEATURISER'S OWN, FORWARDED RATHER THAN REFUSED. `--config=` and `--example=` are read by
     // the featuriser and by nothing in this port, which is why cuda/rfd4p keeps a FEATURISER_ONLY list: a flag
@@ -1094,8 +1098,8 @@ int main(int argc, char** argv) {
     // arithmetics' designs are 0.022 A RMS apart (worst 0.059) with 53 of 54 residues identical, against 13 to
     // 23 A between seeds. 3e-2 is that with room; the `--f32` arm holds every row at 1e-4.
     GATE_TRAJ_XT_BOUND = HALF ? 3e-2 : 1e-4;
-    const int ran = generate(genDir, outPath, designs, seed.empty() ? 0 : strtoull(seed.c_str(), nullptr, 10),
-                             metricsPath, dumpSample, refold);
+    const int ran = generate(genDir, outPath, designs, seedVal,
+                             metricsPath, dumpSample, refold, seedGiven && job.empty());
     printf("  the sampler ran %d steps\n", ran);
     GATE_CHECK = nullptr;
   }

@@ -21,6 +21,8 @@
 // cannot drift apart; two transcriptions of one specification can, and the first draft of this file was one.
 #include "rfd4p/src/schedule.h"
 #include <cmath>
+#include <climits>
+#include <cstdint>
 #include <cstring>
 #include <cstdlib>
 #include <algorithm>
@@ -32,10 +34,16 @@ namespace {
 // Python's `round`, half to even (`pyRound`): the expanded step count goes through it, and
 // `round(2.5)` being 2 rather than 3 moves a whole schedule by one step.
 int pyRound(double x) {
+  if (!std::isfinite(x) || x < (double)INT_MIN || x > (double)INT_MAX)
+    die("rfd4p: schedule step count %g out of integer range", x);
   const double fl = std::floor(x);
   const double diff = x - fl;
-  if (std::abs(diff - 0.5) < 1e-12) return (int)(std::fmod(fl, 2.0) == 0 ? fl : fl + 1);
-  return (int)std::round(x);
+  const int64_t r = std::abs(diff - 0.5) < 1e-12
+                        ? (int64_t)(std::fmod(fl, 2.0) == 0 ? fl : fl + 1.0)
+                        : (int64_t)std::llround(x);
+  if (r < INT_MIN || r > INT_MAX)
+    die("rfd4p: schedule step count %lld out of integer range", (long long)r);
+  return (int)r;
 }
 
 // 🔴 THE FEATURE'S OFFSET IS FOUND, NOT ASSUMED, AND NOT TRANSCRIBED EITHER. `coord_group_seq` is 37 of the 897
@@ -121,30 +129,44 @@ Modality modalitySchedule(const char* tag, int nsteps) {
 // one of them. Two cases: with a step FRACTION the tail of the base schedule; otherwise a schedule expanded so
 // that `nsteps` of its tail start at the corruption time.
 Modality partialSchedule(const char* tag, int nsteps, int fullNsteps, double pt) {
+  constexpr int MAX_STEPS = 1000000;
+  if (nsteps < 1 || nsteps > MAX_STEPS)
+    die("rfd4p: partial step count %d out of range [1, %d]", nsteps, MAX_STEPS);
+  if (!std::isfinite(pt) || pt < 0.0 || pt > 1.0)
+    die("rfd4p: %s's corruption time %g out of [0, 1]", tag, pt);
   Modality m = modalitySchedule(tag, nsteps);        // the step parameters; the times are rebuilt below
   auto tailOf = [&](int steps) {
+    if (steps < nsteps || steps > MAX_STEPS)
+      die("rfd4p: expanded partial schedule step count %d out of range [%d, %d]", steps, nsteps, MAX_STEPS);
     const Modality full = modalitySchedule(tag, steps);
+    if (full.ts.size() < (size_t)nsteps + 1 || full.gt.size() < (size_t)nsteps)
+      die("rfd4p: expanded schedule has too few steps (%zu / %zu) for tail %d", full.ts.size(), full.gt.size(), nsteps);
     Modality out = m;
     out.ts.assign(full.ts.end() - (nsteps + 1), full.ts.end());
     out.gt.assign(full.gt.end() - nsteps, full.gt.end());
     return out;
   };
   if (fullNsteps > 0) {
-    if (!(nsteps >= 1 && nsteps <= fullNsteps))
-      die("rfd4p: a partial step count must be in [1, %d], got %d", fullNsteps, nsteps);
+    if (fullNsteps > MAX_STEPS || nsteps > fullNsteps)
+      die("rfd4p: a partial step count must be in [1, %d], got %d", std::min(fullNsteps, MAX_STEPS), nsteps);
     Modality out = tailOf(fullNsteps);
     if (std::abs((float)out.ts[0] - (float)pt) > 1e-6)
       die("rfd4p: %s's corruption time %g is not the first time of the full schedule's tail (%g)", tag, pt,
           out.ts[0]);
     return out;
   }
-  const int dense = std::max(nsteps * 100, 1000);
+  if (!(pt > 0.0 && pt < 1.0))
+    die("rfd4p: %s's corruption time %g must be strictly inside (0, 1)", tag, pt);
+  const int dense = (int)std::min<int64_t>((int64_t)MAX_STEPS, std::max<int64_t>((int64_t)nsteps * 100, 1000));
   const Modality d = modalitySchedule(tag, dense);
   int iStart = dense;
   for (int i = 0; i <= dense; ++i)
     if ((float)d.ts[(size_t)i] >= pt - 1e-6) { iStart = i; break; }
   const int nAbove = std::max(dense - iStart, 1);
-  return tailOf(pyRound((double)nsteps * dense / nAbove));
+  const double expanded = (double)nsteps * (double)dense / (double)nAbove;
+  if (!std::isfinite(expanded) || expanded < (double)nsteps || expanded > (double)MAX_STEPS)
+    die("rfd4p: expanded partial schedule step count %g out of range [%d, %d]", expanded, nsteps, MAX_STEPS);
+  return tailOf(pyRound(expanded));
 }
 
 namespace {
@@ -280,7 +302,7 @@ double GATE_TRAJ_XT_BOUND = 1e-4;
 
 int generate(const std::string& genDir, const std::string& outPath, int designs, uint64_t seed,
              const std::string& metricsPath, const std::string& dumpSample,
-             const std::string& refold) {
+             const std::string& refold, bool drawDesign0) {
   (void)genDir;
   const int n = D_.n, latent = DD_.latent;
   const size_t nn = (size_t)n * n;
@@ -408,7 +430,7 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
   Stream own;
   const float* noise = replayed;
   const int* perm = crdPerm.empty() ? nullptr : crdPerm.data();
-  if (design > 0) {
+  if (design > 0 || drawDesign0) {
     own = drawStream(seed + (uint64_t)design, n, latent, steps, nGroups, nCrdGroups, partial, inverse, bbM, llM);
     noise = own.noise.data();
     perm = own.perm.empty() ? nullptr : own.perm.data();
