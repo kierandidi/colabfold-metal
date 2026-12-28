@@ -3,6 +3,7 @@
 // terms and the mmCIF writer) is the same file, read here against a shim that serves the input's host bytes; the PDB
 // and confidence writers are cuda/af3/src/sampler.cuh's.
 #include "af3.h"
+#include "host.h"
 #include "output.h"
 #include <algorithm>
 #include <cmath>
@@ -105,7 +106,7 @@ void writeConfidences(const std::string& pdbPath, const std::vector<size_t>& ord
   auto chainId = [](int a) { return chainLabel(a); };   // (the job's own ids: cpp/structure.h, as cuda/af3's)
   std::string j;
   j.reserve((size_t)n * n * 14 + order.size() * 16 + 4096);
-  auto fixed2 = [&](float v) { char b[64]; int k = snprintf(b, sizeof b, "%.2f", v); j.append(b, k); };
+  auto fixed2 = [&](float v) { mt::appendJsonFloat(j, v, "%.2f"); };
   auto matrix = [&](const std::vector<float>& m) {
     j += "[";
     for (int i = 0; i < n; ++i) {
@@ -143,7 +144,7 @@ void writeConfidences(const std::string& pdbPath, const std::vector<size_t>& ord
   if (!tmTerm.empty()) cs = ptm::chainScores(tmTerm.data(), n, L, frame.data());
   else { cs.pair.assign((size_t)nc * nc, NAN); cs.ptm.assign(nc, NAN); cs.iptm.assign(nc, NAN); }
   const std::vector<double>& chainPtm = cs.ptm; const std::vector<double>& chainIptm = cs.iptm; const std::vector<double>& pairIptm = cs.pair;
-  auto numOut = [](FILE* f, double v) { if (std::isfinite(v)) fprintf(f, "%.2f", v); else fprintf(f, "null"); };
+  auto numOut = [](FILE* f, double v) { mt::writeJsonFloat(f, v, "%.2f"); };
   f = mt::openOut(stem + "_summary_confidences.json");
   // chain_ids: one entry per CHAIN, in the order of chain_pair_iptm and chain_ptm (AlphaFold 3 since
   // google-deepmind/alphafold3 97de3b2; one per token before it) - token_chain_ids is the per-token list
@@ -213,8 +214,9 @@ void writeConfidences(const std::string& pdbPath, const std::vector<size_t>& ord
   fprintf(f, "],\n");
   if (std::isfinite(iptm)) fprintf(f, "  \"iptm\": %.2f,\n", iptm);
   fprintf(f, "  \"ptm\": "); numOut(f, ptm); fprintf(f, ",\n  \"ranking_score\": "); numOut(f, ranking); fprintf(f, ",\n");
-  fprintf(f, "  \"fraction_disordered\": %.2f,\n  \"has_clash\": %.1f,\n  \"mean_plddt\": %.2f\n}\n", fractionDisorder,
-          hasClashed ? 1.0 : 0.0, meanPlddt);
+  fprintf(f, "  \"fraction_disordered\": "); numOut(f, fractionDisorder);
+  fprintf(f, ",\n  \"has_clash\": %.1f,\n  \"mean_plddt\": ", hasClashed ? 1.0 : 0.0);
+  numOut(f, meanPlddt); fprintf(f, "\n}\n");
   mt::closeOut(f, stem + "_summary_confidences.json");
 }
 }  // namespace af3out

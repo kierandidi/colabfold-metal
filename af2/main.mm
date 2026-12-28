@@ -74,7 +74,7 @@ void appendMatrix2(std::string& j, const float* m, int L) {
     j += i ? ",\n  [" : "[";
     for (int c = 0; c < L; ++c) {
       if (c) j += ", ";
-      char b[32]; int n = snprintf(b, sizeof b, "%.2f", m[(size_t)i * L + c]); j.append(b, n);
+      mt::appendJsonFloat(j, m[(size_t)i * L + c], "%.2f");
     }
     j += "]";
   }
@@ -195,6 +195,7 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
   }
   if (out.size() > 4 && out.compare(out.size() - 4, 4, ".cif") == 0)
     die("af2: --out=%s: AF2 writes PDB format; use a .pdb extension", out.c_str());
+  if (!FRAMES_DIR.empty() && !mt::framesDirReady(FRAMES_DIR)) return 1;
   const std::string stem = outStem(out);
   int passes = (int)M.meta("meta/passes");
   if (recycles >= 0) passes = std::min(passes, recycles == INT_MAX ? INT_MAX : recycles + 1);
@@ -371,9 +372,9 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
         for (size_t k = 0; k < pairs; ++k) c8[k] = (unsigned char)std::min(255.f, std::max(0.f, std::round(ch[k] * 255.f)));
         writeWhole(base + "contacts-" + id + ".u8", c8.data(), pairs);
       }
-      std::string js = "{\"meanPlddt\": " + std::to_string(mean) + ", \"ptm\": " + std::to_string(ptm)
-                       + (iptm >= 0 ? ", \"iptm\": " + std::to_string(iptm) : std::string()) + ", \"plddt\": [";
-      for (int i = 0; i < L; ++i) { char v[16]; snprintf(v, sizeof v, "%s%.2f", i ? ", " : "", plddt[i]); js += v; }
+      std::string js = "{\"meanPlddt\": " + mt::jsonFloat(mean, "%.6f") + ", \"ptm\": " + mt::jsonFloat(ptm, "%.6f")
+                       + (std::isfinite(iptm) && iptm >= 0 ? ", \"iptm\": " + mt::jsonFloat(iptm, "%.6f") : std::string()) + ", \"plddt\": [";
+      for (int i = 0; i < L; ++i) { if (i) js += ", "; mt::appendJsonFloat(js, plddt[i], "%.2f"); }
       js += "]}\n";
       writeWhole(base + "pass-" + id + ".json", js.data(), js.size());
       std::string text = pdbText(pos, plddt, L, aatype, asym, ri, mask37, R, c, passCentre);
@@ -421,26 +422,23 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
   // the want of it, which is the only reason it is here.
   // The logits are re-projected rather than kept from the pass loop: that buffer is `scratch`, named and reused,
   // and reading it after the loop would be trusting that nothing else asked for the same name.
-  if (RAW_CONF) {
+  const bool writing = !mt::isNullOutput(out);
+  if (RAW_CONF && writing) {
     float* pl = scratch<float>("head.paeRaw", pairs * 64);
     linearB(t.pair, "predicted_aligned_error_head/logits", -1, pl, pairs, 128, 64);
     mt::sync();
     const std::vector<float> logits = download(pl, pairs * 64);
     writeWhole(stem + "_pae_logits.f32", logits.data(), logits.size() * 4);
     std::string j = "{\"plddt\": [";
-    char b[48];
-    for (int i = 0; i < L; ++i) { snprintf(b, sizeof b, "%s%.9g", i ? ", " : "", plddt[i]); j += b; }
+    for (int i = 0; i < L; ++i) { if (i) j += ", "; mt::appendJsonFloat(j, plddt[i], "%.9g"); }
     j += "], \"pae\": [";
-    for (size_t k = 0; k < pairs; ++k) { snprintf(b, sizeof b, "%s%.9g", k ? ", " : "", pae[k]); j += b; }
-    snprintf(b, sizeof b, "%.9g", ptm);
-    j += "], \"ptm\": " + std::string(b) + ", \"iptm\": ";
-    snprintf(b, sizeof b, "%.9g", iptm);
-    j += (std::isfinite(iptm) ? std::string(b) : std::string("null")) + "}\n";
+    for (size_t k = 0; k < pairs; ++k) { if (k) j += ", "; mt::appendJsonFloat(j, pae[k], "%.9g"); }
+    j += "], \"ptm\": " + mt::jsonFloat(ptm, "%.9g") + ", \"iptm\": " + mt::jsonFloat(iptm, "%.9g") + "}\n";
     writeWhole(stem + "_raw_confidences.json", j.data(), j.size());
   }
   // the confidence files (AlphaFold 3's layout): atom pLDDTs in the PDB's order, the expected PAE, the contact map where
   // the weights carry the distogram head, the token layout; the summary
-  {
+  if (writing) {
     int firstAsym = *std::min_element(asym.begin(), asym.end());
     auto chainId = [&](int i) { return pdbChain(asym[i] - firstAsym); };
     std::vector<float> contact;
@@ -451,7 +449,7 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
       run1d("af2_symmetrise", pairs * 16, SymmetriseArgs{dh, dg, (uint)L, 64});
       run1d("af2_contact8", pairs, Contact8Args{dg, cp, pairs});
       contact = download(cp, pairs);
-      if (SAVE_DISTOGRAM && out != "/dev/null") {   // (L x L x 64, the softmax over the bins: cuda/af2's writeConfidences)
+      if (SAVE_DISTOGRAM) {   // (L x L x 64, the softmax over the bins: cuda/af2's writeConfidences)
         std::vector<float> p = download(dg, pairs * 64);
         softmaxRows(p.data(), pairs, 64);
         const std::string path = stem + "_distogram.npy";
@@ -466,9 +464,9 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
       int aa = std::min(std::max(aatype[i], 0), 20);
       for (int a = 0; a < 37; ++a) {
         if (mask37[aa * 37 + a] == 0) continue;
-        char v[24]; snprintf(v, sizeof v, "%.2f", plddt[i]);
         j += std::string(firstAtom ? "\"" : ", \"") + chainId(i) + "\"";
-        values += std::string(firstAtom ? "" : ", ") + v;
+        if (!firstAtom) values += ", ";
+        mt::appendJsonFloat(values, plddt[i], "%.2f");
         firstAtom = false;
       }
     }
@@ -483,7 +481,7 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
     writeWhole(stem + "_confidences.json", j.data(), j.size());
     // the summary, in cuda/af2's layout: chain_ptm, chain_iptm (a complex), chain_pair_iptm, chain_pair_pae_min and
     // chain_plddt, each in chain order, then the global three
-    auto num = [](double v) { char b[32]; if (std::isfinite(v)) snprintf(b, sizeof b, "%.4f", v); else snprintf(b, sizeof b, "null"); return std::string(b); };
+    auto num = [](double v) { return mt::jsonFloat(v, "%.4f"); };
     auto list = [&](const char* key, const std::vector<double>& v) {
       std::string r = std::string("\"") + key + "\": [";
       for (size_t a = 0; a < v.size(); ++a) r += (a ? ", " : "") + num(v[a]);
@@ -510,10 +508,8 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
     std::string sj = "{" + list("chain_ptm", chainScores.ptm) + (nc > 1 ? list("chain_iptm", chainScores.iptm) : "")
                      + square("chain_pair_iptm", chainScores.pair) + square("chain_pair_pae_min", paeMin)
                      + list("chain_plddt", chainPlddt);
-    char s[160];
-    snprintf(s, sizeof s, "\"ptm\": %.4f, \"iptm\": %s, \"mean_plddt\": %.2f}\n", ptm,
-             std::isfinite(iptm) ? std::to_string(iptm).c_str() : "null", mean);
-    sj += s;
+    sj += "\"ptm\": " + mt::jsonFloat(ptm, "%.4f") + ", \"iptm\": " + mt::jsonFloat(iptm, "%.6f")
+          + ", \"mean_plddt\": " + mt::jsonFloat(mean, "%.2f") + "}\n";
     writeWhole(stem + "_summary_confidences.json", sj.data(), sj.size());
   }
   printf("mean pLDDT %.2f  pTM %.4f", mean, ptm);
@@ -540,8 +536,12 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
     } catch (const std::exception& e) {
       die("Error: --relax failed: %s", e.what());
     }
-    writeWhole(stem + "_relaxed.pdb", relaxed.data(), relaxed.size());
-    printf("relaxed: %s  -> %s_relaxed.pdb  (%.0f ms)\n", summary.c_str(), stem.c_str(), ms(r0));
+    if (writing) {
+      writeWhole(stem + "_relaxed.pdb", relaxed.data(), relaxed.size());
+      printf("relaxed: %s  -> %s_relaxed.pdb  (%.0f ms)\n", summary.c_str(), stem.c_str(), ms(r0));
+    } else {
+      printf("relaxed: %s  -> %s  (%.0f ms)\n", summary.c_str(), out.c_str(), ms(r0));
+    }
   }
   return 0;
 }
@@ -581,10 +581,11 @@ int foldMain(int argc, char** argv) {
     else if (!strcmp(a, "--stages")) { fprintf(stderr, "Error: --stages: af2 on Metal has no stage timer (--profile times each kernel)\n"); return 1; }
     else { fprintf(stderr, "unknown flag %s\n", a); return 1; }
   }
-  if (SAVE_EMBEDDINGS && (TOLERANCE > 0 || !serveDir.empty() || !FRAMES_DIR.empty() || out == "/dev/null")) {
+  if (SAVE_EMBEDDINGS && (TOLERANCE > 0 || !serveDir.empty() || !FRAMES_DIR.empty() || mt::isNullOutput(out))) {
     fprintf(stderr, "embedding export requires one local job with fixed passes and an output prefix\n");    // (cuda/af2's)
     return 1;
   }
+  if (serveDir.empty() && !FRAMES_DIR.empty() && !mt::framesDirReady(FRAMES_DIR)) return 1;
   if (bundleDir.empty()) { fprintf(stderr, "--weights=<dir>: a directory holding af3-any-model's alphafold2/<model>*.bin.zst\n"); return 1; }
   if (lf::isFloat32ExportOrExit(bundleDir)) { fprintf(stderr, "%s is a float32 export: Metal reads af3-any-model's checkpoint\n", bundleDir.c_str()); return 1; }
   if (profile) setProfiling(true);
@@ -647,6 +648,7 @@ int foldMain(int argc, char** argv) {
       }
       // (a server's --seed is the default for the jobs that ask for dropout; a job's own still needs it)
       if (jobDropout.enabled && jobDropout.seed < 0) jobDropout.seed = dropout.seed;
+      if (!FRAMES_DIR.empty() && !mt::framesDirReady(FRAMES_DIR)) return 1;
       M.loadInput(input); loadChainNames(input);   // (the job's chain ids, which the output files name chains by: cpp/structure.h)
       int code = foldInput(input, jobOut, jobRecycles, jobDropout);
       M.unloadInput();

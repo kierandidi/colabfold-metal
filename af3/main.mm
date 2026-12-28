@@ -169,6 +169,7 @@ static const double AF3_MSA_FACTOR = 3.2, AF3_PAIR_FACTOR = 5.1;
 static const double AF3_MSA_BLOCK_BYTES = 11.0 * ((size_t)64 << 20) * 2;      // (a deep read's block scratch: foldInput)
 static const double OPENDDE_STRUCTURAL_FACTOR = 6;    // (OpenDDE: per byte of the structural f32 pair - foldInput)
 int foldInput(const std::string& dir, Options o) {
+  if (!o.frames.empty() && !mt::framesDirReady(o.frames)) return 1;
   double t0 = now();
   M.loadInput(dir);
   setOutputInput(dir);
@@ -388,24 +389,25 @@ int foldInput(const std::string& dir, Options o) {
       confMs += ms(s1);
       Scores ss = structureScores(xk);
       double score = rankingScore(ck.ptm, ck.iptm, ss);
+      const double rankKey = ck.hasFrames ? score : ck.meanPlddt;
+      const double csvScore = std::isfinite(rankKey) ? rankKey : 0.0;
       uint64_t sd = runs[c0 + k].first; int sk = runs[c0 + k].second;
       if (many) {
-        std::string path = o.out == "/dev/null" ? o.out
+        std::string path = mt::isNullOutput(o.out) ? o.out
           : stem + (seeds.size() > 1 ? "_seed" + std::to_string(sd) : std::string()) + "_sample" + std::to_string(sk) + ext;
         std::vector<size_t> order;
         try { order = writeStructure(path, xk, ck.plddt.data()); }        // (writeCif throws on a file it cannot open)
         catch (const std::exception& e) { die("%s", e.what()); }
-        if (path != "/dev/null") writeConfidenceFiles(path, order, n, dense, ck, contact, score, ss);
+        if (!mt::isNullOutput(path)) writeConfidenceFiles(path, order, n, dense, ck, contact, score, ss);
         printf("  seed %llu sample %d: mean pLDDT %.2f  pTM %.4f  ipTM %.4f  ranking %.4f -> %s\n", (unsigned long long)sd, sk,
                ck.meanPlddt, ck.ptm, ck.iptm, score, path.c_str());
-        char row[96]; snprintf(row, sizeof row, "%llu,%d,%.17g", (unsigned long long)sd, sk, score);
+        char row[96]; snprintf(row, sizeof row, "%llu,%d,%.17g", (unsigned long long)sd, sk, csvScore);
         ranking.push_back(row);
       }
       bool coordsFinite = true;
       for (float v : xk) if (!std::isfinite(v)) { coordsFinite = false; break; }
       if (!coordsFinite || !std::isfinite(ck.meanPlddt) || (ck.hasFrames && (!std::isfinite(score) || ck.ptm < -1)))
         die("sample %d: the fold is not finite (pLDDT %f, pTM %f) - a NaN upstream", sk, ck.meanPlddt, ck.ptm);
-      const double rankKey = ck.hasFrames ? score : ck.meanPlddt;
       if (!haveBest || rankKey > bestRank) {
         haveBest = true; bestRank = rankKey;
         bestScore = score; best = std::move(ck); bestX = std::move(xk); bestS = ss; bestSeed = sd; bestSample = sk;
@@ -422,7 +424,7 @@ int foldInput(const std::string& dir, Options o) {
   if (structural) freeStructural(st);
   freeTrunk(t);
   }
-  if (many && o.out != "/dev/null") {
+  if (many && !mt::isNullOutput(o.out)) {
     FILE* rf = openOut(stem + "_ranking_scores.csv");
     fprintf(rf, "seed,sample,ranking_score\n");
     for (auto& r : ranking) fprintf(rf, "%s\n", r.c_str());
@@ -432,7 +434,7 @@ int foldInput(const std::string& dir, Options o) {
   std::vector<size_t> order;
   try { order = writeStructure(o.out, bestX, best.plddt.data()); }
   catch (const std::exception& e) { die("%s", e.what()); }
-  if (o.out != "/dev/null") writeConfidenceFiles(o.out, order, n, dense, best, bestContact, bestScore, bestS);
+  if (!mt::isNullOutput(o.out)) writeConfidenceFiles(o.out, order, n, dense, best, bestContact, bestScore, bestS);
   printf("mean pLDDT %.2f  pTM %.4f  ipTM %.4f  -> %s\n", best.meanPlddt, best.ptm, best.iptm, o.out.c_str());
   printf("fold: trunk %.1f ms (%d passes), diffusion %.1f ms (%d steps x %d), confidence %.1f ms, total %.1f ms\n", trunkMs,
          passesRun, diffMs, o.steps, runsAll, confMs, ms(t0));
@@ -539,6 +541,7 @@ int foldMain(int argc, char** argv) {
   if (o.embeddingsOnly && o.samples != 1) {
     fprintf(stderr, "--embeddings-only requires one sample (use --samples=1 with multi-sample defaults)\n"); return 1;
   }
+  if (serveDir.empty() && !o.frames.empty() && !mt::framesDirReady(o.frames)) return 1;
   double t0 = now();
   setSource("af3", PORT_SOURCE);
   {   // the bundle read as published, through the family's weight walk
