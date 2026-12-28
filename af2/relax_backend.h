@@ -105,6 +105,7 @@ struct DeviceSystem : MetalEval {
         auto pairOf = [](int i, int j, double qq, double sig, double eps, float sign) { return RxPair{i, j, (float)(138.935456 * qq), (float)sig, (float)(4 * eps), sign}; };
         for (const Exception& e : S.exceptions) {
             const int lo = std::min(e.i, e.j), d = std::abs(e.i - e.j);
+            if (d == 0) continue;
             if (d <= RX_EXW) { if (d <= 64) hm[2 * lo] |= 1ull << (d - 1); else hm[2 * lo + 1] |= 1ull << (d - 65); }
             else if (tag(e.i) == 0 || tag(e.i) != tag(e.j)) hp.push_back(pairOf(e.i, e.j, S.q[e.i] * S.q[e.j], 0.5 * (S.sig[e.i] + S.sig[e.j]), std::sqrt(S.eps[e.i] * S.eps[e.j]), -1.f));   // (out of the all-pairs sum)
             if (e.qq != 0 || e.eps != 0) hp.push_back(pairOf(e.i, e.j, e.qq, e.sig, e.eps, 1.f));
@@ -169,7 +170,7 @@ struct DeviceLbfgs {
         lb("rx_lb_begin", A);
         double dg; const double fx = trial(0.0, dg);
         RxLbArgs a = A; a.out = out; lb("rx_lb_start", a); mt::sync();
-        xnorm = std::sqrt(sum(out, 0)); gnorm = std::sqrt(sum(out, 1));
+        xnorm = std::sqrt(std::max(0.0, sum(out, 0))); gnorm = std::sqrt(std::max(0.0, sum(out, 1)));
         return fx;
     }
     void steepest(double s) { RxLbArgs a = A; a.step = (float)s; lb("rx_lb_steepest", a); }
@@ -187,17 +188,17 @@ struct DeviceLbfgs {
             const double* q = s + 6 + 5 * (t - 1); const bool on = t < bound;
             SY[0][t] = on ? q[0] : 0; SY[t][0] = on ? q[1] : 0; YY[0][t] = YY[t][0] = on ? q[2] : 0; sg[t] = on ? q[3] : 0; yg[t] = on ? q[4] : 0; yst[t] = on ? ys[slot[t]] : 1;
         }
-        for (int t = 0; t < M; t++) { double v = -sg[t]; for (int u = 0; u < t; u++) v -= al[u] * SY[t][u]; al[t] = t < bound ? v / yst[t] : 0; }
-        const double gamma = s[2] / s[3];
+        for (int t = 0; t < M; t++) { double v = -sg[t]; for (int u = 0; u < t; u++) v -= al[u] * SY[t][u]; al[t] = (t < bound && std::fabs(yst[t]) > 1e-30) ? v / yst[t] : 0; }
+        const double gamma = s[3] > 1e-30 ? s[2] / s[3] : 1.0;
         for (int t = M - 1; t >= 0; t--) {
             double v = -yg[t]; for (int u = 0; u < M; u++) v -= al[u] * YY[t][u];
             v *= gamma; for (int u = t + 1; u < M; u++) v += c[u] * SY[u][t];
-            c[t] = t < bound ? al[t] - v / yst[t] : 0;
+            c[t] = (t < bound && std::fabs(yst[t]) > 1e-30) ? al[t] - v / yst[t] : 0;
         }
         // (the newest pair's Gram entries and y.s, for later iterations)
         ys[end] = s[2]; sy[end * M + end] = s[2]; yy[end * M + end] = s[3];
         for (int t = 1; t < M; t++) if (t < bound) { const int u = slot[t]; sy[end * M + u] = SY[0][t]; sy[u * M + end] = SY[t][0]; yy[end * M + u] = yy[u * M + end] = YY[0][t]; }
-        xnorm = std::sqrt(s[0]); gnorm = std::sqrt(s[1]);
+        xnorm = std::sqrt(std::max(0.0, s[0])); gnorm = std::sqrt(std::max(0.0, s[1]));
         for (int t = 0; t < M; t++) { a.cs[t] = (float)c[t]; a.cy[t] = (float)(-gamma * al[t]); }
         a.gamma = (float)gamma; a.out = outNext;
         lb("rx_lb_update2", a);

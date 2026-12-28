@@ -17,8 +17,10 @@
 #include <unistd.h>
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <tuple>
 
@@ -32,7 +34,13 @@ static inline char pdbChain(int k) {
   for (const auto& n : names) own &= n.size() == 1;
   if (own && k >= 0 && k < (int)names.size()) return names[k][0];
   static const char CHAINS[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-  return CHAINS[k % 62];
+  return CHAINS[((k % 62) + 62) % 62];
+}
+
+static inline std::string outStem(const std::string& out) {
+  if (out.size() > 4 && (out.compare(out.size() - 4, 4, ".pdb") == 0 || out.compare(out.size() - 4, 4, ".cif") == 0))
+    return out.substr(0, out.size() - 4);
+  return out;
 }
 
 extern const char* PORT_SOURCE;
@@ -185,8 +193,12 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
     if (!(v >= 0 && v <= 4294967295. && std::floor(v) == v)) { fprintf(stderr, "invalid meta/dropout_seed in prepared input\n"); return 1; }
     dropSeed = (unsigned)v;
   }
+  if (out.size() > 4 && out.compare(out.size() - 4, 4, ".cif") == 0)
+    die("af2: --out=%s: AF2 writes PDB format; use a .pdb extension", out.c_str());
+  const std::string stem = outStem(out);
   int passes = (int)M.meta("meta/passes");
-  if (recycles >= 0) passes = std::min(passes, recycles + 1);
+  if (recycles >= 0) passes = std::min(passes, recycles == INT_MAX ? INT_MAX : recycles + 1);
+  if (passes <= 0) die("af2: invalid passes count (%d)", passes);
   float positionScale = (float)M.meta("meta/position_scale");
   int L = t.L; size_t pairs = (size_t)L * L;
   // the fit check (core.h foldFits): what is held now - the weights and the input - and the f32 pair, MSA and extra MSA,
@@ -213,6 +225,8 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
   if (SAVE_DISTOGRAM && !distogram) { fprintf(stderr, "--save-distogram: this checkpoint has no distogram head\n"); return 1; }
   std::vector<int> aatype(M.hostI("aatype"), M.hostI("aatype") + L), ri(M.hostI("residue_index"), M.hostI("residue_index") + L),
                    asym(M.hostI("asym_id"), M.hostI("asym_id") + L);
+  for (int i = 0; i < L; ++i)
+    if (aatype[i] < 0 || aatype[i] > 20) die("af2: aatype[%d]=%d out of range [0, 20]", i, aatype[i]);
   std::vector<float> seqMask(M.hostF("seq_mask"), M.hostF("seq_mask") + L);
   const float* mask37 = M.hostF("c/atom37_mask");
   bool chains = false; for (int i = 1; i < L; ++i) chains |= asym[i] != asym[0];
@@ -288,8 +302,6 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
     t.h = {};
     if (reclaim) releaseScratch({"evo."});
     if (SAVE_EMBEDDINGS && pass + 1 == passes) {
-      const std::string stem = out.size() > 4 && (out.substr(out.size() - 4) == ".pdb" || out.substr(out.size() - 4) == ".cif")
-        ? out.substr(0, out.size() - 4) : out;
       for (auto [name, p, shape] : {std::tuple{stem + "_single_embeddings.npy", (const float*)single, std::vector<size_t>{(size_t)L, 384}},
                                     std::tuple{stem + "_pair_embeddings.npy", (const float*)t.pair, std::vector<size_t>{(size_t)L, (size_t)L, 128}}}) {
         size_t count = 1; for (size_t d : shape) count *= d;
@@ -410,8 +422,6 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
   // The logits are re-projected rather than kept from the pass loop: that buffer is `scratch`, named and reused,
   // and reading it after the loop would be trusting that nothing else asked for the same name.
   if (RAW_CONF) {
-    const std::string stem = out.size() > 4 && out.compare(out.size() - 4, 4, ".pdb") == 0
-                                 ? out.substr(0, out.size() - 4) : out;
     float* pl = scratch<float>("head.paeRaw", pairs * 64);
     linearB(t.pair, "predicted_aligned_error_head/logits", -1, pl, pairs, 128, 64);
     mt::sync();
@@ -431,7 +441,6 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
   // the confidence files (AlphaFold 3's layout): atom pLDDTs in the PDB's order, the expected PAE, the contact map where
   // the weights carry the distogram head, the token layout; the summary
   {
-    std::string stem = out.size() > 4 && out.substr(out.size() - 4) == ".pdb" ? out.substr(0, out.size() - 4) : out;
     int firstAsym = *std::min_element(asym.begin(), asym.end());
     auto chainId = [&](int i) { return pdbChain(asym[i] - firstAsym); };
     std::vector<float> contact;
@@ -521,10 +530,16 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
   DROP_EXTRA = DROP_MAIN = DROP_TEMPLATE = DropMasks{};
   releaseScratch();
   if (RELAX) {   // (after the fold's buffers are given back: the relax allocates its own)
-    if (*std::max_element(aatype.begin(), aatype.end()) > 19) { fprintf(stderr, "Error: --relax takes the 20 standard residues: an X has no atoms\n"); return 1; }
+    for (int i = 0; i < L; ++i)
+      if (aatype[i] < 0 || aatype[i] > 19)
+        die("Error: --relax takes the 20 standard residues: residue %d has aatype=%d", i, aatype[i]);
     const double r0 = now();
-    std::string summary; const std::string relaxed = omm_relax::relaxPdbText(text, 3, 0, 0, summary);
-    const std::string stem = out.size() > 4 && out.substr(out.size() - 4) == ".pdb" ? out.substr(0, out.size() - 4) : out;
+    std::string summary, relaxed;
+    try {
+      relaxed = omm_relax::relaxPdbText(text, 3, 0, 0, summary);
+    } catch (const std::exception& e) {
+      die("Error: --relax failed: %s", e.what());
+    }
     writeWhole(stem + "_relaxed.pdb", relaxed.data(), relaxed.size());
     printf("relaxed: %s  -> %s_relaxed.pdb  (%.0f ms)\n", summary.c_str(), stem.c_str(), ms(r0));
   }
@@ -542,8 +557,8 @@ int foldMain(int argc, char** argv) {
     const char* a = argv[i];
     if (!strncmp(a, "--weights=", 10)) bundleDir = a + 10;   // af3-any-model's alphafold2/<model>
     else if (!strncmp(a, "--out=", 6)) out = a + 6;
-    else if (!strncmp(a, "--recycles=", 11)) recycles = atoi(a + 11);
-    else if (!strncmp(a, "--tolerance=", 12)) TOLERANCE = atof(a + 12);
+    else if (!strncmp(a, "--recycles=", 11)) { if (!mt::parseIntArg(a + 11, "--recycles", 0, INT_MAX, recycles)) return 1; }
+    else if (!strncmp(a, "--tolerance=", 12)) { if (!mt::parseDoubleArg(a + 12, "--tolerance", 0.0, 1e9, TOLERANCE)) return 1; }
     else if (!strncmp(a, "--frames=", 9)) FRAMES_DIR = a + 9;
     else if (!strncmp(a, "--serve=", 8)) serveDir = a + 8;
     else if (!strncmp(a, "--wait-input", 12)) waitInput = true;
@@ -610,18 +625,22 @@ int foldMain(int argc, char** argv) {
       DropoutOptions jobDropout{dropout.enabled};
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) jobOut = f.substr(6);
-        else if (!f.compare(0, 11, "--recycles=")) jobRecycles = atoi(f.c_str() + 11);
-        else if (!f.compare(0, 12, "--tolerance=")) TOLERANCE = atof(f.c_str() + 12);
+        else if (!f.compare(0, 11, "--recycles=")) { if (!mt::parseIntArg(f.c_str() + 11, "--recycles", 0, INT_MAX, jobRecycles)) return 1; }
+        else if (!f.compare(0, 12, "--tolerance=")) { if (!mt::parseDoubleArg(f.c_str() + 12, "--tolerance", 0.0, 1e9, TOLERANCE)) return 1; }
         else if (!f.compare(0, 9, "--frames=")) FRAMES_DIR = f.substr(9);
         else if (f == "--save-distogram") SAVE_DISTOGRAM = true;
+        else if (f == "--no-save-distogram") SAVE_DISTOGRAM = false;
         else if (f == "--use-dropout") jobDropout.enabled = true;
+        else if (f == "--no-use-dropout") { jobDropout.enabled = false; jobDropout.seed = -1; }
         else if (!f.compare(0, 7, "--seed=")) { if (!jobDropout.setSeed(f.c_str() + 7)) return 1; }
         else if (f == "--raw-confidences") RAW_CONF = true;
+        else if (f == "--no-raw-confidences") RAW_CONF = false;
         else if (f == "--relax") RELAX = true;
+        else if (f == "--no-relax") RELAX = false;
         else if (f == "--fast") {}         // (the only path this port has)
         else {     // 🔴 refused by name: a flag this loop did not know folded as though it were not there (as cuda/af2)
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --recycles, "
-                          "--tolerance, --frames, --save-distogram, --raw-confidences, --relax, --use-dropout, --seed); the rest are "
+                          "--tolerance, --frames, --[no-]save-distogram, --[no-]raw-confidences, --[no-]relax, --[no-]use-dropout, --seed); the rest are "
                           "the server's, given when it starts\n", f.c_str());
           return 1;
         }
