@@ -204,7 +204,7 @@ struct Device {
   void* host(const void* p, size_t bytes = 0) {
     const Alloc* a = find((uint64_t)p);
     if (!a) die("not a device pointer: %p", p);
-    if ((uint64_t)p + bytes > a->addr + a->size) die("a host access past the end of its allocation");
+    if (bytes > a->size - ((uint64_t)p - a->addr)) die("a host access past the end of its allocation");
     return (char*)a->buf.contents + ((uint64_t)p - a->addr);
   }
 
@@ -797,7 +797,7 @@ bool gemmTensorRun(DT tc_, GemmArgs a, int batch, bool accFloat, const char* lab
   return lnEmit;
 }
 bool gemmRun(DT ta_, DT tb_, DT tc_, GemmArgs a, int batch, bool halfMma, bool accFloat, const char* label) {
-  if (a.m <= 0 || a.n <= 0 || batch <= 0) return false;
+  if (a.m <= 0 || a.n <= 0 || a.k <= 0 || batch <= 0) return false;
   ++D().stats.gemms;
   if (ta_ == F16 && tb_ == F16 && tensorWanted()) return gemmTensorRun(tc_, a, batch, accFloat, label);
   // a float X the caller lets be staged in half (lf_gemm's hmma rounds it to half on the way in): rounded to half here

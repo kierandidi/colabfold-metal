@@ -43,14 +43,21 @@ void closeNpy(FILE* f, const std::string& path) {
   if (fclose(f) != 0 || rename((path + ".tmp").c_str(), path.c_str()) != 0) { fprintf(stderr, "cannot write %s\n", path.c_str()); exit(1); }
 }
 void softmaxRows(float* rows, size_t count, int bins) {
+  if (!rows || count == 0 || bins <= 0) return;
   for (size_t q = 0; q < count; ++q) {
-    float* r = rows + q * bins; float mx = r[0];
+    float* r = rows + q * (size_t)bins; float mx = r[0];
     for (int b = 1; b < bins; ++b) mx = std::max(mx, r[b]);
     double sum = 0; for (int b = 0; b < bins; ++b) { r[b] = std::exp(r[b] - mx); sum += r[b]; }
-    for (int b = 0; b < bins; ++b) r[b] = (float)(r[b] / sum);
+    if (sum > 0.0) for (int b = 0; b < bins; ++b) r[b] = (float)(r[b] / sum);
+    else for (int b = 0; b < bins; ++b) r[b] = 0.f;
   }
 }
 void bestRotation(const std::vector<double>& moving, const std::vector<double>& fixed, double R[9]) {
+  if (moving.size() != fixed.size() || moving.size() % 3 != 0 || moving.empty()) {
+    const double I[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    for (int k = 0; k < 9; ++k) R[k] = I[k];
+    return;
+  }
   double S[3][3] = {};
   for (size_t i = 0; i + 2 < moving.size(); i += 3)
     for (int a = 0; a < 3; ++a) for (int b = 0; b < 3; ++b) S[a][b] += moving[i + a] * fixed[i + b];

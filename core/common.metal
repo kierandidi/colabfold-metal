@@ -7,7 +7,7 @@ using namespace metal;
 // a kernel's arguments and its linear index over a grid folded into y (core.h's grid1d)
 #define LF_ARGS(T) constant T& a [[buffer(0)]], uint3 _tg [[threadgroup_position_in_grid]], \
   uint3 _ng [[threadgroups_per_grid]], uint _tid [[thread_index_in_threadgroup]], uint3 _tpg [[threads_per_threadgroup]]
-#define LF_INDEX ((ulong)(_tg.y * _ng.x + _tg.x) * _tpg.x + _tid)
+#define LF_INDEX (((ulong)_tg.y * _ng.x + _tg.x) * _tpg.x + _tid)
 // a 32-bit unsigned division by a runtime divisor: Apple's GPUs have no integer divider, and `a / d` is a software
 // routine - a float reciprocal and one correction instead, exact for a < 2^24
 inline uint lf_udiv(uint a, uint d) {
@@ -16,6 +16,11 @@ inline uint lf_udiv(uint a, uint d) {
   if (q * d > a) --q;
   else if ((q + 1) * d <= a) ++q;
   return q;
+}
+// 64-bit unsigned division by a 32-bit runtime divisor: fast reciprocal path below 2^24, exact 64-bit division above
+inline ulong lf_udiv64(ulong a, uint d) {
+  if (a < (1ul << 24)) return (ulong)lf_udiv((uint)a, d);
+  return a / (ulong)d;
 }
 inline float lf_sigmoid(float x) { return 1.f / (1.f + exp(-x)); }
 inline float lf_silu(float x) { return x / (1.f + exp(-x)); }

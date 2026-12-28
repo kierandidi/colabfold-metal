@@ -28,6 +28,26 @@ void closeOut(FILE* f, const std::string& path);
 void* alloc(size_t bytes);                  // zero-filled
 void release(const void* p);                // (kept alive until the work issued so far is done)
 template <class T> T* allocT(size_t n) { return (T*)alloc(n * sizeof(T)); }
+// RAII guard for local device buffers so throws (e.g. JobFailure in --serve) release them
+template <class T> struct DeviceBufGuard {
+  T* p = nullptr;
+  DeviceBufGuard() = default;
+  explicit DeviceBufGuard(T* ptr) : p(ptr) {}
+  DeviceBufGuard(const DeviceBufGuard&) = delete;
+  DeviceBufGuard& operator=(const DeviceBufGuard&) = delete;
+  DeviceBufGuard(DeviceBufGuard&& o) noexcept : p(o.p) { o.p = nullptr; }
+  DeviceBufGuard& operator=(DeviceBufGuard&& o) noexcept {
+    if (this != &o) { reset(o.p); o.p = nullptr; }
+    return *this;
+  }
+  ~DeviceBufGuard() { reset(); }
+  T* get() const { return p; }
+  T* take() { T* out = p; p = nullptr; return out; }
+  void reset(T* ptr = nullptr) {
+    if (p) release(p);
+    p = ptr;
+  }
+};
 void* host(const void* p);                  // the bytes behind a device pointer (read them after a sync)
 // a pointer-array GEMM's device array (Gemm::ptrs) whose every pointer is 16-byte aligned, said by whoever built it on
 // the host - the vector epilogue's float4 stores take one only then (an array never said is not taken: reading it back

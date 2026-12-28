@@ -501,17 +501,37 @@ std::map<std::string, Src> blobSources(const std::string& blob, int32_t* convent
     if (!name.compare(0, 9, "__meta__/")) continue;
     if (name.size() > 9 && !name.compare(name.size() - 9, 9, "__q_scale")) continue;
     Src x; x.e = {}; x.file = r.file; x.shape = r.shape;
-    size_t n = 1; for (long long d : r.shape) n *= (size_t)d;
+    size_t n = 1;
+    for (long long d : r.shape) {
+      if (d < 0) die("%s: negative blob shape dimension %lld", name.c_str(), d);
+      if (d > 0 && n > SIZE_MAX / (size_t)d) die("%s: blob shape overflows size_t", name.c_str());
+      n *= (size_t)d;
+    }
     x.e.n = n; x.e.src = r.offset;
-    if (r.dtype == "float32") x.e.kind = 0;
-    else if (r.dtype == "float16") x.e.kind = 1;
-    else if (r.dtype == "uint16") x.e.kind = 7;
-    else if (r.dtype == "int8") {
+    if (r.dtype == "float32") {
+      if (n > SIZE_MAX / 4 || r.bytes < n * 4) die("%s: truncated float32 payload (%zu < %zu)", name.c_str(), r.bytes, n * 4);
+      x.e.kind = 0;
+    } else if (r.dtype == "float16") {
+      if (n > SIZE_MAX / 2 || r.bytes < n * 2) die("%s: truncated float16 payload (%zu < %zu)", name.c_str(), r.bytes, n * 2);
+      x.e.kind = 1;
+    } else if (r.dtype == "uint16") {
+      if (n > SIZE_MAX / 2 || r.bytes < n * 2) die("%s: truncated uint16 payload (%zu < %zu)", name.c_str(), r.bytes, n * 2);
+      x.e.kind = 7;
+    } else if (r.dtype == "int8") {
       auto sc = recs.find(name + "__q_scale");
       if (sc == recs.end() || sc->second.dtype != "float32" || r.shape.empty() || sc->second.file != r.file)
         die("%s: int8 with no float32 __q_scale beside it", name.c_str());
       const auto& ss = sc->second.shape;
-      if (ss.back() != r.shape.back() || (ss.size() != 1 && ss.size() != 2)) die("%s: a __q_scale of an unknown layout", name.c_str());
+      if ((ss.size() != 1 && ss.size() != 2) || ss.back() != r.shape.back()) die("%s: a __q_scale of an unknown layout", name.c_str());
+      if (r.shape.back() <= 0 || r.shape.back() > UINT32_MAX) die("%s: invalid int8 block size %lld", name.c_str(), r.shape.back());
+      if (ss.size() == 2 && (ss[0] <= 0 || ss[0] > UINT32_MAX)) die("%s: invalid __q_scale layout", name.c_str());
+      if (r.bytes < n) die("%s: truncated int8 payload (%zu < %zu)", name.c_str(), r.bytes, n);
+      size_t sn = (size_t)ss.back();
+      if (ss.size() == 2) {
+        if (sn > SIZE_MAX / (size_t)ss[0]) die("%s: __q_scale shape overflows size_t", name.c_str());
+        sn *= (size_t)ss[0];
+      }
+      if (sn > SIZE_MAX / 4 || sc->second.bytes < sn * 4) die("%s: truncated __q_scale payload", name.c_str());
       x.e.kind = 6; x.e.scale = sc->second.offset; x.e.block = (uint)r.shape.back();
       x.e.zero = n / x.e.block; x.e.bits = ss.size() == 1 ? 1 : (uint)ss[0];
     } else die("%s: unsupported blob dtype %s", name.c_str(), r.dtype.c_str());
@@ -607,7 +627,8 @@ void Model::loadBundleWalk(const std::string& dir, const std::vector<std::string
     if (kind == 'b') {
       std::string from; size_t first, n; in >> from >> first >> n;
       auto it = src.find(from);
-      if (it == src.end() || first + n > it->second.e.n) die("the weight walk: %s does not hold [%zu, %zu) of %s", dir.c_str(), first, first + n, from.c_str());
+      if (it == src.end() || first > it->second.e.n || n > it->second.e.n - first)
+        die("the weight walk: %s does not hold [%zu, +%zu) of %s", dir.c_str(), first, n, from.c_str());
       Target& t = target(name, n); t.kind = 'b'; t.from = from; t.first = first;
     } else if (kind == 'z') { size_t n; in >> n; target(name, n).kind = 'z'; }
     else if (kind == 'c') {
@@ -688,7 +709,12 @@ void Model::loadBundleWalk(const std::string& dir, const std::vector<std::string
   for (auto& t : targets)
     for (auto& p : t.parts) {
       GatherPart g{}; g.dst = (u64)(dstOf(t) + p.dst); g.rank = p.rank; g.op = p.op; g.n = 1;
-      for (int k = 0; k < p.rank; ++k) { g.dims[k] = p.dims[k]; g.n *= p.dims[k]; g.ds[k] = p.ds[k]; g.s0[k] = p.s[0][k]; g.s1[k] = p.s[1][k]; }
+      for (int k = 0; k < p.rank; ++k) {
+        if (p.dims[k] < 0) die("the weight walk: negative view dim for %s", t.name.c_str());
+        if (p.dims[k] > 0 && g.n > UINT64_MAX / (uint64_t)p.dims[k])
+          die("the weight walk: view dims overflow for %s", t.name.c_str());
+        g.dims[k] = p.dims[k]; g.n *= (uint64_t)p.dims[k]; g.ds[k] = p.ds[k]; g.s0[k] = p.s[0][k]; g.s1[k] = p.s[1][k];
+      }
       if (!p.from[0].empty()) g.src0 = (u64)(scratchBase + scratchAt[p.from[0]] + p.off[0]);
       if (!p.from[1].empty()) g.src1 = (u64)(scratchBase + scratchAt[p.from[1]] + p.off[1]);
       parts.push_back(g);
@@ -724,7 +750,8 @@ void Model::loadInput(const std::string& dir) {
   if (!idx) die("no %s/model.idx", dir.c_str());
   int fd = open((dir + "/model.bin").c_str(), O_RDONLY);
   if (fd < 0) die("no %s/model.bin", dir.c_str());
-  struct stat st; fstat(fd, &st);
+  struct stat st;
+  if (fstat(fd, &st) != 0 || st.st_size < 0) { close(fd); die("cannot stat %s/model.bin", dir.c_str()); }
   size_t bytes = (size_t)st.st_size;
   char* buf = (char*)alloc(std::max<size_t>(bytes, 16));
   inputBuffers.push_back(buf);
@@ -753,7 +780,7 @@ void Model::loadInput(const std::string& dir) {
     std::istringstream ls(line); char kind; std::string name; ls >> kind >> name;
     if (kind == 'm') { double v; ls >> v; metaV[name] = v; inputNames.push_back(name); continue; }
     size_t off, n; ls >> off >> n;
-    if ((off + n) * 4 > bytes) die("%s/model.bin is shorter than its index", dir.c_str());
+    if (!ls || off > bytes / 4 || n > bytes / 4 - off) die("%s/model.bin is shorter than its index", dir.c_str());
     Tensor x; x.n = n; x.shape = {(int64_t)n}; x.segment = 0;
     if (kind == 'i') x.i32 = (int*)(buf + off * 4);
     else x.f32 = (float*)(buf + off * 4);

@@ -1,12 +1,97 @@
 // Host pieces every native port's driver shares: a file written whole, the frames' superposition, and the resident
 // --serve mode the worker drives.
 #pragma once
+#include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <string>
 #include <vector>
 
 namespace mt {
+// strict CLI numeric parsers: reject empty, leading whitespace/junk, trailing garbage, ERANGE, and out-of-range values
+inline bool parseIntArg(const char* flag, const char* s, int lo, int hi, int& out) {
+  if (!s || !*s || std::isspace((unsigned char)*s)) {
+    fprintf(stderr, "%s: invalid integer '%s'\n", flag, s ? s : "");
+    return false;
+  }
+  errno = 0;
+  char* end = nullptr;
+  long long v = std::strtoll(s, &end, 10);
+  if (errno == ERANGE || end == s || *end != '\0' || v < lo || v > hi) {
+    fprintf(stderr, "%s: invalid integer '%s' (expected %d..%d)\n", flag, s, lo, hi);
+    return false;
+  }
+  out = (int)v;
+  return true;
+}
+inline bool parseU64Arg(const char* flag, const char* s, uint64_t& out) {
+  if (!s || !*s || *s == '-' || *s == '+' || std::isspace((unsigned char)*s)) {
+    fprintf(stderr, "%s: invalid unsigned integer '%s'\n", flag, s ? s : "");
+    return false;
+  }
+  errno = 0;
+  char* end = nullptr;
+  unsigned long long v = std::strtoull(s, &end, 10);
+  if (errno == ERANGE || end == s || *end != '\0') {
+    fprintf(stderr, "%s: invalid unsigned integer '%s'\n", flag, s);
+    return false;
+  }
+  out = (uint64_t)v;
+  return true;
+}
+inline bool parseDoubleArg(const char* flag, const char* s, double lo, double hi, double& out) {
+  if (!s || !*s || std::isspace((unsigned char)*s)) {
+    fprintf(stderr, "%s: invalid number '%s'\n", flag, s ? s : "");
+    return false;
+  }
+  errno = 0;
+  char* end = nullptr;
+  double v = std::strtod(s, &end);
+  if (errno == ERANGE || end == s || *end != '\0' || !std::isfinite(v) || v < lo || v > hi) {
+    fprintf(stderr, "%s: invalid number '%s'\n", flag, s);
+    return false;
+  }
+  out = v;
+  return true;
+}
+inline bool parseSeedsList(const char* flag, const std::string& arg, std::vector<uint64_t>& out) {
+  out.clear();
+  if (arg.empty()) { fprintf(stderr, "%s: empty seed list\n", flag); return false; }
+  size_t pos = 0;
+  while (pos <= arg.size()) {
+    size_t comma = arg.find(',', pos);
+    std::string part = comma == std::string::npos ? arg.substr(pos) : arg.substr(pos, comma - pos);
+    uint64_t v = 0;
+    if (!parseU64Arg(flag, part.c_str(), v)) return false;
+    out.push_back(v);
+    if (comma == std::string::npos) break;
+    pos = comma + 1;
+  }
+  return !out.empty();
+}
+inline std::string jsonEscape(const std::string& s) {
+  std::string out;
+  out.reserve(s.size() + 4);
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"':  out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\b': out += "\\b";  break;
+      case '\f': out += "\\f";  break;
+      case '\n': out += "\\n";  break;
+      case '\r': out += "\\r";  break;
+      case '\t': out += "\\t";  break;
+      default:
+        if (c < 0x20) { char b[8]; snprintf(b, sizeof b, "\\u%04x", (unsigned)c); out += b; }
+        else out += (char)c;
+    }
+  }
+  return out;
+}
 // written to <path>.tmp and renamed into place: a reader never sees part of it
 void writeWhole(const std::string& path, const void* data, size_t bytes);
 // --frames=<dir>: made (and its parents) where it is not there, refused by name where it cannot be (cuda/'s framesDirReady)
