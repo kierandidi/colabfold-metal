@@ -22,6 +22,7 @@ static const std::string SM = "structure_module/";
 static std::vector<float> dampedHarmonic(float dt, const float* taus, size_t n, const float* q, size_t Q) {
   std::vector<float> out(n * (1 + 2 * Q));
   for (size_t i = 0; i < n; ++i) {
+    if (!(taus[i] > 0.f)) die("BioEmu2: dt_embed tau[%zu] = %g must be positive", i, taus[i]);
     float x = dt / taus[i], env = expf(-x);
     out[i] = env;
     for (size_t k = 0; k < Q; ++k) {
@@ -45,9 +46,14 @@ void setDynamics(Denoiser& d, float dt, const float* coordsCond) {
   be2Run1d("be2_broadcast_add", (size_t)T * Dt, Be2BroadcastAddArgs{d.sc0, dv, (u64)T, (uint)Dt, 0});
   release(de);
   const std::string gt = "w/" + af + "dt_gate_embed/taus", lw = "w/" + af + "dt_gate_log_w";
+  if (M.len(gt) != M.len(lw))
+    die("BioEmu2: dt_gate_embed/taus (%zu) and dt_gate_log_w (%zu) lengths differ", M.len(gt), M.len(lw));
   const float* gtau = M.hostF(gt); const float* glw = M.hostF(lw);
   double g = 0;
-  for (size_t k = 0; k < M.len(gt); ++k) g += expf(-dt / gtau[k]) * log1pf(expf(glw[k]));
+  for (size_t k = 0; k < M.len(gt); ++k) {
+    if (!(gtau[k] > 0.f)) die("BioEmu2: dt_gate_embed tau[%zu] = %g must be positive", k, gtau[k]);
+    g += expf(-dt / gtau[k]) * log1pf(expf(glw[k]));
+  }
   d.dynGate = (float)g; d.dyn = true; d.coordsCond = coordsCond;
 }
 
@@ -362,7 +368,11 @@ static const RowMaps& rowMaps(int samples, int T, int N) {
   const int* tok = M.hostI("token_idx_at_atom");
   const size_t RT = (size_t)samples * T, pRT = padRows(RT);
   std::vector<int> a((size_t)samples * N), t(pRT, 0);
-  for (size_t r = 0; r < a.size(); ++r) a[r] = tok[r % N] >= 0 ? tok[r % N] : T;
+  for (size_t r = 0; r < a.size(); ++r) {
+    const int ti = tok[r % N];
+    if (ti >= T) die("BioEmu2: token_idx_at_atom[%zu] = %d out of range (< %d)", r % N, ti, T);
+    a[r] = ti >= 0 ? ti : T;
+  }
   for (size_t r = 0; r < RT; ++r) t[r] = (int)(r % T);
   ROW_MAPS = {samples, uploadNew(a.data(), a.size()), uploadNew(t.data(), t.size())};
   return ROW_MAPS;

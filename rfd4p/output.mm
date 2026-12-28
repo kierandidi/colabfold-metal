@@ -22,6 +22,8 @@ int sequenceForDecoder(int n, const float* logits, const int* condSeq, const int
                        int* seq) {
   int filled = 0;
   for (int i = 0; i < n; ++i) {
+    if (condSeq[i] < 0 || condSeq[i] >= rfd4p::tables::N_TOKENS)
+      die("rfd4p: g/condSeq[%d] = %d out of range [0, %d)", i, condSeq[i], rfd4p::tables::N_TOKENS);
     seq[i] = condSeq[i];
     // 🔴 ONLY AN EMITTED TOKEN WITH NO CONDITIONED RESIDUE TAKES THE ARGMAX, and the argmax is over the token
     // TYPE's allowed residues - a protein token cannot come out a nucleotide because its logit happened to win.
@@ -75,6 +77,8 @@ rfd4p::GenOut decoderPostprocess(int n, const float* caNm, const int* seq, const
       if (v > bestV) { bestV = v; best = r; }
     }
     const int rt = seq[i] != 0 ? seq[i] : best;
+    if (rt < 0 || rt >= rfd4p::tables::N_TOKENS)
+      die("rfd4p: residueType[%d] = %d out of range [0, %d)", i, rt, rfd4p::tables::N_TOKENS);
     out.residueType[i] = rt;
     for (int a = 0; a < 37; ++a) {
       const bool legal = rfd4p::tables::RESTYPE_ATOM37_MASK[(size_t)rt * 37 + a] != 0;
@@ -210,8 +214,7 @@ int writeStructure(const std::string& path, const Design& d) {
   const bool cif = path.size() > 4 && path.compare(path.size() - 4, 4, ".cif") == 0;
   const std::string text = cif ? rfd4p::toCif(d.records) : rfd4p::toPdb(d.records);
   FILE* f = mt::openOut(path);
-  if (!f) die("cannot write %s", path.c_str());
   fwrite(text.data(), 1, text.size(), f);
-  fclose(f);
+  mt::closeOut(f, path);
   return (int)d.records.size();
 }

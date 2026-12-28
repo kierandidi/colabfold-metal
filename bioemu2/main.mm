@@ -16,6 +16,7 @@
 #include "bioemu2.h"
 #include "standalone_api.h"
 #include "weights_dir.h"   // --weights=, and its old names rewritten
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <map>
@@ -138,6 +139,7 @@ int foldInput(const Opts& given) {
     for (int a = 0; a < N; ++a) if ((a < real) != (pad[a] != 0)) die("BioEmu2: atom %d breaks the real-atoms-first layout", a);
   }
   forgetRowMaps();
+  cacheTemplates(o.dir);
   printf("BioEmu2: %d tokens, %d atoms (%d padded), %d MSA rows, %s%s\n", T, real, N, S,
          equilibrium || chain ? "equilibrium" : "structure",
          chain ? (", propagating " + std::to_string(chain) + " step(s)").c_str() : "");
@@ -345,8 +347,13 @@ int foldMain(int argc, char** argv) {
   }
   if (waitInput) {          // the featuriser writes model.idx last, by a rename
     const std::string idx = o.dir + "/model.idx", failed = o.dir + "/model.failed";
+    const pid_t parent = getppid();
+    bool dirSeen = false;
     while (access(idx.c_str(), R_OK) != 0) {
       if (access(failed.c_str(), F_OK) == 0) { fprintf(stderr, "bioemu2: the input's export failed\n"); return 1; }
+      if (getppid() != parent) { fprintf(stderr, "bioemu2: its parent is gone while waiting for %s\n", o.dir.c_str()); return 1; }
+      if (access(o.dir.c_str(), F_OK) == 0) dirSeen = true;
+      else if (dirSeen && errno == ENOENT) { fprintf(stderr, "bioemu2: %s is gone\n", o.dir.c_str()); return 1; }
       usleep(1000);
     }
   }

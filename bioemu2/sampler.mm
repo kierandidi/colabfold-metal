@@ -16,6 +16,7 @@
 #include <cstring>
 #include <fstream>
 #include <random>
+#include <sstream>
 
 int BATCH_SAMPLES = 64;
 
@@ -148,17 +149,48 @@ std::vector<std::vector<std::vector<float>>> propagate(const Denoiser& d, const 
   return frames;
 }
 
+static std::string CACHED_DIR, CACHED_PDB_TEMPLATE, CACHED_CONF_TEMPLATE;
+static bool HAS_CACHED_PDB = false, HAS_CACHED_CONF = false;
+
+void cacheTemplates(const std::string& dir) {
+  CACHED_DIR = dir;
+  CACHED_PDB_TEMPLATE.clear();
+  CACHED_CONF_TEMPLATE.clear();
+  HAS_CACHED_PDB = false;
+  HAS_CACHED_CONF = false;
+  if (std::ifstream in(dir + "/pdb.template"); in) {
+    CACHED_PDB_TEMPLATE.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    HAS_CACHED_PDB = true;
+  }
+  if (std::ifstream in(dir + "/confidence.template.json"); in) {
+    CACHED_CONF_TEMPLATE.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    HAS_CACHED_CONF = true;
+  }
+}
+
 // the records of pdb.template (the featuriser's: an atom's index as x * 1000 + y) with these coordinates
 void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x) {
-  std::ifstream in(templatePath);
-  if (!in) die("no %s (the featuriser writes it)", templatePath.c_str());
+  std::istringstream cached;
+  std::ifstream fileIn;
+  std::istream* in = nullptr;
+  if (HAS_CACHED_PDB && templatePath == CACHED_DIR + "/pdb.template") {
+    cached.str(CACHED_PDB_TEMPLATE);
+    in = &cached;
+  } else {
+    fileIn.open(templatePath);
+    if (!fileIn) die("no %s (the featuriser writes it)", templatePath.c_str());
+    in = &fileIn;
+  }
+  const size_t nAtoms = x.size() / 3;
   std::string text = "REMARK   1 BioEmu2 (bioemu2-preview): no confidence head - the B-factor column is zero, not a pLDDT\n";
   std::string line;
-  while (std::getline(in, line)) {
+  while (std::getline(*in, line)) {
     if ((line.rfind("ATOM", 0) == 0 || line.rfind("HETATM", 0) == 0) && line.size() >= 66) {
       int atom = (int)lround(atof(line.substr(30, 8).c_str())) * 1000 + (int)lround(atof(line.substr(38, 8).c_str()));
+      if (atom < 0 || (size_t)atom >= nAtoms)
+        die("BioEmu2: %s names atom %d of %zu", templatePath.c_str(), atom, nAtoms);
       char coords[64];
-      snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f", x[atom * 3], x[atom * 3 + 1], x[atom * 3 + 2]);
+      snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f", x[(size_t)atom * 3], x[(size_t)atom * 3 + 1], x[(size_t)atom * 3 + 2]);
       line = line.substr(0, 30) + coords + line.substr(54);
     }
     text += line + "\n";
@@ -172,12 +204,34 @@ static std::string stemOf(const std::string& pdb) {
 // <stem>_confidences.json and <stem>_summary_confidences.json in AlphaFold 3's layout: the contact probabilities and the
 // token ids in the job's token order - and NO pLDDT, PAE or pTM, which the checkpoint has no head for: null, not invented
 void writeConfidences(const std::string& dir, const std::string& pdb, int T, const std::vector<float>& contacts) {
-  std::ifstream in(dir + "/confidence.template.json");
-  if (!in) die("no %s/confidence.template.json (the featuriser writes it)", dir.c_str());
-  Json j = Json::parse(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
-  std::vector<int> order; for (auto& v : j.get("tokens")->arr) order.push_back((int)v.num);
+  std::string rawJson;
+  if (HAS_CACHED_CONF && dir == CACHED_DIR) {
+    rawJson = CACHED_CONF_TEMPLATE;
+  } else {
+    std::ifstream in(dir + "/confidence.template.json");
+    if (!in) die("no %s/confidence.template.json (the featuriser writes it)", dir.c_str());
+    rawJson.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  }
+  Json j = Json::parse(rawJson);
+  const Json* tokField = j.get("tokens");
+  const Json* idsField = j.get("token_chain_ids");
+  const Json* resField = j.get("token_res_ids");
+  if (!tokField || tokField->t != Json::ARR || !idsField || idsField->t != Json::ARR || !resField || resField->t != Json::ARR)
+    die("confidence.template.json is missing required array fields");
+  std::vector<int> order;
+  order.reserve(tokField->arr.size());
+  for (auto& v : tokField->arr) {
+    const int idx = (int)v.num;
+    if (idx < 0 || idx >= T) die("confidence.template.json names token %d out of range [0, %d)", idx, T);
+    order.push_back(idx);
+  }
   const int n = (int)order.size();
   if (n != T) die("confidence.template.json names %d tokens of %d", n, T);
+  auto& ids = idsField->arr; auto& res = resField->arr;
+  if ((int)ids.size() != T || (int)res.size() != T)
+    die("confidence.template.json array lengths (%zu, %zu) disagree with %d tokens", ids.size(), res.size(), T);
+  if (contacts.size() < (size_t)T * T)
+    die("BioEmu2: contact matrix has %zu entries for %d tokens", contacts.size(), T);
   std::string s = "{\"contact_probs\": [";
   char b[32];
   for (int i = 0; i < n; ++i) {
@@ -189,7 +243,6 @@ void writeConfidences(const std::string& dir, const std::string& pdb, int T, con
     s += "]";
   }
   s += "],\n \"pae\": null,\n \"token_plddts\": null,\n \"atom_plddts\": null,\n \"token_chain_ids\": [";
-  auto& ids = j.get("token_chain_ids")->arr; auto& res = j.get("token_res_ids")->arr;
   for (int i = 0; i < n; ++i) s += std::string(i ? ", " : "") + "\"" + ids[i].str + "\"";
   s += "],\n \"token_res_ids\": [";
   for (int i = 0; i < n; ++i) s += (i ? ", " : "") + std::to_string((int)res[i].num);

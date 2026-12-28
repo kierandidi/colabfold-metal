@@ -18,6 +18,7 @@ void buildTokenStarts(int T, int N) {
   int last = -1;
   for (int a = 0; a < N; ++a) {
     if (!pad[a]) continue;
+    if (tok[a] < 0 || tok[a] >= T) die("BioEmu2: token_idx_at_atom[%d] = %d out of range [0, %d)", a, tok[a], T);
     if (tok[a] < last) die("BioEmu2: a token's atoms are not contiguous");
     if (tok[a] != last) { for (int t = last + 1; t <= tok[a]; ++t) start[t] = a; last = tok[a]; }
   }
@@ -37,9 +38,17 @@ void trunkInit(const float* sInputs, int Si, float* sInit, float* zInit, const T
   } else linT(sInputs, SE + "s_init/weight", sInit, T, Si, Cs);
   {   // s_init += method_conditioning.embedding[method] (no token padding here)
     const int* meth = M.hostI("method_feature");
-    const float* emb = M.hostF("w/" + SE + "method_conditioning/embedding/weight");
+    const std::string embKey = "w/" + SE + "method_conditioning/embedding/weight";
+    const float* emb = M.hostF(embKey);
+    const int embRows = dimW(SE + "method_conditioning/embedding/weight", 0);
+    const int pairEmbRows = dimW(SE + "method_conditioning/pair_embedding/weight", 0);
+    const int methLimit = std::min(embRows, pairEmbRows);
     std::vector<float> rows((size_t)T * Cs);
-    for (int i = 0; i < T; ++i) std::copy(emb + (size_t)meth[i] * Cs, emb + (size_t)(meth[i] + 1) * Cs, rows.begin() + (size_t)i * Cs);
+    for (int i = 0; i < T; ++i) {
+      if (meth[i] < 0 || meth[i] >= methLimit)
+        die("BioEmu2: method_feature[%d] = %d out of range [0, %d)", i, meth[i], methLimit);
+      std::copy(emb + (size_t)meth[i] * Cs, emb + (size_t)(meth[i] + 1) * Cs, rows.begin() + (size_t)i * Cs);
+    }
     float* d = uploadNew(rows.data(), rows.size());
     add(sInit, d, rows.size());
     release(d);
@@ -309,6 +318,7 @@ void distogram(const float* z, float* logits) {
 }
 // Boltz's 64 bins over 2-22 A: the bins whose lower edges (linspace(2, 22, 63)) are at most 8 A
 std::vector<float> contactProbs(const float* logits, int T, int B) {
+  if (B <= 2) die("BioEmu2: distogram requires at least 3 bins, got %d", B);
   int near = 0; for (int e = 0; e < B - 1; ++e) if (2.0 + 20.0 * e / (B - 2) <= 8.0) ++near;
   const size_t P = (size_t)T * T;
   float* probs = scratch<float>("be2.dg.contacts", P);

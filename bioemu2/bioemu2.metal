@@ -105,7 +105,9 @@ kernel void be2_window_bias(LF_ARGS(Be2WindowBiasArgs)) {
 kernel void be2_window_attention(constant Be2WindowAttnArgs& a [[buffer(0)]], uint3 tg [[threadgroup_position_in_grid]],
                                  uint tid [[thread_index_in_threadgroup]]) {
   constexpr int HD = 32, SPLIT = 4, KS = BE2_WK / SPLIT;
-  const uint wg = tg.x, h = tg.y, D = a.H * HD, NW = a.N / BE2_WQ, smp = wg / NW, w = wg % NW;
+  const uint wg = tg.x, h = tg.y, D = a.H * HD, NW = a.N / BE2_WQ;
+  if (NW == 0) return;
+  const uint smp = wg / NW, w = wg % NW;
   const uint i = tid / SPLIT, part = tid % SPLIT;
   const ulong base = (ulong)smp * a.N;
   // (the keys and values are 32 KB, Apple's whole threadgroup allowance: the key mask is read per key from the device)
@@ -151,7 +153,9 @@ kernel void be2_window_attention_h(constant Be2WindowAttnHArgs& a [[buffer(0)]],
                                    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
                                    uint lane [[thread_index_in_simdgroup]]) {
   constexpr int Q = BE2_WQ, K = BE2_WK, HD = 32, DF = 4, KF = 16;
-  const uint wg = tg.x, h = tg.y, D = a.H * HD, NW = a.N / Q, smp = wg / NW, w = wg % NW;
+  const uint wg = tg.x, h = tg.y, D = a.H * HD, NW = a.N / Q;
+  if (NW == 0) return;
+  const uint smp = wg / NW, w = wg % NW;
   const ulong base = (ulong)smp * a.N;
   threadgroup half Ks[K * HD], Vs[K * HD];
   threadgroup uchar smask[K];
@@ -855,7 +859,7 @@ kernel void be2_z_init_terms(LF_ARGS(Be2ZInitTermsArgs)) {
   int k = a.cls[ij];
   if (k == 0) v += a.unspec[c];
   else if (k == 1) v += a.unsel[c];
-  else {
+  else if (k >= 2 && k < 5) {
     const uint W = 3 + 1 + a.C;
     float th = (a.thr[ij] - 4.f) / 16.f;
     device const float* row = a.enc + (ulong)c * W;

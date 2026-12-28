@@ -459,6 +459,7 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
       }
     }
     noiseAt += (size_t)n * latent;
+    release(lsDev); release(meanDev); release(ef); release(attnDev);
     // 🔴 ONE UNRESOLVED INPUT ATOM MAKES EVERY LATENT NaN, and the run went on to write a design with no atoms and exit 0
     // (colabfold-cuda ffe58a5). Inverse folding starts its latents at t = 0 and needs only the CAs, so it goes ahead
     // from zero latents when every emitted CA is there; partial diffusion stops and says why.
@@ -626,6 +627,7 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
       }
       float* dev = uploadNew(rows.data(), rows.size());
       copy2d(seqF + grpOff, (size_t)seqDim * 4, dev, 37 * 4, 37 * 4, (size_t)n);
+      release(dev);
     }
 
     // 🔴 AND THE CHIRALITY, FITTED AGAINST THESE COORDINATES. The clean vectors rotated onto the directions
@@ -644,11 +646,14 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
         for (int k = 0; k < 18; ++k) rows[(size_t)i * 18 + k] = chirOut[(size_t)i * 18 + k];
       float* dev = uploadNew(rows.data(), rows.size());
       copy2d(seqF + chirOff, (size_t)seqDim * 4, dev, 18 * 4, 18 * 4, (size_t)n);
+      release(dev);
     }
     // and the pair track's distance bins from the same coordinates
+    const int distDim = (int)M.meta("meta/distDim", 30);
+    if (distDim < 3) die("rfd4p: meta/distDim = %d must be >= 3", distDim);
     RfdPairDistArgs pd{};
     pd.caNm = xBb; pd.pair = pairF; pd.rows = nn; pd.n = (uint)n;
-    pd.dim = (uint)M.meta("meta/distDim", 30); pd.off = 0; pd.stride = (uint)pairDim;
+    pd.dim = (uint)distDim; pd.off = 0; pd.stride = (uint)pairDim;
     pd.dmin = (float)M.meta("meta/distMin", 0.1); pd.dmax = (float)M.meta("meta/distMax", 3);
     run1d("rfd4p_pair_dists", nn, pd);
     // 🔴 AND NOT FOR A CORRUPTED MODE, BECAUSE THE REFERENCE BUILT THEM FOR A DIFFERENT START. See the note
@@ -773,6 +778,7 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
     GATE_CHECK("final xt bb_ca", "gen/xBb", xBb, (size_t)n * 3, GATE_TRAJ_XT_BOUND);
     GATE_CHECK("final xt latents", "gen/xLl", xLl, (size_t)n * latent, GATE_TRAJ_XT_BOUND);
   }
+  release(noiseDev);
 
   // ---- the structure -------------------------------------------------------------------------------------
   // 🔴 DECODED FROM `x`, NOT FROM THE LAST x1. At the end of the trajectory t is 1 and the two agree, and the
@@ -815,6 +821,7 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
                                          (const float*)host(dCoors), (const float*)host(dPresence), emitBb,
                                          M.has("g/coordGroup") ? M.hostI("g/coordGroup") : nullptr, attn.data(),
                                          na);
+    release(dPresence); release(dCoors); release(dLogits); release(sd); release(feats); release(seqDev); release(attnIdx);
     // 🔴 THE SAMPLE, BEFORE ANY OF THE WRITER'S OWN STEPS, so the writer and the metrics can be held to the
     // page's. `processSampleToAtoms` takes exactly these - the decoded coordinates, the atom mask, the residue
     // types, the padding and the insertion head's logits - and does the grafting, the alignment and the naming
@@ -824,10 +831,10 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
       std::error_code ec;
       std::filesystem::create_directories(dumpSample, ec);
       auto raw = [&](const char* name, const void* p, size_t bytes) {
-        FILE* f = fopen((dumpSample + "/" + name).c_str(), "wb");
-        if (!f) die("cannot write %s/%s", dumpSample.c_str(), name);
+        const std::string fp = dumpSample + "/" + name;
+        FILE* f = mt::openOut(fp, "wb");
         fwrite(p, 1, bytes, f);
-        fclose(f);
+        mt::closeOut(f, fp);
       };
       raw("coors.f32", g.coors.data(), g.coors.size() * 4);
       raw("atomMask.u8", g.atomMask.data(), g.atomMask.size());
@@ -902,5 +909,10 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
     }
   }
   }
+  release(eLl); release(eBb); release(x1Ll); release(x1Bb); release(xLl); release(xBb);
+  release(pairCondBuf); release(cond1Buf); release(cond0Buf); release(insertion);
+  release(logits); release(vLl); release(vBb);
+  if (zAct.h) release(zAct.h); else release(zAct.f);
+  release(sAct); release(pairF); release(seqF);
   return steps;
 }

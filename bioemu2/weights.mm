@@ -64,6 +64,7 @@ void loadBlobAsBundle(const std::string& dir, const std::function<bool(const std
     for (auto& ps : pairStacks)
       if (ps.stack == stack && (module == "tri_mul_out" || module == "tri_mul_in" || module == ps.transition)) pair = true;
     if (pair) continue;                                    // (below)
+    if (shape.empty() || shape[0] < 0) die("BioEmu2: stacked weight %s has invalid shape", full.c_str());
     const std::vector<long long> inner(shape.begin() + 1, shape.end());
     const size_t per = count(inner);
     for (long long l = 0; l < shape[0]; ++l) {             // (unstacked: a layer is a slice)
@@ -75,8 +76,11 @@ void loadBlobAsBundle(const std::string& dir, const std::function<bool(const std
   for (auto& ps : pairStacks) {
     const std::string S = BLOB + ps.stack;
     const std::vector<long long>& pin = shapeOf(ps.stack + "tri_mul_out/p_in/weight");    // [layers][2C][C]
+    if (pin.size() < 3) die("BioEmu2: %stri_mul_out/p_in/weight has rank %zu, expected >= 3", ps.stack.c_str(), pin.size());
     const long long layers = pin[0], C = pin[2];
-    const long long I = shapeOf(ps.stack + ps.transition + "/fc1/weight")[1];              // [layers][I][C]
+    const std::vector<long long>& fc1 = shapeOf(ps.stack + ps.transition + "/fc1/weight"); // [layers][I][C]
+    if (fc1.size() < 2) die("BioEmu2: %s%s/fc1/weight has rank %zu, expected >= 2", ps.stack.c_str(), ps.transition.c_str(), fc1.size());
+    const long long I = fc1[1];
     for (long long l = 0; l < layers; ++l) {
       const std::string B = "w/" + ps.tag + "/" + std::to_string(l) + "/";
       auto slice = [&](const std::string& t, const std::string& from, long long n, const std::vector<long long>& shape) {

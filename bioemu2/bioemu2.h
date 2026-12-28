@@ -169,5 +169,6 @@ void randomRigid(std::mt19937_64& rng, double R[9], double sh[3]);
 // potentials: a --potentials file, or empty for the vendor's defaults. Throws a sentence on a refusal
 std::vector<std::vector<float>> steeredFold(const Denoiser& d, const SamplerSettings& ss, const std::string& sampler,
                                             const std::string& potentials, uint64_t seed, int n);
+void cacheTemplates(const std::string& dir);
 void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x);
 void writeConfidences(const std::string& dir, const std::string& pdb, int T, const std::vector<float>& contacts);

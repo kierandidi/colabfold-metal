@@ -64,9 +64,10 @@ kernel void rfd4p_rms_norm2(constant RfdRms2Args& a [[buffer(0)]], uint3 tg [[th
 
 kernel void rfd4p_swiglu(LF_ARGS(RfdSwigluArgs)) {
   const ulong t = LF_INDEX;
-  if (t >= a.rows * a.I) return;
-  const uint r = lf_udiv((uint)(t / 1), a.I), i = (uint)(t - (ulong)r * a.I);
-  device const float* h = a.h + (ulong)r * 2 * a.I;
+  if (t >= a.rows * (ulong)a.I) return;
+  const ulong r = t / a.I;
+  const uint i = (uint)(t - r * a.I);
+  device const float* h = a.h + r * 2ul * a.I;
   const float v = lf_silu(h[a.I + i]) * h[i];
   if (a.g) a.g[t] = v;
   if (a.gh) a.gh[t] = (half)v;
@@ -259,7 +260,7 @@ kernel void rfd4p_scatter_rows(LF_ARGS(RfdRowsArgs)) {
 // a thread a pair row: the previous step's one-hot cleared and this step's written
 kernel void rfd4p_pair_dists(LF_ARGS(RfdPairDistArgs)) {
   const ulong r = LF_INDEX;
-  if (r >= a.rows) return;
+  if (r >= a.rows || a.dim < 3) return;
   const uint i = lf_udiv((uint)r, a.n), j = (uint)r - i * a.n;
   const float dx = a.caNm[i * 3] - a.caNm[j * 3];
   const float dy = a.caNm[i * 3 + 1] - a.caNm[j * 3 + 1];
