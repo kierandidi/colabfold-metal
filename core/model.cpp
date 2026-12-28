@@ -9,6 +9,8 @@
 #include <unistd.h>
 #include <algorithm>
 #include <cerrno>
+#include <climits>
+#include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -29,7 +31,7 @@ void Model::retire(const std::string& name) {
   Tensor& x = it->second;
   if (!x.owned) return;
   for (const void* p : {(const void*)x.f16, (const void*)x.f32}) if (p) release(p);   // (its own, and any conversion)
-  weightHeld -= x.n * (x.f16 && !x.madeF32 ? 2 : 4);
+  weightHeld -= x.n * (x.f16 ? 2 : 4);
   x.f16 = nullptr; x.f32 = nullptr; x.i32 = nullptr; x.madeF32 = false;
 }
 // The walk's allocations rebuilt without the retired tensors (the live ones copied over in stream order, the old
@@ -206,48 +208,78 @@ std::vector<std::string> blobShards(const std::string& blob) {
   FILE* in = fopen(blob.c_str(), "rb");
   if (!in) die("cannot read %s", blob.c_str());
   std::string tmp = dir + ".part." + std::to_string(getpid());
-  mkdir(tmp.c_str(), 0755);
+  if (mkdir(tmp.c_str(), 0755) != 0 && errno != EEXIST) {
+    fclose(in);
+    die("cannot create %s: %s", tmp.c_str(), strerror(errno));
+  }
   const size_t SHARD = (size_t)256 << 20;
   std::vector<char> pending; std::vector<std::string> names; FILE* out = nullptr; size_t inShard = 0;
+  void* ds = nullptr;
+  auto cleanTmp = [&]() {
+    if (out) { fclose(out); out = nullptr; }
+    if (ds) { freeStream(ds); ds = nullptr; }
+    if (in) { fclose(in); in = nullptr; }
+    unlink((tmp + "/done").c_str());
+    for (auto& nm : names) unlink((tmp + "/" + nm).c_str());
+    rmdir(tmp.c_str());
+  };
   auto emit = [&](bool all) {
     size_t at = 0;
     for (;;) {
       if (pending.size() - at < 20) break;
       int32_t h[5]; memcpy(h, pending.data() + at, 20);
-      size_t len = 20 + (size_t)h[0] + h[1] + h[2] + 4 * (size_t)h[3] + (size_t)(uint32_t)h[4];
+      if (h[0] < 0 || h[1] < 0 || h[2] < 0 || h[3] < 0 ||
+          h[0] > (1 << 24) || h[1] > (1 << 24) || h[2] > (1 << 24) || h[3] > 64) {
+        cleanTmp();
+        die("%s: a malformed record header", blob.c_str());
+      }
+      uint64_t hdr = 20ull + (uint64_t)h[0] + (uint64_t)h[1] + (uint64_t)h[2] + 4ull * (uint64_t)h[3];
+      uint64_t len64 = hdr + (uint64_t)(uint32_t)h[4];
+      if (len64 > SIZE_MAX) { cleanTmp(); die("%s: record too large", blob.c_str()); }
+      size_t len = (size_t)len64;
       if (pending.size() - at < len) break;
-      std::string nm(pending.data() + at + 20 + h[0], (size_t)h[1]);
+      std::string nm(pending.data() + at + 20 + (size_t)h[0], (size_t)h[1]);
       bool scale = nm.size() > 9 && !nm.compare(nm.size() - 9, 9, "__q_scale");
       if (!out || (inShard > 0 && inShard + len > SHARD && !scale)) {
-        if (out) fclose(out);
+        if (out) {
+          if (ferror(out) || fclose(out) != 0) { out = nullptr; cleanTmp(); die("cannot write %s", tmp.c_str()); }
+          out = nullptr;
+        }
         char file[16]; snprintf(file, sizeof file, "%03zu", names.size()); names.push_back(file);
         out = fopen((tmp + "/" + file).c_str(), "wb"); inShard = 0;
-        if (!out) die("cannot write %s/%s", tmp.c_str(), file);
+        if (!out) { cleanTmp(); die("cannot write %s/%s", tmp.c_str(), file); }
       }
-      fwrite(pending.data() + at, 1, len, out); inShard += len; at += len;
+      if (fwrite(pending.data() + at, 1, len, out) != len) { cleanTmp(); die("cannot write %s", tmp.c_str()); }
+      inShard += len; at += len;
     }
     pending.erase(pending.begin(), pending.begin() + at);
-    if (all && !pending.empty()) die("%s: a truncated record", blob.c_str());
+    if (all && !pending.empty()) { cleanTmp(); die("%s: a truncated record", blob.c_str()); }
   };
-  void* ds = create(); init(ds);
+  ds = create(); init(ds);
   std::vector<char> ib(1 << 20), ob(1 << 22);
   size_t got, last = 0;
   auto take = [&](ZIn& zi) {
     ZOut zo{ob.data(), ob.size(), 0};
     last = step(ds, &zo, &zi);
-    if (isError(last)) die("%s: %s", blob.c_str(), errName(last));
+    if (isError(last)) { const char* msg = errName(last); cleanTmp(); die("%s: %s", blob.c_str(), msg); }
     pending.insert(pending.end(), ob.data(), ob.data() + zo.pos);
     if (pending.size() > ((size_t)64 << 20)) emit(false);
     return zo.pos;
   };
   while ((got = fread(ib.data(), 1, ib.size(), in)) > 0) { ZIn zi{ib.data(), got, 0}; while (zi.pos < zi.size) take(zi); }
+  if (ferror(in)) { cleanTmp(); die("cannot read %s", blob.c_str()); }
   while (last != 0) { ZIn zi{nullptr, 0, 0}; if (take(zi) == 0) break; }
-  freeStream(ds); fclose(in);
-  if (last != 0) die("%s: a truncated stream", blob.c_str());
+  freeStream(ds); ds = nullptr;
+  fclose(in); in = nullptr;
+  if (last != 0) { cleanTmp(); die("%s: a truncated stream", blob.c_str()); }
   emit(true);
-  if (out) fclose(out);
-  { std::ofstream done(tmp + "/done"); for (auto& n : names) done << n << "\n"; }
-  if (rename(tmp.c_str(), dir.c_str())) die("cannot write %s", dir.c_str());
+  if (out) {
+    if (ferror(out) || fclose(out) != 0) { out = nullptr; cleanTmp(); die("cannot write %s", tmp.c_str()); }
+    out = nullptr;
+  }
+  { std::ofstream done(tmp + "/done"); for (auto& n : names) done << n << "\n";
+    if (!done.flush() || !done) { cleanTmp(); die("cannot write %s/done", tmp.c_str()); } }
+  if (rename(tmp.c_str(), dir.c_str())) { cleanTmp(); die("cannot write %s", dir.c_str()); }
   return listed();
 }
 // the one *.bin.zst a directory holds (refused when it holds none or several)
@@ -271,63 +303,111 @@ std::vector<std::string> npzShards(const std::string& npz) {
   std::string dir = npz + ".raw", shard = dir + "/000";
   { std::ifstream done(dir + "/done"); if (done) return {shard}; }
   std::ifstream in(npz, std::ios::binary);
+  if (!in) die("cannot read %s", npz.c_str());
   std::string z((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-  auto u16 = [&](size_t at) { return (uint32_t)(uint8_t)z[at] | (uint32_t)(uint8_t)z[at + 1] << 8; };
-  auto u32 = [&](size_t at) { return u16(at) | u16(at + 2) << 16; };
-  auto u64 = [&](size_t at) { return (uint64_t)u32(at) | (uint64_t)u32(at + 4) << 32; };
-  auto fail = [&](const std::string& why) { die("%s: %s", npz.c_str(), why.c_str()); };
+  std::string tmp;
+  FILE* out = nullptr;
+  auto fail = [&](const std::string& why) {
+    if (out) { fclose(out); out = nullptr; }
+    if (!tmp.empty()) {
+      unlink((tmp + "/000").c_str());
+      unlink((tmp + "/done").c_str());
+      rmdir(tmp.c_str());
+    }
+    die("%s: %s", npz.c_str(), why.c_str());
+  };
+  auto need = [&](size_t at, size_t n) { if (at > z.size() || n > z.size() - at) fail("truncated archive"); };
+  auto u16 = [&](size_t at) { need(at, 2); return (uint32_t)(uint8_t)z[at] | (uint32_t)(uint8_t)z[at + 1] << 8; };
+  auto u32 = [&](size_t at) { need(at, 4); return u16(at) | u16(at + 2) << 16; };
+  auto u64 = [&](size_t at) { need(at, 8); return (uint64_t)u32(at) | (uint64_t)u32(at + 4) << 32; };
   size_t eocd = z.rfind(std::string("PK\x05\x06", 4));
-  if (z.size() < 22 || eocd == std::string::npos) fail("not a zip");
+  if (z.size() < 22 || eocd == std::string::npos || eocd > z.size() - 22) fail("not a zip");
   uint64_t entries = u16(eocd + 10), cd = u32(eocd + 16);
   if (cd == 0xffffffffu || entries == 0xffff) {      // (zip64: the record the locator names)
     size_t loc = z.rfind(std::string("PK\x06\x07", 4));
-    if (loc == std::string::npos) fail("a zip64 archive with no locator");
-    size_t e64 = (size_t)u64(loc + 8);
-    entries = u64(e64 + 32); cd = u64(e64 + 48);
+    if (loc == std::string::npos || loc > z.size() - 20) fail("a zip64 archive with no locator");
+    uint64_t e64 = u64(loc + 8);
+    if (e64 > z.size() || z.size() - e64 < 56 || u32((size_t)e64) != 0x06064b50u) fail("a malformed zip64 archive");
+    entries = u64((size_t)e64 + 32); cd = u64((size_t)e64 + 48);
   }
-  std::string tmp = dir + ".part." + std::to_string(getpid());
-  mkdir(tmp.c_str(), 0755);
-  FILE* out = fopen((tmp + "/000").c_str(), "wb");
+  if (cd > z.size() || entries > z.size() / 46) fail("a malformed central directory");
+  tmp = dir + ".part." + std::to_string(getpid());
+  if (mkdir(tmp.c_str(), 0755) != 0 && errno != EEXIST) fail("cannot create " + tmp);
+  out = fopen((tmp + "/000").c_str(), "wb");
   if (!out) fail("cannot write " + tmp);
+  auto put = [&](const void* p, size_t sz, size_t cnt) {
+    if (cnt && fwrite(p, sz, cnt, out) != cnt) fail("cannot write " + tmp);
+  };
   size_t at = (size_t)cd;
   for (uint64_t k = 0; k < entries; ++k) {
+    need(at, 46);
     if (u32(at) != 0x02014b50u) fail("a malformed central directory");
     uint32_t method = u16(at + 10), nameLen = u16(at + 28), extraLen = u16(at + 30), commentLen = u16(at + 32);
     uint64_t csize = u32(at + 20), local = u32(at + 42);
+    need(at + 46, (size_t)nameLen + (size_t)extraLen + (size_t)commentLen);
     std::string name = z.substr(at + 46, nameLen);
-    for (size_t e = at + 46 + nameLen; e + 4 <= at + 46 + nameLen + extraLen;) {     // (zip64 sizes and offset)
-      uint32_t id = u16(e), len = u16(e + 2); size_t f = e + 4;
+    size_t extraStart = at + 46 + nameLen, extraEnd = extraStart + extraLen;
+    for (size_t e = extraStart; e + 4 <= extraEnd;) {     // (zip64 sizes and offset)
+      uint32_t id = u16(e), len = u16(e + 2);
+      if (len > extraEnd - (e + 4)) fail("a malformed extra field");
+      size_t f = e + 4, fend = f + len;
       if (id == 1) {
-        if (u32(at + 24) == 0xffffffffu) f += 8;
-        if (csize == 0xffffffffu) { csize = u64(f); f += 8; }
-        if (local == 0xffffffffu) local = u64(f);
+        if (u32(at + 24) == 0xffffffffu) { if (f + 8 > fend) fail("a malformed zip64 extra field"); f += 8; }
+        if (csize == 0xffffffffu) { if (f + 8 > fend) fail("a malformed zip64 extra field"); csize = u64(f); f += 8; }
+        if (local == 0xffffffffu) { if (f + 8 > fend) fail("a malformed zip64 extra field"); local = u64(f); }
       }
-      e += 4 + len;
+      e = fend;
     }
-    at += 46 + nameLen + extraLen + commentLen;
+    at += 46 + (size_t)nameLen + (size_t)extraLen + (size_t)commentLen;
     if (method != 0) fail(name + " is compressed");
-    size_t data = (size_t)local + 30 + u16((size_t)local + 26) + u16((size_t)local + 28);
+    if (local > z.size() || z.size() - local < 30 || u32((size_t)local) != 0x04034b50u) fail(name + ": malformed local header");
+    size_t lName = u16((size_t)local + 26), lExtra = u16((size_t)local + 28);
+    need((size_t)local + 30, lName + lExtra);
+    size_t data = (size_t)local + 30 + lName + lExtra;
+    need(data, 10);
     if (z.compare(data, 6, "\x93NUMPY") != 0) fail(name + " is not a .npy");
-    size_t hlen = z[data + 6] == 1 ? u16(data + 8) : u32(data + 8), hstart = data + (z[data + 6] == 1 ? 10 : 12);
+    uint8_t ver = (uint8_t)z[data + 6];
+    if (ver != 1 && ver != 2 && ver != 3) fail(name + ": unsupported .npy version");
+    size_t hlen = ver == 1 ? u16(data + 8) : (need(data, 12), (size_t)u32(data + 8));
+    size_t hstart = data + (ver == 1 ? 10 : 12);
+    need(hstart, hlen);
     std::string h = z.substr(hstart, hlen);
     const bool fortran = h.find("'fortran_order': True") != std::string::npos;
     if (h.find("'descr': '<f4'") == std::string::npos || (!fortran && h.find("'fortran_order': False") == std::string::npos))
       fail(name + " is not little-endian float32: " + h);
     std::vector<int32_t> shape;
-    { size_t a0 = h.find("'shape': ("), a1 = h.find(')', a0);
+    { size_t a0 = h.find("'shape': ("), a1 = a0 == std::string::npos ? std::string::npos : h.find(')', a0 + 10);
+      if (a0 == std::string::npos || a1 == std::string::npos) fail(name + ": malformed shape");
       std::stringstream ss(h.substr(a0 + 10, a1 - a0 - 10)); std::string d;
-      while (std::getline(ss, d, ',')) { d.erase(0, d.find_first_not_of(' ')); if (!d.empty()) shape.push_back(std::stoi(d)); } }
-    size_t n = 1; for (int32_t d : shape) n *= (size_t)d;
-    if (hstart + hlen + 4 * n > z.size() || 4 * n + (hstart + hlen - data) != csize) fail(name + ": its size disagrees with its header");
+      while (std::getline(ss, d, ',')) {
+        size_t p = d.find_first_not_of(" \t");
+        if (p == std::string::npos) continue;
+        d.erase(0, p);
+        size_t q = d.find_last_not_of(" \t");
+        if (q != std::string::npos) d.erase(q + 1);
+        long long dim = -1;
+        try { size_t used = 0; dim = std::stoll(d, &used); if (used != d.size()) dim = -1; }
+        catch (...) { dim = -1; }
+        if (dim < 0 || dim > INT32_MAX) fail(name + ": invalid shape dimension");
+        shape.push_back((int32_t)dim);
+      } }
+    size_t n = 1;
+    for (int32_t d : shape) {
+      if (d > 0 && n > (UINT32_MAX / 4u) / (size_t)d) fail(name + ": shape overflow");
+      n *= (size_t)d;
+    }
+    size_t payloadOff = hstart + hlen;
+    if (payloadOff > z.size() || z.size() - payloadOff < 4 * n || (uint64_t)(4 * n) + (uint64_t)(payloadOff - data) != csize)
+      fail(name + ": its size disagrees with its header");
     std::string key = name.size() > 4 && !name.compare(name.size() - 4, 4, ".npy") ? name.substr(0, name.size() - 4) : name;
     const std::string scope = "lm", dtype = "float32";
-    int32_t rh[5] = {(int32_t)scope.size(), (int32_t)key.size(), (int32_t)dtype.size(), (int32_t)shape.size(), (int32_t)(4 * n)};
-    fwrite(rh, 4, 5, out); fwrite(scope.data(), 1, scope.size(), out); fwrite(key.data(), 1, key.size(), out);
-    fwrite(dtype.data(), 1, dtype.size(), out); fwrite(shape.data(), 4, shape.size(), out);
-    if (!fortran) { fwrite(z.data() + hstart + hlen, 1, 4 * n, out); continue; }
+    int32_t rh[5] = {(int32_t)scope.size(), (int32_t)key.size(), (int32_t)dtype.size(), (int32_t)shape.size(), (int32_t)(uint32_t)(4 * n)};
+    put(rh, 4, 5); put(scope.data(), 1, scope.size()); put(key.data(), 1, key.size());
+    put(dtype.data(), 1, dtype.size()); put(shape.data(), 4, shape.size());
+    if (!fortran) { put(z.data() + payloadOff, 1, 4 * n); continue; }
     // (a Fortran-order array - numpy writes a transposed view so - written in C order, as a blob's record is)
     std::vector<float> f(n), c(n);
-    memcpy(f.data(), z.data() + hstart + hlen, 4 * n);
+    if (n) memcpy(f.data(), z.data() + payloadOff, 4 * n);
     std::vector<size_t> idx(shape.size(), 0);
     for (size_t e = 0; e < n; ++e) {
       size_t src = 0, stride = 1;
@@ -335,10 +415,12 @@ std::vector<std::string> npzShards(const std::string& npz) {
       c[e] = f[src];
       for (size_t d = shape.size(); d-- > 0;) { if (++idx[d] < (size_t)shape[d]) break; idx[d] = 0; }
     }
-    fwrite(c.data(), 4, n, out);
+    put(c.data(), 4, n);
   }
-  if (fclose(out)) fail("cannot write " + tmp);
-  { std::ofstream done(tmp + "/done"); done << "000\n"; }
+  if (ferror(out) || fclose(out) != 0) { out = nullptr; fail("cannot write " + tmp); }
+  out = nullptr;
+  { std::ofstream done(tmp + "/done"); done << "000\n";
+    if (!done.flush() || !done) fail("cannot write " + tmp + "/done"); }
   if (rename(tmp.c_str(), dir.c_str())) fail("cannot write " + dir);
   return {shard};
 }
@@ -350,7 +432,8 @@ std::map<std::string, Src> blobSources(const std::string& blob, int32_t* convent
   std::map<std::string, Rec> recs;
   std::vector<std::string> shards = blobShards(blob);
   {
-    std::string dir = blob.substr(0, blob.rfind('/'));
+    const size_t slash = blob.rfind('/');
+    std::string dir = slash == std::string::npos ? "." : (slash == 0 ? "/" : blob.substr(0, slash));
     if (DIR* d = opendir(dir.c_str())) {
       std::string npzFile;
       while (dirent* e = readdir(d)) { std::string n = e->d_name; if (n.size() > 7 && !n.compare(n.size() - 7, 7, ".lm.npz")) npzFile = dir + "/" + n; }
@@ -361,28 +444,55 @@ std::map<std::string, Src> blobSources(const std::string& blob, int32_t* convent
   for (const std::string& shard : shards) {
     FILE* f = fopen(shard.c_str(), "rb");
     if (!f) die("cannot read %s", shard.c_str());
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || st.st_size < 0) { fclose(f); die("cannot stat %s", shard.c_str()); }
+    const size_t fileSize = (size_t)st.st_size;
     size_t at = 0;
     for (;;) {
       int32_t h[5];
-      if (fread(h, 4, 5, f) != 5) break;
-      std::string scope(h[0], 0), name(h[1], 0), dtype(h[2], 0);
-      std::vector<int32_t> shape(h[3]);
-      if (fread(scope.data(), 1, h[0], f) != (size_t)h[0] || fread(name.data(), 1, h[1], f) != (size_t)h[1] ||
-          fread(dtype.data(), 1, h[2], f) != (size_t)h[2] || fread(shape.data(), 4, h[3], f) != (size_t)h[3])
+      size_t got = fread(h, 4, 5, f);
+      if (got == 0) break;
+      if (got != 5) { fclose(f); die("%s: a truncated record", shard.c_str()); }
+      if (h[0] < 0 || h[1] < 0 || h[2] < 0 || h[3] < 0 ||
+          h[0] > (1 << 24) || h[1] > (1 << 24) || h[2] > (1 << 24) || h[3] > 64) {
+        fclose(f);
+        die("%s: a malformed record header", shard.c_str());
+      }
+      const size_t hdr = 20 + (size_t)h[0] + (size_t)h[1] + (size_t)h[2] + 4 * (size_t)h[3];
+      const size_t payload = (size_t)(uint32_t)h[4];
+      if (hdr > fileSize - at || payload > fileSize - at - hdr) {
+        fclose(f);
         die("%s: a truncated record", shard.c_str());
-      at += 20 + h[0] + h[1] + h[2] + 4 * (size_t)h[3];
-      recs[scope + "/" + name] = {dtype, std::vector<long long>(shape.begin(), shape.end()), at, (size_t)(uint32_t)h[4], shard};
+      }
+      std::string scope((size_t)h[0], 0), name((size_t)h[1], 0), dtype((size_t)h[2], 0);
+      std::vector<int32_t> shape((size_t)h[3]);
+      if (fread(scope.data(), 1, (size_t)h[0], f) != (size_t)h[0] ||
+          fread(name.data(), 1, (size_t)h[1], f) != (size_t)h[1] ||
+          fread(dtype.data(), 1, (size_t)h[2], f) != (size_t)h[2] ||
+          fread(shape.data(), 4, (size_t)h[3], f) != (size_t)h[3]) {
+        fclose(f);
+        die("%s: a truncated record", shard.c_str());
+      }
+      for (int32_t d : shape) if (d < 0) { fclose(f); die("%s: negative shape dimension", shard.c_str()); }
+      at += hdr;
+      recs[scope + "/" + name] = {dtype, std::vector<long long>(shape.begin(), shape.end()), at, payload, shard};
       if (scope == "__meta__" && name == "__convention__") {
-        size_t count = 1; for (int32_t d : shape) count *= (size_t)d;
-        if (dtype != "int32" || count != 1 || (uint32_t)h[4] != 4)
-          die("%s: __meta__/__convention__ is %s with %zu element(s) in %u bytes, not one int32", shard.c_str(), dtype.c_str(),
-              count, (unsigned)(uint32_t)h[4]);
+        size_t count = 1;
+        for (int32_t d : shape) {
+          if (d > 0 && count > SIZE_MAX / (size_t)d) { fclose(f); die("%s: shape overflow", shard.c_str()); }
+          count *= (size_t)d;
+        }
+        if (dtype != "int32" || count != 1 || payload != 4) {
+          fclose(f);
+          die("%s: __meta__/__convention__ is %s with %zu element(s) in %zu bytes, not one int32", shard.c_str(), dtype.c_str(),
+              count, payload);
+        }
         int32_t v = 0;
-        if (fread(&v, 4, 1, f) != 1) die("%s: a truncated record", shard.c_str());
+        if (fread(&v, 4, 1, f) != 1) { fclose(f); die("%s: a truncated record", shard.c_str()); }
         if (convention) *convention = v;
       }
-      at += (size_t)(uint32_t)h[4];
-      fseek(f, (long)at, SEEK_SET);
+      at += payload;
+      if (fseeko(f, (off_t)at, SEEK_SET) != 0) { fclose(f); die("%s: seek failed", shard.c_str()); }
     }
     fclose(f);
   }

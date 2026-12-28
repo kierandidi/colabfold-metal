@@ -86,10 +86,12 @@ void serveJobs(const char* port, const std::string& dir,
   // (a server outlives nothing: macOS has no PR_SET_PDEATHSIG, so when whoever started it - LocalFold's python/localfold/worker.py, which a
   // page's Stop kills - is gone, it is re-parented and stops, giving the GPU's memory back)
   const pid_t parent = getppid();
+  bool seen = false;
   for (;;) {
     if (getppid() != parent) { printf("%s: its parent is gone, stopping\n", port); return; }
     std::string id;
     if (DIR* d = opendir(dir.c_str())) {
+      seen = true;
       std::vector<std::string> jobs;
       while (dirent* e = readdir(d)) {
         std::string file = e->d_name;
@@ -97,6 +99,9 @@ void serveJobs(const char* port, const std::string& dir,
       }
       closedir(d);
       if (!jobs.empty()) { std::sort(jobs.begin(), jobs.end()); id = jobs[0]; }
+    } else if (seen && errno == ENOENT) {
+      printf("%s: %s is gone, stopping\n", port, dir.c_str());
+      return;
     }
     if (id.empty()) { usleep(2000); continue; }
     std::string base = dir + "/" + id;

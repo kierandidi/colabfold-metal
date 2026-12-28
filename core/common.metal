@@ -328,7 +328,9 @@ kernel void lf_layernorm4(constant LayerNormArgs& a [[buffer(0)]], uint3 tg [[th
     if (full || c < C4) {
       if (a.x) r[k] = aligned ? ((device const float4*)(a.x + row * a.ldx))[c]
                               : float4(a.x[row * a.ldx + 4 * c], a.x[row * a.ldx + 4 * c + 1], a.x[row * a.ldx + 4 * c + 2], a.x[row * a.ldx + 4 * c + 3]);
-      else r[k] = float4(((device const half4*)(a.xh + row * a.ldx))[c]);
+      else r[k] = aligned ? float4(((device const half4*)(a.xh + row * a.ldx))[c])
+                          : float4((float)a.xh[row * a.ldx + 4 * c], (float)a.xh[row * a.ldx + 4 * c + 1],
+                                   (float)a.xh[row * a.ldx + 4 * c + 2], (float)a.xh[row * a.ldx + 4 * c + 3]);
       s += r[k].x + r[k].y + r[k].z + r[k].w;
     }
   }
@@ -863,7 +865,7 @@ kernel void lf_attention(constant AttnArgs& a [[buffer(0)]], uint3 tg [[threadgr
     if (q >= n) continue;
     device const half* g = base + (long)q * a.posStride + 3 * W;
     device half* out = a.out + (long)b * a.outRowStride + (long)q * a.outPosStride + h * D;
-    const float inv = 1.f / l[r];
+    const float inv = l[r] > 0.f ? 1.f / l[r] : 0.f;
     LF_UNROLL for (int c = 0; c < DF; ++c) {
       thread auto& oe = o[r][c].thread_elements();
       const int d = c * 8 + sn;

@@ -35,6 +35,15 @@ FILE* openOut(const std::string& path, const char* mode) {
   if (!f) die("cannot write %s: %s", path.c_str(), strerror(errno));
   return f;
 }
+void closeOut(FILE* f, const std::string& path) {
+  const bool bad = ferror(f) != 0;
+  const int err1 = bad ? errno : 0;
+  const int rc = fclose(f);
+  if (bad || rc != 0) {
+    const int err = rc != 0 ? errno : (err1 ? err1 : EIO);
+    die("cannot write %s: %s", path.c_str(), strerror(err));
+  }
+}
 void die(const char* fmt, ...) {
   va_list ap; va_start(ap, fmt);
   fprintf(stderr, "localfold-metal: ");
@@ -1148,10 +1157,9 @@ void gemmTriGate(const half* X, const half* W, const float* mask, half* outA, ha
     if (!triQuartersApply(C)) die("gemmTriGate: a quartered weight off the matrix units");
     g.epilogue |= 512;
   } else if (triQuartersApply(C)) {
-    // (keyed by the ELEMENT COUNT, not by C: with an input width of its own, two shapes can share a C)
-    static half* qw = nullptr; static float* qb = nullptr; static size_t qN = 0;
-    if ((size_t)K * 4 * C > qN) { qN = (size_t)K * 4 * C; qw = allocT<half>(qN); qb = allocT<float>((size_t)4 * C); }
-    run1d("lf_tri_quarters", (size_t)K * 4 * C, TriQuartersArgs{W, qw, bias, bias ? qb : nullptr, (uint64_t)K, (uint)C, 0});
+    half* qw = scratch<half>("core.tri.qw", (size_t)K * 4 * C);
+    float* qb = bias ? scratch<float>("core.tri.qb", (size_t)4 * C) : nullptr;
+    run1d("lf_tri_quarters", (size_t)K * 4 * C, TriQuartersArgs{W, qw, bias, qb, (uint64_t)K, (uint)C, 0});
     g.A = (uint64_t)qw;
     if (bias) g.bias = (uint64_t)qb;
     g.epilogue |= 512;
@@ -1231,7 +1239,13 @@ static void layerNormRun(const float* x, const half* xh, float* y, half* yh, siz
   size_t sgs = rows <= 256 ? 2 : 8, groups = (rows + sgs - 1) / sgs;
   Grid g = groups <= 65535 ? Grid{(uint32_t)groups, 1, 1} : Grid{65535, (uint32_t)((groups + 65534) / 65535), 1};
   int v = (C / 4 + 31) / 32;
-  const char* k = C % 4 || C > 1536 ? "lf_layernorm" : v > 9 ? "lf_layernorm4_12" : v > 8 ? "lf_layernorm4_9"
+  const bool ptrAligned =
+      (!x || (((uintptr_t)x & 15) == 0)) && (!xh || (((uintptr_t)xh & 7) == 0)) &&
+      (!y || (((uintptr_t)y & 15) == 0)) && (!yh || (((uintptr_t)yh & 7) == 0)) &&
+      (!yh2 || (((uintptr_t)yh2 & 7) == 0)) &&
+      (!scale || (((uintptr_t)scale & 15) == 0)) && (!offset || (((uintptr_t)offset & 15) == 0)) &&
+      (!scale2 || (((uintptr_t)scale2 & 15) == 0)) && (!offset2 || (((uintptr_t)offset2 & 15) == 0));
+  const char* k = C % 4 || C > 1536 || !ptrAligned ? "lf_layernorm" : v > 9 ? "lf_layernorm4_12" : v > 8 ? "lf_layernorm4_9"
                 : v > 6 ? "lf_layernorm4_8" : v > 4 ? "lf_layernorm4_6" : v > 3 ? "lf_layernorm4_4"
                 : v > 2 ? "lf_layernorm4_3" : v > 1 ? "lf_layernorm4_2" : "lf_layernorm4_1";
   dispatch(k, &a, sizeof a, g, (int)(sgs * 32), 0, "layernorm");
