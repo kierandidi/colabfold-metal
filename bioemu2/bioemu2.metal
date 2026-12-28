@@ -2,7 +2,6 @@
 // float32). build.sh prepends core/args.h, this port's kernels.h and core/common.metal.
 
 constant int BE2_WQ = 32, BE2_WK = 128, BE2_CTX = 48;   // atom query / key windows; keys centred on queries
-constant float BE2_NEG_INF = -1e6f;                       // the vendor's -INF (1e6): a masked logit, not -inf
 
 // a simdgroup a row, eight rows a threadgroup of 256 (core's LayerNorm's dispatch)
 #define BE2_ROW ((ulong)(_tg.y * _ng.x + _tg.x) * 8 + (_tid >> 5))
@@ -115,7 +114,7 @@ kernel void be2_window_attention(constant Be2WindowAttnArgs& a [[buffer(0)]], ui
   threadgroup float sk[BE2_WK][HD], sv[BE2_WK][HD];
   for (uint e = tid; e < BE2_WK * HD; e += BE2_WQ * SPLIT) {
     int j = e / HD, d = e % HD, ka = (int)(w * BE2_WQ) - BE2_CTX + j;
-    bool ok = ka >= 0 && ka < (int)a.N;
+    bool ok = ka >= 0 && ka < (int)a.N && a.pad[ka] != 0;
     sk[j][d] = ok ? a.qkv[(base + ka) * 3 * D + D + h * HD + d] : 0.f;
     sv[j][d] = ok ? a.qkv[(base + ka) * 3 * D + 2 * D + h * HD + d] : 0.f;
   }
@@ -129,11 +128,14 @@ kernel void be2_window_attention(constant Be2WindowAttnArgs& a [[buffer(0)]], ui
   for (int d = 0; d < HD; ++d) acc[d] = 0;
   for (int jj = 0; jj < KS; ++jj) {
     const int j = jj * SPLIT + (int)part;          // (interleaved: the four lanes read neighbouring keys)
+    const int ka = (int)(w * BE2_WQ) - BE2_CTX + j;
+    if (ka < 0 || ka >= (int)a.N || !a.pad[ka]) continue;
     float l = 0;
     for (int d = 0; d < HD; ++d) l += q[d] * sk[j][d];
-    const int ka = (int)(w * BE2_WQ) - BE2_CTX + j;
-    l = ka >= 0 && ka < (int)a.N && a.pad[ka] ? l + b[j] : BE2_NEG_INF;
-    float nm = max(mx, l), f = exp(mx - nm), e = exp(l - nm);
+    l += b[j];
+    float nm = max(mx, l);
+    float f = (mx == -INFINITY || nm == -INFINITY) ? 0.f : exp(mx - nm);
+    float e = (nm == -INFINITY) ? 0.f : exp(l - nm);
     sum = sum * f + e;
     for (int d = 0; d < HD; ++d) acc[d] = acc[d] * f + e * sv[j][d];
     mx = nm;
@@ -141,12 +143,16 @@ kernel void be2_window_attention(constant Be2WindowAttnArgs& a [[buffer(0)]], ui
   // the four parts' online softmaxes merged (lanes 4i .. 4i + 3 of a simdgroup)
   for (ushort o = 1; o < SPLIT; o <<= 1) {
     float om = simd_shuffle_xor(mx, o), os = simd_shuffle_xor(sum, o);
-    float nm = max(mx, om), f = exp(mx - nm), fo = exp(om - nm);
+    float nm = max(mx, om);
+    float f = (mx == -INFINITY || nm == -INFINITY) ? 0.f : exp(mx - nm);
+    float fo = (om == -INFINITY || nm == -INFINITY) ? 0.f : exp(om - nm);
     sum = sum * f + os * fo;
     for (int d = 0; d < HD; ++d) { float oa = simd_shuffle_xor(acc[d], o); acc[d] = acc[d] * f + oa * fo; }
     mx = nm;
   }
-  if (part == 0) for (int d = 0; d < HD; ++d) a.out[qa * D + h * HD + d] = acc[d] / sum;
+  if (part == 0) {
+    for (int d = 0; d < HD; ++d) a.out[qa * D + h * HD + d] = sum > 0.f ? acc[d] / sum : 0.f;
+  }
 }
 // the fast arm's sliding-window attention: qkvg [rows][4D] in half, K/V staged in half (16 KB, half the threadgroup limit)
 // with the key mask staged in smask[128], S = Q K^T and O = P V on 8 x 8 simdgroup matrices, and the output gated by sigmoid(g) into half
@@ -181,7 +187,7 @@ kernel void be2_window_attention_h(constant Be2WindowAttnHArgs& a [[buffer(0)]],
   _Pragma("clang loop unroll(full)")
   for (uint e = tid; e < K * DF; e += 128) {
     int j = e >> 2, d = (e & 3) << 3, ka = (int)(w * Q) - BE2_CTX + j;
-    if (ka >= 0 && ka < (int)a.N) {
+    if (smask[j]) {
       device const half* src = a.qkvg + (base + ka) * 4 * D + h * HD + d;
       *(threadgroup uint4*)(Ks + j * HD + d) = *(device const uint4*)(src + D);
       *(threadgroup uint4*)(Vs + j * HD + d) = *(device const uint4*)(src + 2 * D);
@@ -207,8 +213,8 @@ kernel void be2_window_attention_h(constant Be2WindowAttnHArgs& a [[buffer(0)]],
     thread auto& e = sc[j].thread_elements();
     const int k = j * 8 + sn;
     float2 bv = *(device const float2*)(b + k);
-    e[0] = smask[k] ? (e[0] + bv.x) * M_LOG2E_F : BE2_NEG_INF;
-    e[1] = smask[k + 1] ? (e[1] + bv.y) * M_LOG2E_F : BE2_NEG_INF;
+    e[0] = smask[k] ? (e[0] + bv.x) * M_LOG2E_F : -INFINITY;
+    e[1] = smask[k + 1] ? (e[1] + bv.y) * M_LOG2E_F : -INFINITY;
     mx = max(mx, max(e[0], e[1]));
   }
   mx = max(mx, simd_shuffle_xor(mx, (ushort)1));
@@ -219,7 +225,7 @@ kernel void be2_window_attention_h(constant Be2WindowAttnHArgs& a [[buffer(0)]],
     thread auto& e = sc[j].thread_elements();
     thread auto& pe = p[j].thread_elements();
     _Pragma("clang loop unroll(full)") for (int t = 0; t < 2; ++t) {
-      float v = exp2(e[t] - mx);
+      float v = (mx == -INFINITY || e[t] == -INFINITY) ? 0.f : exp2(e[t] - mx);
       sum += v;
       pe[t] = (half)v;
     }
@@ -237,7 +243,7 @@ kernel void be2_window_attention_h(constant Be2WindowAttnHArgs& a [[buffer(0)]],
   const ulong qa = base + w * Q + qi;
   device const half* g = a.qkvg + qa * 4 * D + 3 * D + h * HD;
   device half* out = a.out + qa * D + h * HD;
-  const float inv = 1.f / sum;
+  const float inv = sum > 0.f ? 1.f / sum : 0.f;
   _Pragma("clang loop unroll(full)") for (int c = 0; c < DF; ++c) {
     thread auto& oe = o[c].thread_elements();
     const int d = c * 8 + sn;
@@ -260,17 +266,20 @@ kernel void be2_token_attention(LF_ARGS(Be2TokenAttnArgs)) {
   float mx = -INFINITY, sum = 0, acc[64];
   for (uint d = 0; d < HD; ++d) acc[d] = 0;
   for (uint j = 0; j < a.T; ++j) {
+    if (!a.keyMask[j]) continue;
     device const float* kr = qkv + (ulong)j * 3 * D + D + h * HD;
     float l = 0; for (uint d = 0; d < HD; ++d) l += (qr[d] + a.qBias[h * HD + d]) * kr[d];
-    l = a.keyMask[j] ? l * scale + b[j] : BE2_NEG_INF;
-    float nm = max(mx, l), f = exp(mx - nm), e = exp(l - nm);
+    l = l * scale + b[j];
+    float nm = max(mx, l);
+    float f = (mx == -INFINITY || nm == -INFINITY) ? 0.f : exp(mx - nm);
+    float e = (nm == -INFINITY) ? 0.f : exp(l - nm);
     sum = sum * f + e;
     device const float* vr = kr + D;
     for (uint d = 0; d < HD; ++d) acc[d] = acc[d] * f + e * vr[d];
     mx = nm;
   }
   device float* o = a.out + ((ulong)s * a.T + i) * D + h * HD;
-  for (uint d = 0; d < HD; ++d) o[d] = acc[d] / sum;
+  for (uint d = 0; d < HD; ++d) o[d] = sum > 0.f ? acc[d] / sum : 0.f;
 }
 
 // ---------------------------------------------------------------- elementwise

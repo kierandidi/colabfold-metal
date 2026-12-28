@@ -46,7 +46,8 @@ struct RxAmber {
     const int d = j - i;
     if (A.p.w != 0 && A.p.w == B.w) return false;   // (within a disulfide's C-S-S-C)
     if (NEAR && d <= (int)RX_EXW) { const ulong w = d <= 64 ? A.m0 : A.m1; if ((w >> (ulong)((d - 1) & 63)) & 1ul) return false; }
-    if (!(r2 > 1e-12f)) { e = INFINITY; g = 0.f; return true; }
+    if (isnan(r2)) { e = NAN; g = NAN; return true; }
+    if (r2 <= 1e-12f) { e = INFINITY; g = 0.f; return true; }
     const float ir = rsqrt(r2), ir2 = ir * ir, sg = A.p.y + B.y, ep4 = A.p.z * B.z, s2 = sg * sg * ir2, s6 = s2 * s2 * s2;
     const float qq = A.p.x * B.x * ir;
     e = fma(ep4, fma(s6, s6, -s6), qq); g = fma(6.f * ep4, s6 * fma(2.f, s6, -1.f), qq) * ir2;
@@ -59,8 +60,10 @@ struct RxHydrogen {
   static I i(constant RxTilesArgs& a, int k) { return {(uint)a.mobile[k]}; }
   static J j(constant RxTilesArgs& a, int k) { return {(uint)a.mobile[k]}; }
   template <bool NEAR> static bool pair(thread const I& A, threadgroup const J& B, int, int, float r2, thread float& e, thread float& g) {
-    if (!(A.m | B.m) || r2 >= 1.f) return false;
-    if (!(r2 > 1e-12f)) { e = INFINITY; g = 0.f; return true; }
+    if (!(A.m | B.m)) return false;
+    if (isnan(r2)) { e = NAN; g = NAN; return true; }
+    if (r2 >= 1.f) return false;
+    if (r2 <= 1e-12f) { e = INFINITY; g = 0.f; return true; }
     const float ir2 = 1.f / r2; e = 0.01f * ir2 * ir2; g = 4.f * e * ir2; return true;
   }
 };
@@ -126,7 +129,11 @@ kernel void rx_tiles_hydrogen(constant RxTilesArgs& a [[buffer(0)]], uint group 
 inline float rxTermPair(RxPair P, RxPos X, device float* f) {
   float d[3]; for (int m = 0; m < 3; m++) d[m] = X.dif(P.i, P.j, m);
   const float r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
-  if (!(r2 > 1e-12f)) return 0.f;
+  if (isnan(r2)) {
+    for (int m = 0; m < 3; m++) { rxAdd(f, 3 * P.i + m, NAN); rxAdd(f, 3 * P.j + m, NAN); }
+    return NAN;
+  }
+  if (r2 <= 1e-12f) return 0.f;
   const float ir2 = 1.f / r2, ir = sqrt(ir2), s2 = P.sig * P.sig * ir2, s6 = s2 * s2 * s2;
   const float e = P.sign * (P.qq * ir + P.ep * (s6 * s6 - s6));
   const float g = P.sign * (P.qq * ir + 6.f * P.ep * (2.f * s6 * s6 - s6)) * ir2;
@@ -136,14 +143,18 @@ inline float rxTermPair(RxPair P, RxPos X, device float* f) {
 inline float rxTermBond(RxBond B, RxPos X, device float* f) {
   float d[3]; for (int m = 0; m < 3; m++) d[m] = X.dif(B.i, B.j, m);
   const float r = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]), dr = r - B.r0;
-  const float g = r > 1e-12f ? B.k * dr / r : 0.f;
+  const float g = isnan(r) ? NAN : (r > 1e-12f ? B.k * dr / r : 0.f);
   for (int m = 0; m < 3; m++) { rxAdd(f, 3 * B.i + m, -g * d[m]); rxAdd(f, 3 * B.j + m, g * d[m]); }
   return 0.5f * B.k * dr * dr;
 }
 inline float rxTermAngle(RxAngle A, RxPos X, device float* f) {
   float u[3], v[3]; for (int m = 0; m < 3; m++) { u[m] = X.dif(A.i, A.j, m); v[m] = X.dif(A.l, A.j, m); }
   const float ru = sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]), rv = sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-  if (!(ru > 1e-12f && rv > 1e-12f)) return 0.f;
+  if (isnan(ru) || isnan(rv)) {
+    for (int m = 0; m < 3; m++) { rxAdd(f, 3 * A.i + m, NAN); rxAdd(f, 3 * A.j + m, NAN); rxAdd(f, 3 * A.l + m, NAN); }
+    return NAN;
+  }
+  if (ru <= 1e-12f || rv <= 1e-12f) return 0.f;
   float c = (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / (ru * rv); c = max(-1.f, min(1.f, c));
   const float dth = acos(c) - A.th0, s = max(1e-12f, sqrt(1.f - c * c)), g = -A.k * dth / s;
   for (int m = 0; m < 3; m++) {
@@ -158,7 +169,11 @@ inline float rxTermTorsion(RxTorsion T, RxPos X, device float* f) {
   const float nv[3] = {rkj[1] * rkl[2] - rkj[2] * rkl[1], rkj[2] * rkl[0] - rkj[0] * rkl[2], rkj[0] * rkl[1] - rkj[1] * rkl[0]};
   const float m2 = mv[0] * mv[0] + mv[1] * mv[1] + mv[2] * mv[2], n2 = nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2];
   const float rkjn = sqrt(rkj[0] * rkj[0] + rkj[1] * rkj[1] + rkj[2] * rkj[2]);
-  if (!(rkjn > 1e-12f && m2 > 1e-18f && n2 > 1e-18f && m2 * n2 > 1e-24f)) return 0.f;
+  if (isnan(rkjn) || isnan(m2) || isnan(n2)) {
+    for (int q = 0; q < 3; q++) { rxAdd(f, 3 * T.i + q, NAN); rxAdd(f, 3 * T.j + q, NAN); rxAdd(f, 3 * T.l + q, NAN); rxAdd(f, 3 * T.m + q, NAN); }
+    return NAN;
+  }
+  if (rkjn <= 1e-12f || m2 <= 1e-18f || n2 <= 1e-18f || m2 * n2 <= 1e-24f) return 0.f;
   float c = (mv[0] * nv[0] + mv[1] * nv[1] + mv[2] * nv[2]) / sqrt(m2 * n2); c = max(-1.f, min(1.f, c));
   const float phi = ((rij[0] * nv[0] + rij[1] * nv[1] + rij[2] * nv[2]) < 0 ? -1.f : 1.f) * acos(c);
   const float dV = -T.k * T.per * sin(T.per * phi - T.phase);
@@ -178,7 +193,7 @@ inline float rxTermSpring(RxSpring S, RxPos X, device float* f) {
   }
   float d[3]; for (int m = 0; m < 3; m++) d[m] = X.dif(S.j, S.i, m);
   const float r = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]), dr = r - S.d;
-  const float invr = r > 1e-12f ? 1.f / r : 0.f;
+  const float invr = isnan(r) ? NAN : (r > 1e-12f ? 1.f / r : 0.f);
   for (int m = 0; m < 3; m++) { rxAdd(f, 3 * S.i + m, S.k * dr * d[m] * invr); rxAdd(f, 3 * S.j + m, -S.k * dr * d[m] * invr); }
   return 0.5f * S.k * dr * dr;
 }
