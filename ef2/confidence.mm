@@ -17,8 +17,9 @@ Confidence confidenceHead(int T, int A, float*& zTrunk, const float* sInputs, in
   size_t P = (size_t)T * T;
   float* s = scratch<float>("cf.s", (size_t)T * Si);
   layerNorm(sInputs, s, T, Si, F("confidence/sInputsNorm/scale"), F("confidence/sInputsNorm/offset"));
-  float* z = zTrunk;
+  mt::DeviceBufGuard<float> zGuard(zTrunk);
   zTrunk = nullptr;
+  float* z = zGuard.get();
   float* r = scratch<float>("cf.r", (size_t)T * C); float* c = scratch<float>("cf.c", (size_t)T * C);
   float* l = scratch<float>("cf.l", (size_t)T * C); float* rr = scratch<float>("cf.rr", (size_t)T * C);
   {
@@ -81,14 +82,15 @@ Confidence confidenceHead(int T, int A, float*& zTrunk, const float* sInputs, in
         DistEmbedArgs{z, xDevice, Ii("distogram_atom_idx"), F("confidence/boundaries"), F("confidence/distanceEmbedding"),
                       (uint)M.len("f/confidence/boundaries"), (uint)T, (uint)C, 0,
                       nullptr, lnOut, lnOut ? F(firstLn + "Scale") : nullptr, lnOut ? F(firstLn + "Offset") : nullptr});
-    float* stack = allocT<float>(P * C);
+    mt::DeviceBufGuard<float> stackGuard(allocT<float>(P * C));
+    float* stack = stackGuard.get();
     copy(stack, z, P * C * 4);
     if (lnOut) emitTrunkLn(stack, firstLn, lnOut);
     for (int b = 0; M.has("f/confidence/blocks/" + std::to_string(b) + "/pairTransition/transition1"); ++b)
       trunkBlock(stack, mask, T, C, "confidence/blocks", b,
                  M.has("f/confidence/blocks/" + std::to_string(b + 1) + "/pairTransition/transition1"));
     add(z, stack, P * C);
-    release(stack);
+    stackGuard.reset();
   }
   releaseScratch({"ftri.", "ftr.", "eln."});
   // single by row-attention pooling
@@ -105,7 +107,8 @@ Confidence confidenceHead(int T, int A, float*& zTrunk, const float* sInputs, in
     if (a > 0 && a2t[a] != a2t[a - 1]) k = 0;
     slot[a] = std::min(k++, slots - 1);
   }
-  int* dSlot = uploadNew(slot.data(), A);
+  mt::DeviceBufGuard<int> dSlotGuard(uploadNew(slot.data(), A));
+  int* dSlot = dSlotGuard.get();
   float* pa = scratch<float>("cf.pa", A);
   layerNorm(single, single, T, Cs, F("confidence/plddtNorm/scale"), F("confidence/plddtNorm/offset"));
   run("ef2_plddt_atom", Grid{(uint32_t)A, 1, 1}, 64, PlddtArgs{single, Ii("atom_to_token"), dSlot, F("confidence/plddtWeight"), pa, (uint)A, (uint)Cs, (uint)bins, 0});
@@ -185,6 +188,6 @@ Confidence confidenceHead(int T, int A, float*& zTrunk, const float* sInputs, in
       out.chainPair = cs.pair; out.chainPtm = cs.ptm; out.chainIptm = cs.iptm;
     }
   }
-  release(z); release(dSlot);
+  zGuard.reset(); dSlotGuard.reset();
   return out;
 }

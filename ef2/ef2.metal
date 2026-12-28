@@ -92,14 +92,14 @@ kernel void ef2_interleave8_inplace_wide(constant Interleave8Args& a [[buffer(0)
 kernel void ef2_embed(LF_ARGS(EmbedArgs)) {
   ulong t = LF_INDEX;
   if (t >= (ulong)a.rows * a.C) return;
-  uint row = lf_udiv((uint)t, a.C), c = (uint)t - row * a.C;
+  ulong row = lf_udiv64(t, a.C); uint c = (uint)(t - row * a.C);
   a.x[t] = a.table[(ulong)a.ids[row] * a.C + c];
 }
 kernel void ef2_expand8(LF_ARGS(Expand8Args)) {
   ulong t = LF_INDEX;
   if (t >= (ulong)a.rows * a.out) return;
-  uint row = lf_udiv((uint)t, a.out), col = (uint)t - row * a.out;
-  device const uchar* s = a.scales + 4 * ((ulong)lf_udiv(row, a.g) * a.out + col);
+  ulong row = lf_udiv64(t, a.out); uint col = (uint)(t - row * a.out);
+  device const uchar* s = a.scales + 4 * ((ulong)lf_udiv64(row, a.g) * a.out + col);
   float scale = as_type<float>((uint)s[0] | ((uint)s[1] << 8) | ((uint)s[2] << 16) | ((uint)s[3] << 24));
   a.w[t] = (half)((float)(char)a.codes[t] * scale);
 }
@@ -129,7 +129,7 @@ kernel void ef2_qk_norm_rope(constant QkNormRopeArgs& a [[buffer(0)]], uint3 tg 
                              uint sg [[simdgroup_index_in_threadgroup]], uint sgs [[simdgroups_per_threadgroup]],
                              uint lane [[thread_index_in_simdgroup]]) {
   uint row = tg.x * sgs + sg;
-  if (row >= a.rows) return;
+  if (row >= a.rows || a.C == 0 || a.C > 1152) return;
   const uint C = a.C, C4 = C >> 2, isK = tg.y;
   device const float4* x4 = (device const float4*)(a.qkv + (ulong)row * 3 * C + isK * C);
   device const float4* sc4 = (device const float4*)(isK ? a.kScale : a.qScale);
@@ -175,7 +175,7 @@ kernel void ef2_shim_norm_acc(constant ShimNormAccArgs& a [[buffer(0)]], uint3 t
                               uint3 ng [[threadgroups_per_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                               uint sgs [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   uint row = (tg.y * ng.x + tg.x) * sgs + sg;
-  if (row >= a.rows) return;
+  if (row >= a.rows || a.C == 0 || a.C > 1152) return;
   const uint C = a.C, C4 = C >> 2;
   const bool exact1152 = C == 1152;
   device const float4* x4 = (device const float4*)(a.x + (ulong)row * C);
@@ -343,20 +343,20 @@ kernel void ef2_scatter_rows(LF_ARGS(ScatterRowsArgs)) {
 kernel void ef2_pair_join(LF_ARGS(PairJoinArgs)) {
   ulong t = LF_INDEX, C4 = a.C >> 2;
   if (t >= (ulong)a.bi * a.T * C4) return;
-  uint ij = lf_udiv((uint)t, (uint)C4), c4 = (uint)t - ij * (uint)C4;
-  uint ii = lf_udiv(ij, a.T), j = ij - ii * a.T, i = a.i0 + ii;
-  float4 x = ((device const float4*)(a.s + i * a.C))[c4], y = ((device const float4*)(a.s + j * a.C))[c4];
-  ((device half4*)(a.out + (ulong)ij * 2 * a.C))[c4] = half4(x * y);
-  ((device half4*)(a.out + (ulong)ij * 2 * a.C + a.C))[c4] = half4(x - y);
+  ulong ij = lf_udiv64(t, (uint)C4); uint c4 = (uint)(t - ij * C4);
+  ulong ii = lf_udiv64(ij, a.T); uint j = (uint)(ij - ii * a.T), i = a.i0 + (uint)ii;
+  float4 x = ((device const float4*)(a.s + (ulong)i * a.C))[c4], y = ((device const float4*)(a.s + (ulong)j * a.C))[c4];
+  ((device half4*)(a.out + ij * 2 * a.C))[c4] = half4(x * y);
+  ((device half4*)(a.out + ij * 2 * a.C + a.C))[c4] = half4(x - y);
 }
 kernel void ef2_pair_join_f(LF_ARGS(PairJoinFArgs)) {
   ulong t = LF_INDEX, C4 = a.C >> 2;
   if (t >= (ulong)a.bi * a.T * C4) return;
-  uint ij = lf_udiv((uint)t, (uint)C4), c4 = (uint)t - ij * (uint)C4;
-  uint ii = lf_udiv(ij, a.T), j = ij - ii * a.T, i = a.i0 + ii;
-  float4 x = ((device const float4*)(a.s + i * a.C))[c4], y = ((device const float4*)(a.s + j * a.C))[c4];
-  ((device float4*)(a.out + (ulong)ij * 2 * a.C))[c4] = x * y;
-  ((device float4*)(a.out + (ulong)ij * 2 * a.C + a.C))[c4] = x - y;
+  ulong ij = lf_udiv64(t, (uint)C4); uint c4 = (uint)(t - ij * C4);
+  ulong ii = lf_udiv64(ij, a.T); uint j = (uint)(ij - ii * a.T), i = a.i0 + (uint)ii;
+  float4 x = ((device const float4*)(a.s + (ulong)i * a.C))[c4], y = ((device const float4*)(a.s + (ulong)j * a.C))[c4];
+  ((device float4*)(a.out + ij * 2 * a.C))[c4] = x * y;
+  ((device float4*)(a.out + ij * 2 * a.C + a.C))[c4] = x - y;
 }
 
 // ---------------------------------------------------------------- the trunk
@@ -414,7 +414,7 @@ kernel void ef2_trunc_normal(LF_ARGS(TruncNormalArgs)) {
 // out = dropout(in, p): zeroed with probability p, else scaled by 1 / (1 - p) (F.dropout, training=True)
 kernel void ef2_dropout(LF_ARGS(DropoutArgs)) {
   ulong t = LF_INDEX;
-  if (t < a.n) a.out[t] = ef2_uniform01(a.seed, a.stream, t) < a.p ? 0.f : a.in[t] / (1.f - a.p);
+  if (t < a.n) a.out[t] = (a.p >= 1.f || ef2_uniform01(a.seed, a.stream, t) < a.p) ? 0.f : a.in[t] / (1.f - a.p);
 }
 // --lm-mask-rate: cuda/ef2's maskLmK, the same draw (stream 0x4c4d), so a seed masks the same rows on both
 kernel void ef2_mask_lm(LF_ARGS(MaskLmArgs)) {
@@ -477,7 +477,7 @@ kernel void ef2_pwa_softmax(constant PwaSoftmaxArgs& a [[buffer(0)]], uint3 tg [
   if (lane == 0) red[sg] = sum;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float tot = 0; for (int k = 0; k < 8; ++k) tot += red[k];
-  float inv = 1.f / tot;
+  float inv = tot > 0.f ? 1.f / tot : 0.f;
   for (uint j = tid; j < a.T; j += 256) out[j] *= inv;
 }
 // v [s][j][h d + e] -> [h][j][s][e]
@@ -504,9 +504,9 @@ kernel void ef2_decay_update(LF_ARGS(DecayArgs)) {
 kernel void ef2_sym_rows(LF_ARGS(SymRowsArgs)) {
   ulong t = LF_INDEX, C4 = a.C >> 2;
   if (t >= a.cnt * C4) return;
-  uint pc = lf_udiv((uint)t, (uint)C4), c4 = (uint)t - pc * (uint)C4;
-  uint ij = (uint)a.p0 + pc, i = lf_udiv(ij, a.T), j = ij - i * a.T;
-  ((device float4*)a.out)[t] = ((device const float4*)(a.z + (ulong)ij * a.C))[c4] + ((device const float4*)(a.z + ((ulong)j * a.T + i) * a.C))[c4];
+  ulong pc = lf_udiv64(t, (uint)C4); uint c4 = (uint)(t - pc * C4);
+  ulong ij = a.p0 + pc; uint i = (uint)lf_udiv64(ij, a.T), j = (uint)(ij - (ulong)i * a.T);
+  ((device float4*)a.out)[t] = ((device const float4*)(a.z + ij * a.C))[c4] + ((device const float4*)(a.z + ((ulong)j * a.T + i) * a.C))[c4];
 }
 // the softmax mass of each pair's first contact_bins bins
 kernel void ef2_contacts(LF_ARGS(ContactsArgs)) {
@@ -714,6 +714,7 @@ kernel void ef2_swa(constant SwaArgs& a [[buffer(0)]], uint3 tg [[threadgroup_po
   threadgroup float Ks[SWA_KT][36];
   threadgroup float Vs[SWA_KT][36];
   const int nValid = (int)a.nValid, hw = (int)a.halfWindow, C = (int)a.C, ld = (int)a.ld;
+  if (nValid <= 0) return;
   const int head = tg.y;
   const int r0 = tg.x * SWA_Q, r1 = min(nValid, r0 + SWA_Q) - 1;
   const int klo = max(0, r0 - hw), khi = min(nValid - 1, r1 + hw);
@@ -958,10 +959,10 @@ kernel void ef2_join_pair_rel(LF_ARGS(JoinPairRelArgs)) {
   }
   ulong t = LF_INDEX, C2_4 = a.C >> 1;
   if (t >= a.n * C2_4) return;
-  uint pr = lf_udiv((uint)t, (uint)C2_4), c4 = (uint)t - pr * (uint)C2_4, c = c4 << 2;
-  uint p = (uint)a.p0 + pr;
-  if (c < a.C) ((device float4*)a.out)[t] = *(device const float4*)(a.z + (ulong)p * a.C + c);
-  else { uint i = lf_udiv(p, a.T); ((device float4*)a.out)[t] = relPosAt4(a.rel, i, p - i * a.T, c - a.C, a.C); }
+  ulong pr = lf_udiv64(t, (uint)C2_4); uint c4 = (uint)(t - pr * C2_4), c = c4 << 2;
+  ulong p = a.p0 + pr;
+  if (c < a.C) ((device float4*)a.out)[t] = *(device const float4*)(a.z + p * a.C + c);
+  else { uint i = (uint)lf_udiv64(p, a.T); ((device float4*)a.out)[t] = relPosAt4(a.rel, i, (uint)(p - (ulong)i * a.T), c - a.C, a.C); }
 }
 kernel void ef2_fourier(LF_ARGS(FourierArgs)) {
   uint i = (uint)LF_INDEX, K = max(a.pad, 1u);
@@ -972,9 +973,9 @@ kernel void ef2_fourier(LF_ARGS(FourierArgs)) {
 kernel void ef2_add_row(LF_ARGS(AddRowArgs)) {
   ulong t = LF_INDEX, C4 = a.C >> 2;
   if (t >= a.rows * C4) return;
-  uint r = lf_udiv((uint)t, (uint)C4), c4 = (uint)t - r * (uint)C4;
-  uint s = a.pad > 0 ? lf_udiv(r, a.pad) : 0, tok = a.pad > 0 ? r - s * a.pad : r;
-  ((device float4*)a.x)[t] = ((device const float4*)a.base)[(ulong)tok * C4 + c4] + ((device const float4*)a.row)[(ulong)s * C4 + c4];
+  ulong r = lf_udiv64(t, (uint)C4); uint c4 = (uint)(t - r * C4);
+  ulong s = a.pad > 0 ? lf_udiv64(r, a.pad) : 0, tok = a.pad > 0 ? r - s * a.pad : r;
+  ((device float4*)a.x)[t] = ((device const float4*)a.base)[tok * C4 + c4] + ((device const float4*)a.row)[s * C4 + c4];
 }
 kernel void ef2_coords_input(LF_ARGS(CoordsInputArgs)) {     // [A, 6] = [x / denom | 0] (or fused with coordsLinear + c0 when wH is set)
   uint t = (uint)LF_INDEX;
@@ -1131,9 +1132,12 @@ kernel void ef2_scale_copies(LF_ARGS(ScaleCopiesArgs)) {    // out[j] = x * scal
       return;
     }
   }
-  uint t = (uint)LF_INDEX, C4 = a.C >> 2, per4 = a.rows * C4;
-  if (t >= a.n * per4) return;
-  uint j = lf_udiv(t, per4), r4 = t - j * per4, c4 = r4 - lf_udiv(r4, C4) * C4;
+  ulong t = LF_INDEX;
+  uint C4 = a.C >> 2;
+  ulong per4 = (ulong)a.rows * C4;
+  if (t >= (ulong)a.n * per4) return;
+  ulong j = per4 > 0 ? t / per4 : 0, r4 = t - j * per4;
+  uint c4 = (uint)(r4 - lf_udiv64(r4, C4) * C4);
   float4 v = ((device const float4*)a.x)[r4] * ((device const float4*)a.scales)[j * C4 + c4];
   if (a.outH) ((device half4*)a.outH)[t] = half4(v);
   else ((device float4*)a.out)[t] = v;
@@ -1143,24 +1147,26 @@ kernel void ef2_pair_to_heads(LF_ARGS(PairToHeadsArgs)) {
   ulong t = LF_INDEX;
   const uint B = max(a.blocks, 1u);
   if (a.H == 16) {
-    uint H4 = 4, per = a.T * a.stride * H4;
+    uint H4 = 4; ulong per = (ulong)a.T * a.stride * H4;
     if (t >= (ulong)B * per) return;
-    uint b = B > 1 ? lf_udiv((uint)t, per) : 0, rem = (uint)t - b * per;
-    uint pos = rem >> 2, h0 = (rem & 3) << 2, i = lf_udiv(pos, a.stride), j = pos - i * a.stride;
-    float4 v = j < a.T ? ((device const float4*)a.pb)[((ulong)b * a.P + (ulong)i * a.T + j) * H4 + (rem & 3)] * M_LOG2E_F : float4(-INFINITY);
-    ulong base = (ulong)i * a.stride + j, sH = (ulong)a.T * a.stride, bOff = (ulong)b * a.H * sH;
+    ulong b = B > 1 ? (t / per) : 0, rem = t - b * per;
+    ulong pos = rem >> 2; uint h0 = (uint)((rem & 3) << 2);
+    uint i = (uint)lf_udiv64(pos, a.stride), j = (uint)(pos - (ulong)i * a.stride);
+    float4 v = j < a.T ? ((device const float4*)a.pb)[(b * a.P + (ulong)i * a.T + j) * H4 + (rem & 3)] * M_LOG2E_F : float4(-INFINITY);
+    ulong base = (ulong)i * a.stride + j, sH = (ulong)a.T * a.stride, bOff = b * a.H * sH;
     a.out[bOff + (ulong)(h0 + 0) * sH + base] = (half)v.x;
     a.out[bOff + (ulong)(h0 + 1) * sH + base] = (half)v.y;
     a.out[bOff + (ulong)(h0 + 2) * sH + base] = (half)v.z;
     a.out[bOff + (ulong)(h0 + 3) * sH + base] = (half)v.w;
     return;
   }
-  uint per = a.T * a.stride * a.H;
+  ulong per = (ulong)a.T * a.stride * a.H;
   if (t >= (ulong)B * per) return;
-  uint b = B > 1 ? lf_udiv((uint)t, per) : 0, rem = (uint)t - b * per;
-  uint pos = lf_udiv(rem, a.H), h = rem - pos * a.H, i = lf_udiv(pos, a.stride), j = pos - i * a.stride;
-  a.out[(((ulong)b * a.H + h) * a.T + i) * a.stride + j] =
-      j < a.T ? (half)(a.pb[((ulong)b * a.P + (ulong)i * a.T + j) * a.H + h] * M_LOG2E_F) : (half)-INFINITY;
+  ulong b = B > 1 ? (t / per) : 0, rem = t - b * per;
+  ulong pos = lf_udiv64(rem, a.H); uint h = (uint)(rem - pos * a.H);
+  uint i = (uint)lf_udiv64(pos, a.stride), j = (uint)(pos - (ulong)i * a.stride);
+  a.out[((b * a.H + h) * a.T + i) * a.stride + j] =
+      j < a.T ? (half)(a.pb[(b * a.P + (ulong)i * a.T + j) * a.H + h] * M_LOG2E_F) : (half)-INFINITY;
 }
 kernel void ef2_gather_tokens(LF_ARGS(GatherTokensArgs)) {
   uint t = (uint)LF_INDEX, C4 = a.C >> 2;
@@ -1247,9 +1253,9 @@ kernel void ef2_conf_z(constant ConfZArgs& a [[buffer(0)]], uint3 tg [[threadgro
 kernel void ef2_outer(LF_ARGS(OuterArgs)) {      // a_i * b_j, pair rows p0..
   ulong t = LF_INDEX, C4 = a.C >> 2;
   if (t >= a.n * C4) return;
-  uint pr = lf_udiv((uint)t, (uint)C4), c4 = (uint)t - pr * (uint)C4;
-  uint ij = (uint)a.p0 + pr, i = lf_udiv(ij, a.T), j = ij - i * a.T;
-  ((device half4*)a.out)[t] = half4(((device const float4*)(a.a + i * a.C))[c4] * ((device const float4*)(a.b + j * a.C))[c4]);
+  ulong pr = lf_udiv64(t, (uint)C4); uint c4 = (uint)(t - pr * C4);
+  ulong ij = a.p0 + pr; uint i = (uint)lf_udiv64(ij, a.T), j = (uint)(ij - (ulong)i * a.T);
+  ((device half4*)a.out)[t] = half4(((device const float4*)(a.a + (ulong)i * a.C))[c4] * ((device const float4*)(a.b + (ulong)j * a.C))[c4]);
 }
 // a simdgroup a pair: its distance and bucket once, then the row four channels a lane
 kernel void ef2_distance_embed(constant DistEmbedArgs& a [[buffer(0)]], uint3 tg [[threadgroup_position_in_grid]],
@@ -1333,7 +1339,8 @@ kernel void ef2_row_pool(constant RowPoolArgs& a [[buffer(0)]], uint3 tg [[threa
   if (lane == 0) red[sg] = sum;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float tot = 0; for (int k = 0; k < 8; ++k) tot += red[k];
-  for (uint j = tid; j < a.T; j += 256) { if (useTg) sc_tg[j] /= tot; else sc[j] /= tot; }
+  float inv = tot > 0.f ? 1.f / tot : 0.f;
+  for (uint j = tid; j < a.T; j += 256) { if (useTg) sc_tg[j] *= inv; else sc[j] *= inv; }
   if (useTg) threadgroup_barrier(mem_flags::mem_threadgroup);
   else threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
   for (uint c = tid; c < a.C; c += 256) {
@@ -1370,7 +1377,10 @@ kernel void ef2_plddt_atom(constant PlddtArgs& a [[buffer(0)]], uint3 tg [[threa
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (lane == 0) { red[sg] = w; red[sg + 2] = e; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) a.plddt[at] = (red[2] + red[3]) / (red[0] + red[1]);
+    if (tid == 0) {
+      float tot = red[0] + red[1];
+      a.plddt[at] = tot > 0.f ? (red[2] + red[3]) / tot : 0.f;
+    }
     return;
   }
   float mx = -INFINITY;
@@ -1412,7 +1422,8 @@ kernel void ef2_pae(LF_ARGS(PaeArgs)) {
     float w = exp(lg[b] - mx), centre = a.width * (b + 0.5f), r = centre / a.d0;
     tot += w; mean += w * centre; t += w / (1 + r * r);
   }
-  a.pae[ij] = mean / tot; a.tm[ij] = t / tot;
+  float inv = tot > 0.f ? 1.f / tot : 0.f;
+  a.pae[ij] = mean * inv; a.tm[ij] = t * inv;
 }
 // a threadgroup a row: its mean tm over every column and over the other chains' columns
 kernel void ef2_tm_rows(constant TmRowsArgs& a [[buffer(0)]], uint3 tg [[threadgroup_position_in_grid]],

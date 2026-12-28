@@ -3,6 +3,8 @@
 #include "ef2.h"
 #include "../cpp/structure.h"   // (chainLabel: the job's chain ids)
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 
@@ -36,11 +38,20 @@ void writePdb(const std::string& templatePath, const std::string& out, const std
   std::string line;
   while (std::getline(*in, line)) {
     if ((line.rfind("ATOM", 0) == 0 || line.rfind("HETATM", 0) == 0) && line.size() >= 66) {
-      int atom = (int)lround(atof(line.substr(30, 8).c_str())) * 1000 + (int)lround(atof(line.substr(38, 8).c_str()));
-      if (atom < 0 || (size_t)atom >= x.size() / 3 || (bfactor && (size_t)atom >= bfactor->size())) {
+      char* e1 = nullptr; char* e2 = nullptr;
+      const double hiD = std::strtod(line.substr(30, 8).c_str(), &e1);
+      const double loD = std::strtod(line.substr(38, 8).c_str(), &e2);
+      if (e1 == nullptr || e2 == nullptr || !std::isfinite(hiD) || !std::isfinite(loD) ||
+          std::fabs(hiD) > 1e9 || std::fabs(loD) > 1e9) {
         fclose(f);
-        die("%s: atom index %d out of range for %zu atoms", templatePath.c_str(), atom, x.size() / 3);
+        die("%s: invalid template atom index fields", templatePath.c_str());
       }
+      const int64_t atom64 = (int64_t)std::llround(hiD) * 1000LL + (int64_t)std::llround(loD);
+      if (atom64 < 0 || (uint64_t)atom64 >= x.size() / 3 || (bfactor && (uint64_t)atom64 >= bfactor->size())) {
+        fclose(f);
+        die("%s: atom index %lld out of range for %zu atoms", templatePath.c_str(), (long long)atom64, x.size() / 3);
+      }
+      const size_t atom = (size_t)atom64;
       char coords[64];
       snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f  1.00%6.2f", x[atom * 3], x[atom * 3 + 1], x[atom * 3 + 2],
                bfactor ? (*bfactor)[atom] : 0.0);
@@ -66,6 +77,7 @@ static void appendMatrix2(std::string& j, const float* m, int L) {
   j += "]";
 }
 void writeConfidences(const std::string& pdb, int T, const Confidence& conf, const std::vector<float>& contacts) {
+  if (T <= 0) die("ef2: writeConfidences: invalid token count T=%d", T);
   const std::string stem = outStem(pdb);
   std::vector<int> asym(M.hostI("asym_id"), M.hostI("asym_id") + T), res(M.hostI("residue_index"), M.hostI("residue_index") + T);
   auto chainId = [](int a) { return chainLabel(a); };   // (the job's own ids: cpp/structure.h, as cuda/ef2's)

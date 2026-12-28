@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -103,13 +104,13 @@ int foldInput(const Opts& given) {
   if (!foldFits("ef2", ef2Peak((double)allocated(), KEEP_TOWER ? 0. : (double)M.bundleWeightBytes("c"),
                                (double)T * T * C * 4, parcae))) return 1;
   // the language model
-  float* lmZ = allocT<float>((size_t)T * T * C);
+  mt::DeviceBufGuard<float> lmZGuard(allocT<float>((size_t)T * T * C));
+  float* lmZ = lmZGuard.get();
   double t0 = now();
   if (o.profile) profileStart();
   const int* ids = Ii("lm/ids");
   if (opts.lmMask > 0 && !e.rows) {
     fprintf(stderr, "--lm-mask-rate masks the language model's rows, and this input has none (no protein chain)\n");
-    release(lmZ);
     return 1;
   }
   if (opts.lmMask > 0) {      // (cuda/ef2's maskLmK: the same draw from the seed)
@@ -125,14 +126,16 @@ int foldInput(const Opts& given) {
   // (the tower's matrices are its mapped codes, no allocation, and its few float tensors stay)
   // the inputs embedder
   int A = (int)M.meta("meta/atoms"), Si = (int)M.meta("meta/singleInputs");
-  float* sInputs = allocT<float>((size_t)T * Si);
+  mt::DeviceBufGuard<float> sInputsGuard(allocT<float>((size_t)T * Si));
+  float* sInputs = sInputsGuard.get();
   t0 = now();
   inputsEmbedder(T, A, sInputs, Si);
   printf("inputs embedder %.1f ms\n", ms(t0));
   releaseScratch({"atom.", "embed."});
   mem("language model");
   // z_init and the trunk
-  float* zi = allocT<float>((size_t)T * T * C);
+  mt::DeviceBufGuard<float> ziGuard(allocT<float>((size_t)T * T * C));
+  float* zi = ziGuard.get();
   // the experimental models' language-model dropout (cuda/ef2's zInitLmDropout): biohub's fold() sets lm_dropout 0.3
   // on this tier too, and EsmFold2ExperimentalModel drops out lm_z ONCE before adding it to z_init - one mask a fold,
   // the same draw as CUDA's (stream "LZ", indexed by the element's place in the pair). The released models' recycle
@@ -154,19 +157,21 @@ int foldInput(const Opts& given) {
     mt::sync();
     printf("msa encoder %.1f ms (%d rows)\n", ms(m0), std::min((int)M.meta("meta/msa_depth"), depth));
   }
-  if (!parcae) { release(lmZ); lmZ = nullptr; }
-  float* z = allocT<float>((size_t)T * T * C);
+  if (!parcae) { lmZGuard.reset(); lmZ = nullptr; }
+  mt::DeviceBufGuard<float> zGuard(allocT<float>((size_t)T * T * C));
+  float* z = zGuard.get();
+  struct PassMsaGuard { ~PassMsaGuard() { EF2_PASS_MSA = nullptr; } } passMsaGuard;
   t0 = now();
   if (o.profile) profileStart();
   int loops = o.passes > 0 ? o.passes : M.has("meta/loops") ? (int)M.meta("meta/loops") + 1 : 4;
   foldingTrunk(T, C, zi, z, loops, lmZ, o.seed, (float)opts.lmDropout);
   EF2_PASS_MSA = nullptr;
-  if (lmZ) { release(lmZ); lmZ = nullptr; }
+  if (lmZ) { lmZGuard.reset(); lmZ = nullptr; }
   mt::sync();
   if (o.profile) profileReport("trunk", 25);
   printf("trunk %.1f ms\n", ms(t0));
   mem("trunk");
-  release(zi);
+  ziGuard.reset(); zi = nullptr;
   releaseScratch({"ftri.", "ftr.", "frec.", "eln.", "trunk.", "zi."});     // (eln.: the emitted norm, held through the sampler before)
   if (o.saveEmbeddings) {
     const std::string stem = outStem(o.out);
@@ -179,7 +184,6 @@ int foldInput(const Opts& given) {
       closeNpy(f, name);
     }
     if (o.embeddingsOnly) {
-      release(z); release(sInputs);
       printf("embeddings: %s_single_inputs.npy, %s_pair_embeddings.npy\n", stem.c_str(), stem.c_str());
       return 0;
     }
@@ -211,6 +215,7 @@ int foldInput(const Opts& given) {
   }
   t0 = now();
   Denoiser dn = makeDenoiser(T, A, z, sInputs);
+  struct DenoiserGuard { Denoiser* p; ~DenoiserGuard() { if (p) freeDenoiser(*p); } } dnGuard{&dn};
   mem("denoiser built");
   int stepsRun = 0;
   std::function<void(const float*, int, int)> onStep;
@@ -246,13 +251,15 @@ int foldInput(const Opts& given) {
   moreCoords.erase(moreCoords.begin());
   if (o.profile) profileReport("sampler", 30);
   mem("sampler");
+  dnGuard.p = nullptr;
   freeDenoiser(dn);
   releaseScratch({"dc.", "dtr.", "tb.", "dn.", "atom.", "ada."});
   if (NSAMP > 1) printf("sampler %.1f ms (%d steps x %d samples)\n", ms(t0), stepsRun, NSAMP);
   else printf("sampler %.1f ms (%d steps)\n", ms(t0), stepsRun);
   if (!M.has("f/confidence/pae")) die("the weights carry no confidence head");
   t0 = now();
-  float* xd = uploadNew(coords.data(), (size_t)A * 3);
+  mt::DeviceBufGuard<float> xdGuard(uploadNew(coords.data(), (size_t)A * 3));
+  float* xd = xdGuard.get();
   if (o.profile) profileStart();
   // (the head takes the trunk's z and builds its pair in place: with several samples a host copy of z is taken before
   // sample 0's call, which then runs exactly as a one-sample fold's, and each later sample gets a fresh z from it)
@@ -262,8 +269,10 @@ int foldInput(const Opts& given) {
   std::vector<float> zCopy; if (NSAMP > 1) zCopy = download(z, (size_t)T * T * C);
   Confidence conf; int best = 0;
   for (int k = 0; k < NSAMP; ++k) {
-    if (k) { z = uploadNew(zCopy.data(), zCopy.size()); upload(xd, moreCoords[k - 1].data(), (size_t)A * 12); }
-    Confidence c = confidenceHead(T, A, z, sInputs, Si, xd, opts.scores && writing);
+    if (k) { zGuard.reset(uploadNew(zCopy.data(), zCopy.size())); upload(xd, moreCoords[k - 1].data(), (size_t)A * 12); }
+    float* zRaw = zGuard.take();
+    z = nullptr;
+    Confidence c = confidenceHead(T, A, zRaw, sInputs, Si, xd, opts.scores && writing);
     if (NSAMP == 1) { conf = std::move(c); break; }
     printf("  sample %d: mean pLDDT %.2f  pTM %.4f", k, 100 * c.meanPlddt, c.ptm);
     if (chains) printf("  ipTM %.4f", c.iptm);
@@ -303,7 +312,7 @@ int foldInput(const Opts& given) {
   }
   printf("-> %s\n", o.out.c_str());
   mt::sync();
-  for (const void* p : {(const void*)z, (const void*)sInputs, (const void*)xd}) release(p);
+  zGuard.reset(); sInputsGuard.reset(); xdGuard.reset();
   releaseScratch();
   return 0;
 }
@@ -320,16 +329,11 @@ void refuseExact() {
 constexpr int RUN_DEFAULT_PASSES = 21;
 // --passes=N: the trunk's passes (N >= 1: anything else would have been the checkpoint's in silence)
 bool passesFlag(const char* a, int& passes) {
-  passes = atoi(a + 9);
-  if (passes >= 1) return true;
-  fprintf(stderr, "--passes=N takes N >= 1\n");
-  return false;
+  return mt::parseIntArg(a + 9, "--passes", 1, INT_MAX, passes);
 }
 // --samples=N, 1 <= N <= 64 (cuda/ef2's)
 bool samplesFlag(const char* v, int& n) {
-  char* end = nullptr; const long k = strtol(v, &end, 10);
-  if (!*v || *end || k < 1 || k > 64) { fprintf(stderr, "--samples=N takes 1 <= N <= 64\n"); return false; }
-  n = (int)k; return true;
+  return mt::parseIntArg(v, "--samples", 1, 64, n);
 }
 int foldMain(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: cf-ef2 <input dir> --weights=<dir> --esmc-weights=<dir> [--out=fold.pdb]\n"); return 1; }
@@ -341,8 +345,8 @@ int foldMain(int argc, char** argv) {
     if (!strncmp(a, "--weights=", 10)) foldBundle = a + 10;              // af3-any-model's esmfold2/<name>
     else if (!strncmp(a, "--esmc-weights=", 15)) esmcBundle = a + 15;    // ...and its ESM-C tower
     else if (!strncmp(a, "--out=", 6)) o.out = a + 6;
-    else if (!strncmp(a, "--seed=", 7)) { o.seed = strtoull(a + 7, nullptr, 10); o.seedGiven = true; }
-    else if (!strncmp(a, "--steps=", 8)) { o.sampler.steps = atoi(a + 8); o.stepsGiven = true; }
+    else if (!strncmp(a, "--seed=", 7)) { if (!mt::parseU64Arg(a + 7, "--seed", o.seed)) return 1; o.seedGiven = true; }
+    else if (!strncmp(a, "--steps=", 8)) { if (!mt::parseIntArg(a + 8, "--steps", 1, INT_MAX, o.sampler.steps)) return 1; o.stepsGiven = true; }
     else if (!strncmp(a, "--samples=", 10)) { if (!samplesFlag(a + 10, o.samples)) return 1; }
     else if (samplerFlag(a, o.sampler)) {}                       // --schedule=, --update=, --no-churn (diffusion.mm)
     else if (!strncmp(a, "--frames=", 9)) o.frames = a + 9;
@@ -357,7 +361,7 @@ int foldMain(int argc, char** argv) {
     else if (!strcmp(a, "--embeddings-only")) o.saveEmbeddings = o.embeddingsOnly = true;
     else if (!strcmp(a, "--mem")) setMemoryReport(true);
     else if (!strcmp(a, "--detach-output")) DETACH = true;
-    else if (!strncmp(a, "--inputs-window=", 16)) { int w = atoi(a + 16); INPUTS_HALF_WINDOW = w > 0 ? w / 2 : 1 << 30; }
+    else if (!strncmp(a, "--inputs-window=", 16)) { int w = 0; if (!mt::parseIntArg(a + 16, "--inputs-window", 0, INT_MAX, w)) return 1; INPUTS_HALF_WINDOW = w > 0 ? w / 2 : 1 << 30; }
     else if (!strcmp(a, "--exact")) { refuseExact(); return 1; }
     // (--fast: the one path; --no-fp8: Apple GPUs have no FP8; --warm=: the front end's, read by nothing here)
     else if (!strcmp(a, "--fast") || !strcmp(a, "--no-fp8") || !strncmp(a, "--warm=", 7)) {}
@@ -393,7 +397,10 @@ int foldMain(int argc, char** argv) {
   // through its generated walk (walks.inc)
   {
     std::string base = Model::blobPath(foldBundle);
-    base = base.substr(base.rfind('/') + 1);
+    size_t slash = base.rfind('/');
+    if (slash != std::string::npos) base = base.substr(slash + 1);
+    if (base.size() < 8 || base.compare(base.size() - 8, 8, ".bin.zst") != 0)
+      die("%s: expected a *.bin.zst weight blob, got %s", foldBundle.c_str(), base.c_str());
     base.resize(base.size() - 8);       // (.bin.zst)
     // (af3-any-model's int8 form of a blob - <name>.int8.bin.zst, as the AF3 lineage's and as cpp/'s fetcher takes
     // ESMFold2.1 - holds the same records quantised with a scale each, decoded on the device: the same walk)
@@ -426,15 +433,15 @@ int foldMain(int argc, char** argv) {
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) j.out = f.substr(6);
         else if (f == "--defaults") jobDefaults = true;
-        else if (!f.compare(0, 7, "--seed=")) { j.seed = strtoull(f.c_str() + 7, nullptr, 10); j.seedGiven = true; }
-        else if (!f.compare(0, 8, "--steps=")) { j.sampler.steps = atoi(f.c_str() + 8); j.stepsGiven = true; }
+        else if (!f.compare(0, 7, "--seed=")) { if (!mt::parseU64Arg(f.c_str() + 7, "--seed", j.seed)) return 1; j.seedGiven = true; }
+        else if (!f.compare(0, 8, "--steps=")) { if (!mt::parseIntArg(f.c_str() + 8, "--steps", 1, INT_MAX, j.sampler.steps)) return 1; j.stepsGiven = true; }
         else if (!f.compare(0, 10, "--samples=")) { if (!samplesFlag(f.c_str() + 10, j.samples)) return 1; }
         else if (!f.compare(0, 9, "--passes=")) { jobPasses = true; if (!passesFlag(f.c_str(), j.passes)) return 1; }
         else if (samplerFlag(f.c_str(), j.sampler, &badFlag)) {}
         else if (!f.compare(0, 9, "--frames=")) j.frames = f.substr(9);
         else if (int r = j.options.flag(f)) { if (r < 0) return 1; }     // (inference.h, --save-distogram among them)
         else if (msaDrawFlag(f.c_str())) {}
-        else if (!f.compare(0, 16, "--inputs-window=")) { int w = atoi(f.c_str() + 16); INPUTS_HALF_WINDOW = w > 0 ? w / 2 : 1 << 30; }
+        else if (!f.compare(0, 16, "--inputs-window=")) { int w = 0; if (!mt::parseIntArg(f.c_str() + 16, "--inputs-window", 0, INT_MAX, w)) return 1; INPUTS_HALF_WINDOW = w > 0 ? w / 2 : 1 << 30; }
         else if (f == "--fast") {}         // (the only path this port has)
         else {     // 🔴 refused by name: a flag this loop did not know folded as though it were not there
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --seed, "

@@ -9,6 +9,7 @@
 //   a = LN(a);  q = skip + gather(a @ tokenToAtom);  3 windowed SWA blocks;  x_d = EDM(x_noisy, LN(q) @ outputLinear)
 #include "ef2.h"
 #include <cmath>
+#include <cstring>
 #include <random>
 
 static constexpr int DIFFUSION_HALF_WINDOW = 64;
@@ -61,6 +62,7 @@ static const half* pairBiasWeights(int nb, int Cz, int H) {
 static size_t condRows(size_t KT) { return KT <= 128 ? (KT + 15) / 16 * 16 : (KT + 63) / 64 * 64; }
 Denoiser makeDenoiser(int T, int A, const float* zTrunk, const float* sInputs) {
   Denoiser d{};
+  struct DenoiserGuard { Denoiser* p; ~DenoiserGuard() { if (p) freeDenoiser(*p); } } guard{&d};
   d.T = T; d.A = A; d.Cz = (int)M.meta("meta/pairChannels"); d.Ct = (int)M.meta("meta/tokenChannels2");
   d.heads = (int)M.meta("meta/tokenHeads"); d.tokenBlocks = (int)M.meta("meta/tokenBlocks");
   d.Si = (int)M.meta("meta/singleInputs"); d.atomBlocks = (int)M.meta("meta/atomBlocks"); d.sigma = (float)M.meta("meta/sigmaData");
@@ -193,6 +195,7 @@ Denoiser makeDenoiser(int T, int A, const float* zTrunk, const float* sInputs) {
                                                    "adaln/singleScale"), Ct * 4);
   copy(d.scales + (size_t)(2 * nb) * Ct, F("diffusion/stepNorm/scale"), Ct * 4);
   d.level = allocT<float>(4);
+  guard.p = nullptr;
   return d;
 }
 void freeDenoiser(Denoiser& d) {
@@ -466,6 +469,10 @@ bool samplerFlag(const char* f, SamplerSettings& s, bool* bad) {
   return false;
 }
 static std::vector<double> noiseSchedule(const SamplerSettings& s, double sigmaData) {
+  if (s.steps < 1) die("ef2: sampler steps must be >= 1 (got %d)", s.steps);
+  if (!std::isfinite(sigmaData) || sigmaData <= 0.0 || !std::isfinite(s.sMin) || s.sMin <= 0.0 ||
+      !std::isfinite(s.sMax) || s.sMax <= 0.0 || !std::isfinite(s.p) || s.p == 0.0 || !std::isfinite(s.maxSigma))
+    die("ef2: invalid sampler schedule parameters");
   std::vector<double> v;
   if (s.steps == 1) v = {s.sMax * sigmaData, 0};
   else {
@@ -512,14 +519,18 @@ static void rigidAlign(std::vector<float>& x, const std::vector<float>& target, 
   }
   double ev[3] = {m[0], m[4], m[8]};
   int order[3] = {0, 1, 2};
-  std::sort(order, order + 3, [&](int a, int b) { return ev[a] > ev[b]; });
+  std::sort(order, order + 3, [&](int a, int b) {
+    const bool na = std::isnan(ev[a]), nb = std::isnan(ev[b]);
+    if (na != nb) return !na;
+    return na ? false : ev[a] > ev[b];
+  });
   double vv[9], uu[9] = {0};
   bool good[3] = {false, false, false};
   double floor = 1e-12 * fabs(ev[order[0]] ? ev[order[0]] : 1);
   for (int c = 0; c < 3; ++c) {
     for (int r = 0; r < 3; ++r) vv[r * 3 + c] = v[r * 3 + order[c]];
     double sig = sqrt(std::max(ev[order[c]], 0.0));
-    if (ev[order[c]] <= floor) continue;
+    if (!(ev[order[c]] > floor)) continue;
     for (int r = 0; r < 3; ++r) { double s = 0; for (int k = 0; k < 3; ++k) s += h[r * 3 + k] * vv[k * 3 + c]; uu[r * 3 + c] = s / sig; }
     double len = sqrt(uu[c] * uu[c] + uu[3 + c] * uu[3 + c] + uu[6 + c] * uu[6 + c]);
     if (fabs(len - 1) > 1e-6) { uu[c] = uu[3 + c] = uu[6 + c] = 0; } else good[c] = true;
@@ -533,7 +544,7 @@ static void rigidAlign(std::vector<float>& x, const std::vector<float>& target, 
       double len = sqrt(wv[0] * wv[0] + wv[1] * wv[1] + wv[2] * wv[2]);
       if (len > bestLen) { bestLen = len; for (int r = 0; r < 3; ++r) best[r] = wv[r]; }
     }
-    for (int r = 0; r < 3; ++r) uu[r * 3 + c] = best[r] / bestLen;
+    for (int r = 0; r < 3; ++r) uu[r * 3 + c] = bestLen > 1e-12 ? best[r] / bestLen : (r == c ? 1.0 : 0.0);
     good[c] = true;
   }
   double uvt[9];
@@ -559,7 +570,10 @@ std::vector<std::vector<float>> sampleMany(const Denoiser& d, const SamplerSetti
   const int K = (int)seeds.size();
   if (onStep && K != 1) die("sampleMany: frames are one sample's");
   // (each walk its own generator and its own distribution: a normal_distribution keeps the second value of a pair)
-  struct Walk { std::mt19937_64 rng; std::normal_distribution<double> N{0, 1}; std::vector<float> x, xd; float *dx = nullptr, *dd = nullptr; };
+  struct Walk {
+    std::mt19937_64 rng; std::normal_distribution<double> N{0, 1}; std::vector<float> x, xd;
+    mt::DeviceBufGuard<float> dx, dd;
+  };
   std::vector<double> sched = noiseSchedule(s, d.sigma);
   std::vector<float> mask = download(d.atoms.ctx.mask, A);
   std::vector<Walk> w(K);
@@ -567,7 +581,7 @@ std::vector<std::vector<float>> sampleMany(const Denoiser& d, const SamplerSetti
     Walk& v = w[k];
     v.rng.seed(seeds[k]); v.x.resize(A * 3); v.xd.resize(A * 3);
     for (auto& e : v.x) e = (float)(sched[0] * v.N(v.rng));
-    v.dx = allocT<float>((size_t)A * 3); v.dd = allocT<float>((size_t)A * 3);
+    v.dx.reset(allocT<float>((size_t)A * 3)); v.dd.reset(allocT<float>((size_t)A * 3));
   }
   int steps = (int)sched.size() - 1;
   std::vector<float> hostLevels(std::max(steps, 1) * 4);
@@ -613,26 +627,26 @@ std::vector<std::vector<float>> sampleMany(const Denoiser& d, const SamplerSetti
       }
       double eps = s.noiseScale * sqrt(std::max(t * t - sigma * sigma, 0.0));
       for (auto& e : x) e += (float)(eps * v.N(v.rng));
-      upload(v.dx, x.data(), (size_t)A * 12);
+      upload(v.dx.get(), x.data(), (size_t)A * 12);
       if (k == 0 && bi == 0) {      // (once for every sample: it reads the levels alone)
         int kk = std::min(batchK, steps - i);
         conditioningSteps(d, levels + i * 4, kk, bSingle, bG, bSTok);
       }
-      denoiseStep(d, v.dx, v.dd, levels + i * 4,
+      denoiseStep(d, v.dx.get(), v.dd.get(), levels + i * 4,
                   bG + (size_t)bi * d.T * d.entries * d.Ct,
                   bSTok + (size_t)bi * d.T * d.Ct);
-      if (onStep) onStep(v.dd, i + 1, steps);
+      if (onStep) onStep(v.dd.get(), i + 1, steps);
     }
     // (Euler's x + f (x - d) is the exponential step's r^S x + (1 - r^S) d at f = r^S - 1)
     double f = s.exponential ? pow(next / t, s.stepScale) - 1 : s.stepScale * (next - t) / t;
     for (int k = 0; k < K; ++k) {     // (the first download waits for every body; the rest find the queue idle)
       Walk& v = w[k];
-      download(v.xd.data(), v.dd, (size_t)A * 12);
+      download(v.xd.data(), v.dd.get(), (size_t)A * 12);
       rigidAlign(v.x, v.xd, mask, A);
       for (int e = 0; e < A * 3; ++e) v.x[e] = (float)(v.x[e] + f * (v.x[e] - v.xd[e]));
     }
   }
-  for (auto& v : w) { release(v.dx); release(v.dd); }
+  for (auto& v : w) { v.dx.reset(); v.dd.reset(); }
   if (stepsRun) *stepsRun = steps;
   std::vector<std::vector<float>> out;
   for (auto& v : w) out.push_back(std::move(v.x));
