@@ -18,6 +18,15 @@ Structural expandStructural(Trunk& t) {
   size_t pairs = (size_t)n * n;
   size_t np = n <= 128 ? (size_t)((n + 15) & ~15) : (n <= 256 ? (size_t)((n + 31) & ~31) : (size_t)n);
   const int* parent = M.i("structural.parent"); const int* role = M.i("structural.role");
+  const int* hp = M.hostI("structural.parent");
+  const int* hr = M.hostI("structural.role");
+  if (n < 0 || (n > 0 && nRes <= 0)) die("af3: invalid structural dimensions n=%d nRes=%d", n, nRes);
+  for (int i = 0; i < n; ++i) {
+    if (hr[i] < 0 || hr[i] >= ROLES)
+      die("af3: structural.role[%d] = %d out of range [0, %d)", i, hr[i], ROLES);
+    if (hp[i] < 0 || hp[i] >= nRes)
+      die("af3: structural.parent[%d] = %d out of range [0, %d)", i, hp[i], nRes);
+  }
   // s_inputs and the single
   s.targetFeat = allocT<float>((size_t)n * F);
   run1d("af3_gather_parent", (size_t)n * F, GatherParentArgs{t.targetFeat, parent, role, W(E + "singleInputRoleEmbedding"), s.targetFeat,
@@ -39,10 +48,6 @@ Structural expandStructural(Trunk& t) {
   run1d("af3_single_struct", (size_t)n * Cs, SingleStructArgs{s.single, ps, proj, role, W(E + "singleRoleEmbedding"), (uint)n, (uint)Cs});
   // the pair: each structural pair through the matrix its two roles name (49 of them), one GEMM per matrix over the
   // pairs sorted by it
-  const int* hr = M.hostI("structural.role");
-  for (int i = 0; i < n; ++i)
-    if (hr[i] < 0 || hr[i] >= ROLES)
-      die("af3: structural.role[%d] = %d out of range [0, %d)", i, hr[i], ROLES);
   std::vector<int> order(pairs), start(ROLES * ROLES + 1, 0);
   for (size_t ij = 0; ij < pairs; ++ij) ++start[hr[ij / n] * ROLES + hr[ij % n] + 1];
   for (int k = 0; k < ROLES * ROLES; ++k) start[k + 1] += start[k];

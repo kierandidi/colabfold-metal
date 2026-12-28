@@ -37,19 +37,34 @@ struct FrameWriter {
   const int* gather = nullptr;     // OpenDDE: a residue slot's structural atom (residueAtomGather; -1 none), as the PDB's
   std::vector<double> reference; double refCentre[3] = {};
   static bool isAtom(const std::string& l) { return l.size() >= 66 && (!l.compare(0, 4, "ATOM") || !l.compare(0, 6, "HETATM")); }
-  bool start(const std::string& inputDir, const std::string& d, int totalSteps, const int* residueAtomGather = nullptr) {
+  bool start(const std::string& inputDir, const std::string& d, int totalSteps, size_t templateSlots, size_t deviceSlots,
+             const int* residueAtomGather = nullptr) {
     gather = residueAtomGather;
     std::ifstream tf(inputDir + "/template.pdb");
     if (!tf) { fprintf(stderr, "frames: no %s/template.pdb, none written\n", inputDir.c_str()); return false; }
     for (std::string l; std::getline(tf, l);) {
       lines.push_back(l);
-      if (isAtom(l)) slots.push_back((size_t)std::lround(std::stod(l.substr(30, 8 + templateSpill(l)))));
+      if (isAtom(l)) {
+        const size_t spill = templateSpill(l);
+        if (30 + 8 + spill > l.size()) die("frames: truncated template.pdb ATOM record");
+        double raw = 0;
+        try { raw = std::stod(l.substr(30, 8 + spill)); }
+        catch (const std::exception&) { die("frames: invalid slot in template.pdb"); }
+        if (!std::isfinite(raw) || raw < 0.0 || raw > (double)templateSlots) die("frames: template.pdb slot out of range");
+        long long slotSigned = std::llround(raw);
+        if (slotSigned < 0 || (size_t)slotSigned >= templateSlots)
+          die("frames: template.pdb slot %lld out of range [0, %zu)", slotSigned, templateSlots);
+        size_t slot = (size_t)slotSigned;
+        if (gather && (gather[slot] < -1 || (gather[slot] >= 0 && (size_t)gather[slot] >= deviceSlots)))
+          die("frames: residueAtomGather[%zu] = %d out of range [-1, %zu)", slot, gather[slot], deviceSlots);
+        slots.push_back(slot);
+      }
     }
     dir = d; steps = totalSteps; stride = std::max(1, (steps + MAX - 1) / MAX);
     return true;
   }
   void offer(const float* device, int step) {
-    if (dir.empty() || !(step % stride == 0 || step == steps)) return;
+    if (dir.empty() || slots.empty() || !(step % stride == 0 || step == steps)) return;
     // (the sampler's atoms: the residues' dense slots, or OpenDDE's structural atoms the PDB gathers them from)
     std::vector<long> at(slots.size());
     long top = 0;
@@ -71,7 +86,9 @@ struct FrameWriter {
           snprintf(buf, sizeof buf, "%8.3f", R[d * 3] * p[0] + R[d * 3 + 1] * p[1] + R[d * 3 + 2] * p[2] + refCentre[d]);
           out += buf;
         }
-        out += line.substr(54 + templateSpill(line)); out += '\n'; ++a;
+        const size_t tail = 54 + templateSpill(line);
+        if (tail < line.size()) out += line.substr(tail);
+        out += '\n'; ++a;
       } else { out += line; out += '\n'; }
     }
     char name[64]; snprintf(name, sizeof name, "/frame-%04d.pdb", step);
@@ -130,7 +147,7 @@ ConfidenceOut structuralConfidence(Structural& st, const float* coords, std::vec
       if (cnt && std::isnan(tot / cnt)) return (double)NAN;     // (std::max passes a NaN by: the score must not)
       if (cnt) { any = true; bestTm = std::max(bestTm, tot / cnt); }
     }
-    return any ? bestTm : NAN;
+    return any ? bestTm : (interOnly ? (double)NAN : 0.0);
   };
   ck.ptm = reduce(false); ck.iptm = familyIptm(reduce(true));
   ck.tmTerm = std::move(chainTerm);   // (the chain-level scores': the interface term)
@@ -201,8 +218,7 @@ int foldInput(const std::string& dir, Options o) {
   std::vector<uint64_t> seeds;
   uint64_t seed = !o.seedGiven && M.has("job.seed") ? (uint64_t)M.meta("job.seed") : o.seed;
   if (!o.seedsArg.empty()) {
-    std::stringstream ss(o.seedsArg); std::string part;
-    while (std::getline(ss, part, ',')) if (!part.empty()) seeds.push_back(strtoull(part.c_str(), nullptr, 10));
+    if (!parseSeedsList("--seeds", o.seedsArg, seeds)) { M.unloadInput(); return 1; }
   } else if (!o.seedGiven && M.has("job.seeds.count")) {
     for (int k = 0; k < metaI("job.seeds.count"); ++k) seeds.push_back((uint64_t)M.meta("job.seeds." + num(k)));
   } else seeds.push_back(seed);
@@ -341,7 +357,9 @@ int foldInput(const std::string& dir, Options o) {
     if (profiling()) profileStart();
     if (structural && c0 > 0) M.swapPrefix("batch.", "sbatch.");      // (the structural tokens again, for this batch)
     FrameWriter frames;
-    if (!o.frames.empty() && c0 == 0 && gi == 0) frames.start(dir, o.frames, o.steps, structural ? M.hostI("structural.residueAtomGather") : nullptr);     // (the first batch's first sample)
+    if (!o.frames.empty() && c0 == 0 && gi == 0)
+      frames.start(dir, o.frames, o.steps, (size_t)n * dense, (size_t)nD * dense,
+                   structural ? M.hostI("structural.residueAtomGather") : nullptr);     // (the first batch's first sample)
     std::vector<float> xs = sample(o.steps, batch, mask, [&](const float* d, int step, int) { frames.offer(d, step); });
     if (structural) M.swapPrefix("batch.", "sbatch.");                 // (back to the residues, for the files)
     if (profiling()) profileReport("diffusion", 30);
@@ -465,15 +483,15 @@ int foldMain(int argc, char** argv) {
     else if (!strncmp(a, "--out=", 6)) o.out = a + 6;
     else if (!strncmp(a, "--steps=", 8)) { o.steps = atoi(a + 8); setSteps = true; }
     else if (!strncmp(a, "--recycles=", 11)) { o.recycles = atoi(a + 11); setR = true; }
-    else if (!strncmp(a, "--samples=", 10)) { o.samples = atoi(a + 10); setS = true; }
+    else if (!strncmp(a, "--samples=", 10)) { if (!parseIntArg("--samples", a + 10, 1, 10000, o.samples)) return 1; setS = true; }
     else if (!strncmp(a, "--msa=", 6)) { o.msaCap = atoi(a + 6); o.msaGiven = true; }
     else if (!strncmp(a, "--msa-draw=", 11)) {     // which rows a pass reads: pass (AF3's), once, prefix
       MSA_DRAW = a + 11;
       if (MSA_DRAW != "slot" && MSA_DRAW != "pass" && MSA_DRAW != "once" && MSA_DRAW != "prefix")
         die("--msa-draw=%s: not slot (the default), pass (AlphaFold 3's own), once or prefix", MSA_DRAW.c_str());
     }
-    else if (!strncmp(a, "--seed=", 7)) { o.seed = strtoull(a + 7, nullptr, 10); o.seedGiven = true; }
-    else if (!strncmp(a, "--seeds=", 8)) o.seedsArg = a + 8;
+    else if (!strncmp(a, "--seed=", 7)) { if (!parseU64Arg("--seed", a + 7, o.seed)) return 1; o.seedGiven = true; o.seedsArg.clear(); }
+    else if (!strncmp(a, "--seeds=", 8)) { std::vector<uint64_t> tmp; if (!parseSeedsList("--seeds", a + 8, tmp)) return 1; o.seedsArg = a + 8; o.seedGiven = false; }
     else if (!strncmp(a, "--frames=", 9)) o.frames = a + 9;
     else if (!strncmp(a, "--recycle-tolerance=", 20)) o.recycleTolerance = atof(a + 20);
     else if (!strncmp(a, "--serve=", 8)) serveDir = a + 8;
@@ -556,7 +574,7 @@ int foldMain(int argc, char** argv) {
       for (auto& f : flags) {
         const char* a = f.c_str();
         if (!strncmp(a, "--out=", 6)) j.out = a + 6;
-        else if (!strncmp(a, "--samples=", 10)) { j.samples = atoi(a + 10); jS = true; }
+        else if (!strncmp(a, "--samples=", 10)) { if (!parseIntArg("--samples", a + 10, 1, 10000, j.samples)) return 1; jS = true; }
         else if (!strncmp(a, "--steps=", 8)) { j.steps = atoi(a + 8); jSteps = true; }
         else if (!strcmp(a, "--af3-defaults")) jAf3 = true;
         else if (!strcmp(a, "--defaults")) jModel = true;
@@ -566,8 +584,8 @@ int foldMain(int argc, char** argv) {
         else if (!strncmp(a, "--frames=", 9)) j.frames = a + 9;
         else if (!strncmp(a, "--recycles=", 11)) { j.recycles = atoi(a + 11); jR = true; }
         else if (!strncmp(a, "--recycle-tolerance=", 20)) j.recycleTolerance = atof(a + 20);
-        else if (!strncmp(a, "--seed=", 7)) { j.seed = strtoull(a + 7, nullptr, 10); j.seedGiven = true; }
-        else if (!strncmp(a, "--seeds=", 8)) j.seedsArg = a + 8;
+        else if (!strncmp(a, "--seed=", 7)) { if (!parseU64Arg("--seed", a + 7, j.seed)) return 1; j.seedGiven = true; j.seedsArg.clear(); }
+        else if (!strncmp(a, "--seeds=", 8)) { std::vector<uint64_t> tmp; if (!parseSeedsList("--seeds", a + 8, tmp)) return 1; j.seedsArg = a + 8; j.seedGiven = false; }
         else if (!strcmp(a, "--chai-second-order")) CHAI_SECOND_ORDER = true;
         else if (!strcmp(a, "--save-distogram")) j.saveDistogram = true;
         else if (!strcmp(a, "--save-embeddings")) j.saveEmbeddings = true;

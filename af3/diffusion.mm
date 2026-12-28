@@ -3,7 +3,9 @@
 // depend on the noise level is prepared once a fold; a denoiser call runs every in-flight sample (NS) as one batch.
 #include "af3.h"
 #include "constraint_tables.h"
+#include <climits>
 #include <cmath>
+#include <cstring>
 #include <algorithm>
 #include <map>
 #include <random>
@@ -653,11 +655,14 @@ void resolveMotif(bool structural) {
   const int* names = M.hostI(M.has("batch.displayAtomNameChars") ? "batch.displayAtomNameChars" : "batch.refAtomNameChars");
   const float* live = M.hostF("batch.predDenseAtomMask");
   const int* asym = M.hostI(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
-  int token; std::string atom; float x, y, z;
-  while (mf >> token >> atom >> x >> y >> z) {
+  int64_t token64; std::string atom; float x, y, z;
+  while (mf >> token64 >> atom >> x >> y >> z) {
     // (a negative token is a whole chain, asymId -token: a ligand's atoms are a token each, so they are found by name
     // across the chain - and refused when the name is not exactly one atom of it)
-    if (token >= tokens) die("--motif: token %d of %d", token, tokens);
+    if (token64 < -(int64_t)INT_MAX || token64 >= tokens) die("--motif: token %lld of %d", (long long)token64, tokens);
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
+      die("--motif: non-finite coordinates for token %lld atom %s", (long long)token64, atom.c_str());
+    const int token = (int)token64;
     int found = -1, matches = 0;
     for (int tk = token >= 0 ? token : 0; tk < (token >= 0 ? token + 1 : tokens); ++tk) {
       if (token < 0 && asym[tk] != -token) continue;

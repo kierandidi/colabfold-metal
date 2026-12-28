@@ -252,7 +252,7 @@ ConfidenceOut confidenceHead(Trunk& t, const float* pseudoBeta, bool lastSample)
         if (cnt && std::isnan(tot / cnt)) return (double)NAN;     // (std::max passes a NaN by: the score must not)
         if (cnt) { any = true; best = std::max(best, tot / cnt); }
       }
-      return any ? best : NAN;
+      return any ? best : (interOnly ? (double)NAN : 0.0);
     };
     auto reduce = [&](bool interOnly) { return reduceOver(term, interOnly); };
     out.ptm = reduce(false); out.iptm = familyIptm(reduce(true));     // (protenix's: one chain's ipTM is 0)

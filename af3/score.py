@@ -67,17 +67,21 @@ def _steps(order):
 def ca(path, chain=None):
     """{(residue number, insertion code): (name, xyz)} for one chain (the first one by default)."""
     out = {}
-    for line in open(path):
-        if not line.startswith("ATOM") or line[12:16].strip() != "CA":
-            continue
-        if chain is None:
-            chain = line[21]
-        if line[21] != chain:
-            continue
-        key = (int(line[22:26]), line[26] if len(line) > 26 else " ")
-        if key in out:
-            continue          # an alternate location: the first one counts
-        out[key] = (line[17:20], [float(line[30:38]), float(line[38:46]), float(line[46:54])])
+    with open(path) as fh:
+        for line in fh:
+            if line.startswith("ENDMDL"):
+                break
+            rec = line[:6].strip()
+            if rec not in ("ATOM", "HETATM") or len(line) < 54 or line[12:16].strip() != "CA":
+                continue
+            if chain is None:
+                chain = line[21]
+            if line[21] != chain:
+                continue
+            key = (int(line[22:26]), line[26] if len(line) > 26 else " ")
+            if key in out:
+                continue          # an alternate location: the first one counts
+            out[key] = (line[17:20], [float(line[30:38]), float(line[38:46]), float(line[46:54])])
     return out
 
 
@@ -95,45 +99,67 @@ def paired(pred, ref):
 
 
 def kabsch_rmsd(p, q):
+    n = len(p)
+    if n == 0:
+        return float("nan")
     if np is not None:
         p = p - p.mean(0)
         q = q - q.mean(0)
-        u, s, vt = np.linalg.svd(p.T @ q)
-        d = np.sign(np.linalg.det(u @ vt))
-        r = u @ np.diag([1, 1, d]) @ vt
-        return float(np.sqrt(((p @ r - q) ** 2).sum(1).mean()))
+        scale = float(max(np.abs(p).max(initial=0.0), np.abs(q).max(initial=0.0)))
+        if scale == 0.0:
+            return 0.0
+        ps, qs = p / scale, q / scale
+        u, _, vt = np.linalg.svd(ps.T @ qs)
+        d = 1.0 if np.linalg.det(u @ vt) >= 0.0 else -1.0
+        r = u @ np.diag([1.0, 1.0, d]) @ vt
+        return float(scale * np.sqrt(((ps @ r - qs) ** 2).sum(1).mean()))
     # 🔴 THE SINGULAR VALUES ALONE, because the rotation cancels out of the residual:
     # `N rmsd^2 = sum|p|^2 + sum|q|^2 - 2 (s1 + s2 + sign(det H) s3)` for `H = p^T q`. So there is no SVD to
     # write - the singular values are the square roots of the eigenvalues of `H^T H`, which is symmetric.
     p, q = _centre(p), _centre(q)
-    n = len(p)
-    h = [[sum(p[t][i] * q[t][j] for t in range(n)) for j in range(3)] for i in range(3)]
+    scale = max(max((abs(v) for r in p for v in r), default=0.0),
+                max((abs(v) for r in q for v in r), default=0.0))
+    if scale == 0.0:
+        return 0.0
+    ps = [[v / scale for v in r] for r in p]
+    qs = [[v / scale for v in r] for r in q]
+    h = [[sum(ps[t][i] * qs[t][j] for t in range(n)) for j in range(3)] for i in range(3)]
     hth = [[sum(h[t][i] * h[t][j] for t in range(3)) for j in range(3)] for i in range(3)]
     sv = [math.sqrt(max(0.0, e)) for e in _eig3(hth)]
     if _det3(h) < 0:
         sv[2] = -sv[2]
-    sq = sum(v * v for r in p for v in r) + sum(v * v for r in q for v in r)
-    return math.sqrt(max(0.0, (sq - 2 * sum(sv)) / n))
+    sq = sum(v * v for r in ps for v in r) + sum(v * v for r in qs for v in r)
+    return scale * math.sqrt(max(0.0, (sq - 2 * sum(sv)) / n))
 
 
-refChains = sys.argv[3].split(",") if len(sys.argv) > 3 else [None]
-if len(refChains) > 1:
-    ps, rs, alone = [], [], []
-    for k, rc in enumerate(refChains):
-        pk, rk, order = paired(ca(sys.argv[1], "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[k]), ca(sys.argv[2], rc))
-        steps = _steps(order)
-        med = f"{_median(steps):.3f}" if steps else "n/a"
-        alone.append(f"{rc} {kabsch_rmsd(pk, rk):.3f} A over {len(pk)} (CA-CA median {med})")
-        ps.append(pk); rs.append(rk)
-    cat = (lambda xs: np.concatenate(xs)) if np is not None else (lambda xs: [r for x in xs for r in x])
-    print(f"complex CA RMSD {kabsch_rmsd(cat(ps), cat(rs)):.3f} A over "
-          f"{sum(len(x) for x in ps)}; alone: " + ", ".join(alone))
-    sys.exit(0)
-p, r, chainOrder = paired(ca(sys.argv[1]), ca(sys.argv[2] if len(sys.argv) > 2 else "fixtures/6mrr-crystal.pdb",
-                                              refChains[0]))
-steps = _steps(chainOrder)
-if steps:
-    spacing = f"CA-CA median {_median(steps):.3f} min {min(steps):.3f} max {max(steps):.3f}"
-else:
-    spacing = "CA-CA median n/a min n/a max n/a"
-print(f"CA RMSD {kabsch_rmsd(p, r):.3f} A over {len(p)}   {spacing}")
+_CHAIN_IDS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+
+def main():
+    refChains = sys.argv[3].split(",") if len(sys.argv) > 3 else [None]
+    if len(refChains) > 1:
+        ps, rs, alone = [], [], []
+        for k, rc in enumerate(refChains):
+            if k >= len(_CHAIN_IDS):
+                raise ValueError(f"too many chains ({len(refChains)} > {len(_CHAIN_IDS)})")
+            pk, rk, order = paired(ca(sys.argv[1], _CHAIN_IDS[k]), ca(sys.argv[2], rc))
+            steps = _steps(order)
+            med = f"{_median(steps):.3f}" if steps else "n/a"
+            alone.append(f"{rc} {kabsch_rmsd(pk, rk):.3f} A over {len(pk)} (CA-CA median {med})")
+            ps.append(pk); rs.append(rk)
+        cat = (lambda xs: np.concatenate(xs)) if np is not None else (lambda xs: [r for x in xs for r in x])
+        print(f"complex CA RMSD {kabsch_rmsd(cat(ps), cat(rs)):.3f} A over "
+              f"{sum(len(x) for x in ps)}; alone: " + ", ".join(alone))
+        sys.exit(0)
+    p, r, chainOrder = paired(ca(sys.argv[1]), ca(sys.argv[2] if len(sys.argv) > 2 else "fixtures/6mrr-crystal.pdb",
+                                                  refChains[0]))
+    steps = _steps(chainOrder)
+    if steps:
+        spacing = f"CA-CA median {_median(steps):.3f} min {min(steps):.3f} max {max(steps):.3f}"
+    else:
+        spacing = "CA-CA median n/a min n/a max n/a"
+    print(f"CA RMSD {kabsch_rmsd(p, r):.3f} A over {len(p)}   {spacing}")
+
+
+if __name__ == "__main__":
+    main()
