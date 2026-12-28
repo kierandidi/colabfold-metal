@@ -12,10 +12,13 @@
 
 namespace mt {
 void writeWhole(const std::string& path, const void* data, size_t bytes) {
-  FILE* f = fopen((path + ".tmp").c_str(), "wb");
+  if (isNullOutput(path)) return;
+  const std::string tmp = path + ".tmp";
+  FILE* f = fopen(tmp.c_str(), "wb");
   if (!f) return;
-  fwrite(data, 1, bytes, f); fclose(f);
-  rename((path + ".tmp").c_str(), path.c_str());
+  const bool ok = fwrite(data, 1, bytes, f) == bytes && !ferror(f);
+  const bool closed = fclose(f) == 0;
+  if (!ok || !closed || rename(tmp.c_str(), path.c_str()) != 0) unlink(tmp.c_str());
 }
 bool framesDirReady(const std::string& dir) {
   for (size_t at = 1; at <= dir.size(); ++at)
@@ -23,6 +26,10 @@ bool framesDirReady(const std::string& dir) {
   struct stat st;
   if (stat(dir.c_str(), &st) || !S_ISDIR(st.st_mode)) {
     fprintf(stderr, "--frames=%s: not a directory, and one cannot be made there\n", dir.c_str());
+    return false;
+  }
+  if (access(dir.c_str(), W_OK | X_OK) != 0) {
+    fprintf(stderr, "--frames=%s: directory is not writable\n", dir.c_str());
     return false;
   }
   return true;

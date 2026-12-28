@@ -92,6 +92,40 @@ inline std::string jsonEscape(const std::string& s) {
   }
   return out;
 }
+// RFC 8259 JSON float emitters: non-finite values (NaN, +-Inf) serialize as null, never bare nan/inf tokens
+inline void appendJsonFloat(std::string& dst, double v, const char* fmt = "%.2f") {
+  if (!std::isfinite(v)) { dst += "null"; return; }
+  char b[384];
+  const int n = snprintf(b, sizeof b, fmt, v);
+  if (n > 0) dst.append(b, (size_t)n < sizeof b ? (size_t)n : sizeof b - 1);
+  else dst += "null";
+}
+inline std::string jsonFloat(double v, const char* fmt = "%.2f") {
+  std::string out;
+  appendJsonFloat(out, v, fmt);
+  return out;
+}
+inline void writeJsonFloat(FILE* f, double v, const char* fmt = "%.2f") {
+  if (std::isfinite(v)) fprintf(f, fmt, v);
+  else fputs("null", f);
+}
+// True when --out points at /dev/null: discard structure and skip all sibling sidecar files
+inline bool isNullOutput(const std::string& path) { return path == "/dev/null"; }
+// Strict parser for a fixed-width numeric field in a PDB template: rejects empty/whitespace-only,
+// non-numeric text, trailing garbage, ERANGE, non-finite values, and out-of-range magnitudes.
+inline bool parseTemplateField(const std::string& field, double& out) {
+  const char* s = field.c_str();
+  while (*s && std::isspace((unsigned char)*s)) ++s;
+  if (!*s) return false;
+  errno = 0;
+  char* end = nullptr;
+  const double v = std::strtod(s, &end);
+  if (errno == ERANGE || end == s || !std::isfinite(v) || std::fabs(v) > 1e9) return false;
+  while (*end && std::isspace((unsigned char)*end)) ++end;
+  if (*end != '\0') return false;
+  out = v;
+  return true;
+}
 // written to <path>.tmp and renamed into place: a reader never sees part of it
 void writeWhole(const std::string& path, const void* data, size_t bytes);
 // --frames=<dir>: made (and its parents) where it is not there, refused by name where it cannot be (cuda/'s framesDirReady)
