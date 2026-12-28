@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -84,6 +85,7 @@ int foldInput(const Opts& given) {
     return 1;
   }
   int T = (int)M.meta("meta/tokens");
+  cachePdbTemplate(o.dir + "/pdb.template");
   // the residual scale is the architecture's, sqrt(layers / 36) (esm's EsmcTransformerStack; biohub's 300M runs 0.912871)
   // (af3-any-model's ESM-C blob carries no header: its shapes say the tower - 80 blocks of 2560, heads of 64)
   int layers = 0;
@@ -196,8 +198,16 @@ int foldInput(const Opts& given) {
     std::string path = o.frames + "/contacts-00-of-01.u8";
     FILE* f = fopen((path + ".tmp").c_str(), "wb");      // (its directory is the worker's: gone, it is said, not a crash)
     if (!f) fprintf(stderr, "ef2: cannot write %s - its directory is gone\n", path.c_str());
-    else { fwrite(bytes.data(), 1, bytes.size(), f); fclose(f); }
-    rename((path + ".tmp").c_str(), path.c_str());
+    else {
+      const bool ok = fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size() && !ferror(f);
+      const bool closed = fclose(f) == 0;
+      if (ok && closed) {
+        if (rename((path + ".tmp").c_str(), path.c_str()) != 0) unlink((path + ".tmp").c_str());
+      } else {
+        unlink((path + ".tmp").c_str());
+        fprintf(stderr, "ef2: failed writing %s\n", path.c_str());
+      }
+    }
   }
   t0 = now();
   Denoiser dn = makeDenoiser(T, A, z, sInputs);
@@ -446,8 +456,13 @@ int foldMain(int argc, char** argv) {
   }
   if (waitInput) {          // the featuriser writes model.idx last, by a rename
     std::string idx = o.dir + "/model.idx", failed = o.dir + "/model.failed";
+    const pid_t parent = getppid();
+    bool dirSeen = false;
     while (access(idx.c_str(), R_OK) != 0) {
       if (access(failed.c_str(), F_OK) == 0) { fprintf(stderr, "ef2: the input's export failed\n"); return 1; }
+      if (getppid() != parent) { fprintf(stderr, "ef2: its parent is gone while waiting for %s\n", o.dir.c_str()); return 1; }
+      if (access(o.dir.c_str(), F_OK) == 0) dirSeen = true;
+      else if (dirSeen && errno == ENOENT) { fprintf(stderr, "ef2: %s is gone\n", o.dir.c_str()); return 1; }
       usleep(1000);
     }
   }

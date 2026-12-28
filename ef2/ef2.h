@@ -138,6 +138,7 @@ struct Confidence { std::vector<float> plddtAtom, plddtToken, pae, pairChainsIpt
 Confidence confidenceHead(int T, int A, float*& zTrunk, const float* sInputs, int Si, const float* xDevice, bool scores = false);
 
 // ---------------------------------------------------------------- output (output.mm)
+void cachePdbTemplate(const std::string& templatePath);
 void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x,
               const std::vector<float>* bfactor = nullptr);
 void writeConfidences(const std::string& pdb, int T, const Confidence& conf, const std::vector<float>& contacts);

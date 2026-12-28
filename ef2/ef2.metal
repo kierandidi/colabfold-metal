@@ -333,11 +333,11 @@ kernel void ef2_esmc_attend(constant EsmcAttendArgs& a [[buffer(0)]], uint3 tg [
 }
 // the tower's rows onto the tokens; a token the tower never saw takes the shim at a zero state
 kernel void ef2_scatter_rows(LF_ARGS(ScatterRowsArgs)) {
-  uint t = (uint)LF_INDEX;
-  if (t >= a.T * a.C) return;
-  uint token = lf_udiv(t, a.C), c = t - token * a.C;
+  ulong t = LF_INDEX;
+  if (t >= (ulong)a.T * a.C) return;
+  uint token = (uint)(t / a.C), c = (uint)(t - (ulong)token * a.C);
   int r = a.tokenToRow[token];
-  a.out[t] = r < 0 ? a.zero[c] : a.rows[(uint)r * a.C + c];
+  a.out[t] = r < 0 ? a.zero[c] : a.rows[(ulong)(uint)r * a.C + c];
 }
 // [a * b | a - b] for pair rows i0.. (half: the pair MLP's input)
 kernel void ef2_pair_join(LF_ARGS(PairJoinArgs)) {
@@ -428,7 +428,8 @@ kernel void ef2_msa_embed(LF_ARGS(MsaEmbedArgs)) {
   if (t >= a.count * a.C) return;
   uint c = (uint)(t % a.C); ulong row = t / a.C; uint token = (uint)(row % a.T);
   float d = a.del[row];
-  float v = a.mask[row] > 0.f ? a.E[(ulong)a.rows[row] * a.C + c] : 0.f;
+  int code = a.rows[row];
+  float v = a.mask[row] > 0.f && code >= 0 && code < 33 ? a.E[(ulong)code * a.C + c] : 0.f;
   if (d > 0.f) v += a.E[33ul * a.C + c];
   v += 1.57079632679489662f * atan(d / 3.f) * a.E[34ul * a.C + c];
   a.m[t] = v + a.fromInputs[(ulong)token * a.C + c];
@@ -537,8 +538,10 @@ kernel void ef2_atom_features(LF_ARGS(AtomFeaturesArgs)) {
   if (a.outH) a.outH[t] = (half)v;
   else a.out[t] = v;
 }
-kernel void ef2_atom_c0(constant AtomC0Args& a [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
-  uint atom = tid >> 5, l = tid & 31;
+kernel void ef2_atom_c0(LF_ARGS(AtomC0Args)) {
+  ulong tid = LF_INDEX;
+  ulong atom = tid >> 5;
+  uint l = (uint)(tid & 31);
   if (atom >= a.A || a.C != 128) return;
   bool live = a.mask[atom] != 0.f;
   float4 v;
@@ -1315,7 +1318,8 @@ kernel void ef2_row_pool(constant RowPoolArgs& a [[buffer(0)]], uint3 tg [[threa
     mx = simd_max(mx);
     if (lane == 0) red[sg] = mx;
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (useTg) threadgroup_barrier(mem_flags::mem_threadgroup);
+  else threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
   mx = red[0]; for (int k = 1; k < 8; ++k) mx = max(mx, red[k]);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float sum = 0;
@@ -1330,7 +1334,8 @@ kernel void ef2_row_pool(constant RowPoolArgs& a [[buffer(0)]], uint3 tg [[threa
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float tot = 0; for (int k = 0; k < 8; ++k) tot += red[k];
   for (uint j = tid; j < a.T; j += 256) { if (useTg) sc_tg[j] /= tot; else sc[j] /= tot; }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (useTg) threadgroup_barrier(mem_flags::mem_threadgroup);
+  else threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
   for (uint c = tid; c < a.C; c += 256) {
     float acc = 0;
     for (uint j = 0; j < a.T; ++j) acc += (useTg ? sc_tg[j] : sc[j]) * a.z[((ulong)i * a.T + j) * a.C + c];
@@ -1342,6 +1347,7 @@ kernel void ef2_plddt_atom(constant PlddtArgs& a [[buffer(0)]], uint3 tg [[threa
                            uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
                            uint lane [[thread_index_in_simdgroup]]) {
   uint at = tg.x;
+  if (a.bins == 0) { if (tid == 0) a.plddt[at] = 0.f; return; }
   device const float* s = a.s + (ulong)(uint)a.atomToToken[at] * a.C;
   device const float* tb = a.table + (ulong)a.slot[at] * a.C * a.bins;
   if (a.bins <= 64) {
@@ -1367,18 +1373,32 @@ kernel void ef2_plddt_atom(constant PlddtArgs& a [[buffer(0)]], uint3 tg [[threa
     if (tid == 0) a.plddt[at] = (red[2] + red[3]) / (red[0] + red[1]);
     return;
   }
-  threadgroup float logit[64];
+  threadgroup float red[4];
+  float mx = -INFINITY;
   for (uint b = tid; b < a.bins; b += 64) {
     float acc = 0;
     for (uint c = 0; c < a.C; ++c) acc += s[c] * tb[(ulong)c * a.bins + b];
-    logit[b] = acc;
+    mx = max(mx, acc);
   }
+  mx = simd_max(mx);
+  if (lane == 0) red[sg] = mx;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  mx = max(red[0], red[1]);
+  float w = 0.f, e = 0.f;
+  for (uint b = tid; b < a.bins; b += 64) {
+    float acc = 0;
+    for (uint c = 0; c < a.C; ++c) acc += s[c] * tb[(ulong)c * a.bins + b];
+    float wb = exp(acc - mx);
+    w += wb;
+    e += wb * (float(b) + 0.5f) / float(a.bins);
+  }
+  w = simd_sum(w); e = simd_sum(e);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane == 0) { red[sg] = w; red[sg + 2] = e; }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid == 0) {
-    float mx = -INFINITY; for (uint b = 0; b < a.bins; ++b) mx = max(mx, logit[b]);
-    float tot = 0, e = 0;
-    for (uint b = 0; b < a.bins; ++b) { float w = exp(logit[b] - mx); tot += w; e += w * (b + 0.5f) / a.bins; }
-    a.plddt[at] = e / tot;
+    float tot = red[0] + red[1];
+    a.plddt[at] = tot > 0.f ? (red[2] + red[3]) / tot : 0.f;
   }
 }
 // PAE and the pTM term from the logits, a thread a pair

@@ -4,14 +4,37 @@
 #include "../cpp/structure.h"   // (chainLabel: the job's chain ids)
 #include <cmath>
 #include <fstream>
+#include <sstream>
+
+static std::string CACHED_PDB_TEMPLATE_PATH, CACHED_PDB_TEMPLATE_TEXT;
+static bool HAS_CACHED_PDB_TEMPLATE = false;
+
+void cachePdbTemplate(const std::string& templatePath) {
+  CACHED_PDB_TEMPLATE_PATH = templatePath;
+  CACHED_PDB_TEMPLATE_TEXT.clear();
+  HAS_CACHED_PDB_TEMPLATE = false;
+  std::ifstream in(templatePath);
+  if (in) {
+    CACHED_PDB_TEMPLATE_TEXT.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    HAS_CACHED_PDB_TEMPLATE = true;
+  }
+}
 
 void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x, const std::vector<float>* bfactor) {
-  std::ifstream in(templatePath);
-  if (!in) die("no %s (the featuriser writes it)", templatePath.c_str());
+  std::istringstream cached;
+  std::ifstream fileIn;
+  std::istream* in = nullptr;
+  if (HAS_CACHED_PDB_TEMPLATE && templatePath == CACHED_PDB_TEMPLATE_PATH) {
+    cached.str(CACHED_PDB_TEMPLATE_TEXT);
+    in = &cached;
+  } else {
+    fileIn.open(templatePath);
+    if (!fileIn) die("no %s (the featuriser writes it)", templatePath.c_str());
+    in = &fileIn;
+  }
   FILE* f = mt::openOut(out);
-  if (!f) die("cannot write %s", out.c_str());
   std::string line;
-  while (std::getline(in, line)) {
+  while (std::getline(*in, line)) {
     if ((line.rfind("ATOM", 0) == 0 || line.rfind("HETATM", 0) == 0) && line.size() >= 66) {
       int atom = (int)lround(atof(line.substr(30, 8).c_str())) * 1000 + (int)lround(atof(line.substr(38, 8).c_str()));
       char coords[64];
@@ -21,7 +44,7 @@ void writePdb(const std::string& templatePath, const std::string& out, const std
     }
     fprintf(f, "%s\n", line.c_str());
   }
-  fclose(f);
+  mt::closeOut(f, out);
 }
 
 // a square matrix as the confidence files write it: rows "[a, b, ...]" joined by ",\n  ", two decimals
@@ -59,9 +82,8 @@ void writeConfidences(const std::string& pdb, int T, const Confidence& conf, con
   fprintf(f, "],\n \"token_res_ids\": [");
   for (int i = 0; i < T; ++i) fprintf(f, "%s%d", i ? ", " : "", res[i] + 1);
   fprintf(f, "]}\n");
-  fclose(f);
+  mt::closeOut(f, stem + "_confidences.json");
   f = mt::openOut(stem + "_summary_confidences.json");
-  if (!f) die("cannot write %s_summary_confidences.json", stem.c_str());
   // the chain-level fields as cuda/ef2 writes them - AlphaFold 3's (ptm.h) - chains in asym id order
   auto num = [&](double v) { if (std::isfinite(v)) fprintf(f, "%.4f", v); else fprintf(f, "null"); };
   const int nc = (int)conf.chainPtm.size();
@@ -82,6 +104,6 @@ void writeConfidences(const std::string& pdb, int T, const Confidence& conf, con
   fprintf(f, "], ");
   if (chains) fprintf(f, "\"ptm\": %.4f, \"iptm\": %.4f, \"mean_plddt\": %.2f}\n", conf.ptm, conf.iptm, 100 * conf.meanPlddt);
   else fprintf(f, "\"ptm\": %.4f, \"iptm\": null, \"mean_plddt\": %.2f}\n", conf.ptm, 100 * conf.meanPlddt);
-  fclose(f);
+  mt::closeOut(f, stem + "_summary_confidences.json");
 }
 

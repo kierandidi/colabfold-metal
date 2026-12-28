@@ -53,6 +53,9 @@ Confidence confidenceHead(int T, int A, float*& zTrunk, const float* sInputs, in
   }
   releaseScratch({"cf.prod", "cf.ptrs", "cf.s", "cf.r", "cf.c", "cf.l", "cf.rr"});
   // z + trunk(z)
+  const int* rep = M.hostI("distogram_atom_idx");
+  for (int t = 0; t < T; ++t)
+    if (rep[t] < 0 || rep[t] >= A) die("ef2: distogram_atom_idx[%d] = %d out of range [0, %d)", t, rep[t], A);
   float* mask = scratch<float>("trunk.mask", P);
   run1d("ef2_fill", P, FillFArgs{mask, P, 1.f, 0});
   // (over a half copy where the trunk's blocks run half: the stack's own pair 0.56 GB, not 1.1, beside the blocks' scratch)
@@ -97,7 +100,11 @@ Confidence confidenceHead(int T, int A, float*& zTrunk, const float* sInputs, in
   // pLDDT per atom (a table a slot: the atom's position within its token, clamped)
   int bins = dimOf("f/confidence/plddtWeight", 2), slots = dimOf("f/confidence/plddtWeight", 0);
   std::vector<int> a2t(M.hostI("atom_to_token"), M.hostI("atom_to_token") + A), slot(A);
-  for (int a = 0, k = 0; a < A; ++a) { if (a > 0 && a2t[a] != a2t[a - 1]) k = 0; slot[a] = std::min(k++, slots - 1); }
+  for (int a = 0, k = 0; a < A; ++a) {
+    if (a2t[a] < 0 || a2t[a] >= T) die("ef2: atom_to_token[%d] = %d out of range [0, %d)", a, a2t[a], T);
+    if (a > 0 && a2t[a] != a2t[a - 1]) k = 0;
+    slot[a] = std::min(k++, slots - 1);
+  }
   int* dSlot = uploadNew(slot.data(), A);
   float* pa = scratch<float>("cf.pa", A);
   layerNorm(single, single, T, Cs, F("confidence/plddtNorm/scale"), F("confidence/plddtNorm/offset"));

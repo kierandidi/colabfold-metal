@@ -84,6 +84,8 @@ void languageModel(const Esmc& e, const int* ids, const int* seq, const int* tok
   if (R > 0) {
     // the mix weights, a softmax of a constant - which af3-any-model's blob holds already taken (f/lm/combineSoftmaxed)
     std::vector<float> mix(M.len(shim("combine")));
+    if (e.layers < 0 || mix.size() <= (size_t)e.layers)
+      die("ef2: shim combine length %zu does not cover %d tower layers", mix.size(), e.layers);
     { const float* cmb = M.hostF(shim("combine")); float mx = -INFINITY, s = 0;
       if (M.meta("f/lm/combineSoftmaxed", 0) != 0) for (size_t i = 0; i < mix.size(); ++i) mix[i] = cmb[i];
       else {
@@ -145,6 +147,10 @@ void languageModel(const Esmc& e, const int* ids, const int* seq, const int* tok
   float* z1 = scratch<float>("shim.z1", P);
   lin(M.f(shim("norm/offset")), shim("projection/weights"), z1, 1, C, P);
   lin(z1, shim("downproject/weights"), zero, 1, P, P, 0.f, M.f(shim("downproject/bias")));
+  const int* hTokenToRow = M.hostI("lm/token_to_row");
+  for (int tok = 0; tok < T; ++tok)
+    if (hTokenToRow[tok] >= (int)R)
+      die("ef2: lm/token_to_row[%d] = %d out of range (< %zu)", tok, hTokenToRow[tok], R);
   float* s = scratch<float>("shim.tokens", (size_t)T * P);
   run1d("ef2_scatter_rows", (size_t)T * P, ScatterRowsArgs{single, tokenToRow, zero, s, (uint)T, (uint)P});
   if (!lmZ) return;
