@@ -13,6 +13,7 @@ TOL_RMS / TOL_MAX angstroms. A fold that carried state reads angstroms; one that
       server  the server's argv before --serve (binary, "-", the worker's flags)
       cases   [(name, featurise argv with "{dir}" for the input directory, fold flags, the cold fold's PDB)]
 """
+import json
 import math
 import os
 import shlex
@@ -55,22 +56,240 @@ def split(flags):
     return inputs, fold
 
 
-def atoms(pdb):
-    out = []
-    for line in open(pdb):
-        if line.startswith(("ATOM", "HETATM")):
-            out.append((line[12:27], float(line[30:38]), float(line[38:46]), float(line[46:54])))
+# tolerant numeric comparison for confidence/affinity JSONs (aligned with TOL_RMS / TOL_MAX across kernel choices)
+TOL_JSON_ABS, TOL_JSON_REL = 1e-3, 1e-3
+
+
+def _split_ext(path):
+    lower = path.lower()
+    if lower.endswith((".pdb", ".cif")):
+        return path[:-4], path[-4:]
+    return path, ".pdb"
+
+
+def _cif_tokenize(line):
+    toks, i, n = [], 0, len(line)
+    while i < n:
+        while i < n and line[i].isspace():
+            i += 1
+        if i >= n or line[i] == "#":
+            break
+        if line[i] in ("'", '"'):
+            q = line[i]
+            i += 1
+            start = i
+            while i < n:
+                if line[i] == q and (i + 1 == n or line[i + 1].isspace()):
+                    break
+                i += 1
+            toks.append(line[start:i])
+            if i < n and line[i] == q:
+                i += 1
+        else:
+            start = i
+            while i < n and not line[i].isspace():
+                i += 1
+            toks.append(line[start:i])
+    return toks
+
+
+def _cif_atoms(path):
+    out, cols = [], []
+    in_loop = False
+    with open(path) as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                if in_loop and out:
+                    break
+                in_loop = False
+                cols = []
+                continue
+            if line == "loop_":
+                if in_loop and out:
+                    break
+                in_loop = True
+                cols = []
+                continue
+            if in_loop and line.startswith("_atom_site."):
+                cols.append(line[len("_atom_site."):])
+                continue
+            if in_loop and cols:
+                if line.startswith(("_", "data_", "save_")):
+                    if out:
+                        break
+                    in_loop = False
+                    cols = []
+                    continue
+                toks = _cif_tokenize(line)
+                if len(toks) < len(cols):
+                    continue
+                row = dict(zip(cols, toks))
+                if row.get("group_PDB") not in ("ATOM", "HETATM", None):
+                    continue
+                key = (row.get("label_atom_id", row.get("auth_atom_id", "")),
+                       row.get("label_comp_id", row.get("auth_comp_id", "")),
+                       row.get("label_asym_id", row.get("auth_asym_id", "")),
+                       row.get("auth_seq_id", row.get("label_seq_id", "")))
+                out.append((key, float(row["Cartn_x"]), float(row["Cartn_y"]), float(row["Cartn_z"])))
     return out
+
+
+def atoms(pdb):
+    if pdb.lower().endswith(".cif"):
+        return _cif_atoms(pdb)
+    out = []
+    with open(pdb) as f:
+        for line in f:
+            if line.startswith(("ATOM", "HETATM")):
+                out.append((line[12:27], float(line[30:38]), float(line[38:46]), float(line[46:54])))
+    return out
+
+
+def _json_diff(a, b, path="$"):
+    if isinstance(a, bool) or isinstance(b, bool):
+        return None if (type(a) is type(b) and a == b) else f"{path}: {a!r} vs {b!r}"
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        fa, fb = float(a), float(b)
+        if math.isnan(fa) and math.isnan(fb):
+            return None
+        if not (math.isfinite(fa) and math.isfinite(fb)) or not math.isclose(
+                fa, fb, rel_tol=TOL_JSON_REL, abs_tol=TOL_JSON_ABS):
+            return f"{path}: {fa} vs {fb}"
+        return None
+    if type(a) is not type(b):
+        return f"{path}: {type(a).__name__} vs {type(b).__name__}"
+    if isinstance(a, dict):
+        if a.keys() != b.keys():
+            return f"{path}: keys {sorted(a)} vs {sorted(b)}"
+        for k in a:
+            diff = _json_diff(a[k], b[k], f"{path}.{k}")
+            if diff:
+                return diff
+        return None
+    if isinstance(a, list):
+        if len(a) != len(b):
+            return f"{path}: len {len(a)} vs {len(b)}"
+        for i, (xa, xb) in enumerate(zip(a, b)):
+            diff = _json_diff(xa, xb, f"{path}[{i}]")
+            if diff:
+                return diff
+        return None
+    return None if a == b else f"{path}: {a!r} vs {b!r}"
 
 
 def compare(cold, warm):
     """The warm fold's atoms against the cold one's, in place (no superposition: one seed, one frame): (rms, max) or
     a problem."""
     a, b = atoms(cold), atoms(warm)
+    if not a or not b:
+        return f"empty structure ({len(a)} cold atoms, {len(b)} warm)"
     if len(a) != len(b) or any(x[0] != y[0] for x, y in zip(a, b)):
         return f"{len(b)} atoms where the cold fold has {len(a)} (or in another order)"
     d = [math.dist(x[1:], y[1:]) for x, y in zip(a, b)]
-    return math.sqrt(sum(v * v for v in d) / max(1, len(d))), max(d, default=0.0)
+    return math.sqrt(sum(v * v for v in d) / len(d)), max(d)
+
+
+def check_outputs(port, flags, cold, out, server_flags=()):
+    """Check the main fold and every requested sample against the cold fold in both modes."""
+    problems = []
+    cold_stem, cold_ext = _split_ext(cold)
+    out_stem, out_ext = _split_ext(out)
+
+    def structure(suffix, warm_suffix=None):
+        ws = suffix if warm_suffix is None else warm_suffix
+        try:
+            got = compare(cold_stem + suffix, out_stem + ws)
+        except (OSError, ValueError) as e:
+            got = str(e)
+        if isinstance(got, str):
+            problems.append(f"{suffix}: {got}")
+            return got
+        rms, top = got
+        detail = f"rms {rms:.4f} A  max {top:.3f} A"
+        if not (rms <= TOL_RMS and top <= TOL_MAX):
+            problems.append(f"{suffix}: {detail} from its cold fold")
+        return detail
+
+    def compare_json(suffix):
+        try:
+            with open(cold_stem + suffix) as a, open(out_stem + suffix) as b:
+                ja, jb = json.load(a), json.load(b)
+        except (OSError, ValueError) as e:
+            problems.append(f"{suffix}: {e}")
+            return
+        diff = _json_diff(ja, jb)
+        if diff:
+            problems.append(f"{suffix} differs from its cold fold ({diff})")
+
+    def scope_seeds(scope):
+        seed_list, single_seed, job = None, None, None
+        for f in scope:
+            if f.startswith("--seeds="):
+                seed_list = [int(s) for s in f.split("=", 1)[1].split(",") if s.strip()]
+            elif f.startswith("--seed="):
+                single_seed = [int(f.split("=", 1)[1])]
+            elif f.startswith("--job="):
+                job = f.split("=", 1)[1]
+        return (seed_list if seed_list is not None else single_seed), job
+
+    def expected_seeds():
+        if port != "af3":
+            return [None]
+        job_seeds, job = scope_seeds(flags)
+        srv_seeds, srv_job = scope_seeds(server_flags)
+        seeds = job_seeds if job_seeds is not None else srv_seeds
+        job = job or srv_job
+        if seeds is not None:
+            return seeds or [42]
+        if job and job.lower().endswith(".json"):
+            path = job if os.path.isabs(job) else os.path.join(REPO, job)
+            try:
+                with open(path) as f:
+                    data = json.load(f)
+                if isinstance(data, list) and data:
+                    data = data[0]
+                raw = data.get("modelSeeds") if isinstance(data, dict) else None
+                if isinstance(raw, list) and raw:
+                    return [int(s) for s in raw]
+            except (OSError, ValueError, TypeError) as e:
+                problems.append(f"--job={job}: {e}")
+        return [42]
+
+    def expected_samples(all_flags, options):
+        if "--samples" in options:
+            return int(options["--samples"])
+        if port == "af3":
+            if "--af3-defaults" in all_flags:
+                return 5
+            if "--defaults" in all_flags:
+                fam = (options.get("--family") or options.get("--model") or "").lower()
+                return 1 if fam in ("boltz2", "boltz-2") else 5
+        return 1
+
+    detail = structure(cold_ext, out_ext)
+    all_flags = [*server_flags, *flags]
+    options = dict(f.split("=", 1) for f in all_flags if f.startswith("--") and "=" in f)
+    samples = expected_samples(all_flags, options)
+    seeds = expected_seeds()
+    for suffix in ("_confidences.json", "_summary_confidences.json"):
+        if os.path.exists(cold_stem + suffix):
+            compare_json(suffix)
+    # BioEmu2's gate compares the first sample only, written directly to --out.
+    # AF3 writes numbered files when seeds > 1 OR samples > 1 (af3/src/af3.cu); EF2 when samples > 1.
+    if port != "bioemu2" and (len(seeds) > 1 or samples > 1):
+        for seed in seeds:
+            prefix = f"_seed{seed}" if len(seeds) > 1 else ""
+            for k in range(samples):
+                stem = f"{prefix}_sample{k}"
+                structure(stem + cold_ext, stem + out_ext)
+                compare_json(stem + "_confidences.json")
+                compare_json(stem + "_summary_confidences.json")
+    if "--affinity" in options or os.path.exists(cold_stem + "_affinity.json"):
+        compare_json("_affinity.json")
+        if not problems:
+            detail += "  affinity ok"
+    return detail, problems
 
 
 def served(port, server, cases, tmp):
@@ -98,8 +317,9 @@ def served(port, server, cases, tmp):
                 return [f"the {port} server exited: {open(log.name).read()[-400:]}"]
             time.sleep(0.05)
         order = list(cases) + [cases[0]]                  # ...and the first again, after everything else
-        for k, (name, _, fold, cold) in enumerate(order):
-            out = os.path.join(root, f"{name}-{k}.pdb")
+        for k, (name, featurise, fold, cold) in enumerate(order):
+            ext = _split_ext(cold)[1]
+            out = os.path.join(root, f"{name}-{k}{ext}")
             job = os.path.join(jobs, f"{k:03d}")
             with open(job + ".tmp", "w") as f:
                 f.write("\n".join([os.path.join(root, name), f"--out={out}", *fold]) + "\n")
@@ -117,18 +337,12 @@ def served(port, server, cases, tmp):
                 problems.append(f"{name} (served #{k + 1}): exit {code}: {said.strip()[-300:]}")
                 print(f"  served #{k + 1:<2d} {name:24s} FAILED", flush=True)
                 continue
-            got = compare(cold, out)
-            if isinstance(got, str):
-                problems.append(f"{name} (served #{k + 1}): {got}")
-                print(f"  served #{k + 1:<2d} {name:24s} {got}", flush=True)
-                continue
-            rms, top = got
-            ok = rms <= TOL_RMS and top <= TOL_MAX
-            print(f"  served #{k + 1:<2d} {name:24s} against its cold fold: rms {rms:.4f} A  max {top:.3f} A  "
-                  + ("ok" if ok else "MOVED"), flush=True)
-            if not ok:
-                problems.append(f"{name} (served #{k + 1}, after {', '.join(c[0] for c in order[:k]) or 'nothing'}):"
-                                f" rms {rms:.3f} A, max {top:.2f} A from its cold fold")
+            detail, errors = check_outputs(port, [*featurise, *fold], cold, out, server_flags=server[1:])
+            print(f"  served #{k + 1:<2d} {name:24s} against its cold fold: "
+                  + (f"FAILED: {errors[0]}" if errors else f"{detail}  ok"), flush=True)
+            if errors:
+                after = ", ".join(c[0] for c in order[:k]) or "nothing"
+                problems.extend(f"{name} (served #{k + 1}, after {after}): {e}" for e in errors)
     finally:
         if proc.poll() is None:
             with open(os.path.join(jobs, "~quit.tmp"), "w") as f:
@@ -156,9 +370,11 @@ def batched(port, command, cases, tmp):
     for name, flags, cold in cases:
         if not os.path.exists(cold):
             return [f"{name}: no cold fold at {cold} (run the folds arm first)"]
-        lines.append(" ".join([os.path.join(root, name + ".pdb"), *(shlex.quote(f) for f in flags)]))
+        ext = _split_ext(cold)[1]
+        lines.append(shlex.join([os.path.join(root, name + ext), *flags]))
     broken = len(lines) // 2 + 1                         # (its line number in the file, counted from 1)
-    lines.insert(broken - 1, f"{os.path.join(root, 'unreadable.pdb')} --job={os.path.join(root, 'no-such-job.json')}")
+    unreadable = os.path.join(root, "unreadable.pdb")
+    lines.insert(broken - 1, shlex.join([unreadable, f"--job={os.path.join(root, 'no-such-job.json')}"]))
     with open(os.path.join(root, "lines.txt"), "w") as f:
         f.write("\n".join(lines) + "\n")
     p = subprocess.run([*command, f"--batch={os.path.join(root, 'lines.txt')}"], cwd=REPO, capture_output=True, text=True)
@@ -167,23 +383,19 @@ def batched(port, command, cases, tmp):
         problems.append(f"the batch exited {p.returncode}, not 1 (one line cannot be read): {said.strip()[-400:]}")
     if f"Error (line {broken}, " not in said:
         problems.append(f"the unreadable line {broken} was not reported by its number: {said.strip()[-400:]}")
-    for name, _, cold in cases:
-        out = os.path.join(root, name + ".pdb")
+    if os.path.exists(unreadable):
+        problems.append(f"the unreadable line {broken} wrote {unreadable}")
+    for name, flags, cold in cases:
+        ext = _split_ext(cold)[1]
+        out = os.path.join(root, name + ext)
         if not os.path.exists(out):
             problems.append(f"{name} (batched): no fold")
             print(f"  batched {name:24s} FAILED", flush=True)
             continue
-        got = compare(cold, out)
-        if isinstance(got, str):
-            problems.append(f"{name} (batched): {got}")
-            print(f"  batched {name:24s} {got}", flush=True)
-            continue
-        rms, top = got
-        ok = rms <= TOL_RMS and top <= TOL_MAX
-        print(f"  batched {name:24s} against its cold fold: rms {rms:.4f} A  max {top:.3f} A  " + ("ok" if ok else "MOVED"),
-              flush=True)
-        if not ok:
-            problems.append(f"{name} (batched): rms {rms:.3f} A, max {top:.2f} A from its cold fold")
+        detail, errors = check_outputs(port, flags, cold, out, server_flags=command[1:])
+        print(f"  batched {name:24s} against its cold fold: "
+              + (f"FAILED: {errors[0]}" if errors else f"{detail}  ok"), flush=True)
+        problems.extend(f"{name} (batched): {e}" for e in errors)
     return problems
 
 
