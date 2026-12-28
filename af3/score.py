@@ -65,7 +65,7 @@ def _steps(order):
 
 
 def ca(path, chain=None):
-    """{residue number: (name, xyz)} for one chain (the first one by default)."""
+    """{(residue number, insertion code): (name, xyz)} for one chain (the first one by default)."""
     out = {}
     for line in open(path):
         if not line.startswith("ATOM") or line[12:16].strip() != "CA":
@@ -74,10 +74,10 @@ def ca(path, chain=None):
             chain = line[21]
         if line[21] != chain:
             continue
-        number = int(line[22:26])
-        if number in out:
+        key = (int(line[22:26]), line[26] if len(line) > 26 else " ")
+        if key in out:
             continue          # an alternate location: the first one counts
-        out[number] = (line[17:20], [float(line[30:38]), float(line[38:46]), float(line[46:54])])
+        out[key] = (line[17:20], [float(line[30:38]), float(line[38:46]), float(line[46:54])])
     return out
 
 
@@ -122,7 +122,8 @@ if len(refChains) > 1:
     for k, rc in enumerate(refChains):
         pk, rk, order = paired(ca(sys.argv[1], "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[k]), ca(sys.argv[2], rc))
         steps = _steps(order)
-        alone.append(f"{rc} {kabsch_rmsd(pk, rk):.3f} A over {len(pk)} (CA-CA median {_median(steps):.3f})")
+        med = f"{_median(steps):.3f}" if steps else "n/a"
+        alone.append(f"{rc} {kabsch_rmsd(pk, rk):.3f} A over {len(pk)} (CA-CA median {med})")
         ps.append(pk); rs.append(rk)
     cat = (lambda xs: np.concatenate(xs)) if np is not None else (lambda xs: [r for x in xs for r in x])
     print(f"complex CA RMSD {kabsch_rmsd(cat(ps), cat(rs)):.3f} A over "
@@ -131,5 +132,8 @@ if len(refChains) > 1:
 p, r, chainOrder = paired(ca(sys.argv[1]), ca(sys.argv[2] if len(sys.argv) > 2 else "fixtures/6mrr-crystal.pdb",
                                               refChains[0]))
 steps = _steps(chainOrder)
-print(f"CA RMSD {kabsch_rmsd(p, r):.3f} A over {len(p)}   "
-      f"CA-CA median {_median(steps):.3f} min {min(steps):.3f} max {max(steps):.3f}")
+if steps:
+    spacing = f"CA-CA median {_median(steps):.3f} min {min(steps):.3f} max {max(steps):.3f}"
+else:
+    spacing = "CA-CA median n/a min n/a max n/a"
+print(f"CA RMSD {kabsch_rmsd(p, r):.3f} A over {len(p)}   {spacing}")
