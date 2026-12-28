@@ -56,10 +56,6 @@ def split(flags):
     return inputs, fold
 
 
-# tolerant numeric comparison for confidence/affinity JSONs (aligned with TOL_RMS / TOL_MAX across kernel choices)
-TOL_JSON_ABS, TOL_JSON_REL = 1e-3, 1e-3
-
-
 def _split_ext(path):
     lower = path.lower()
     if lower.endswith((".pdb", ".cif")):
@@ -127,11 +123,17 @@ def _cif_atoms(path):
                 row = dict(zip(cols, toks))
                 if row.get("group_PDB") not in ("ATOM", "HETATM", None):
                     continue
+                for col in ("Cartn_x", "Cartn_y", "Cartn_z"):
+                    if col not in row:
+                        raise ValueError(f"missing _atom_site.{col} column in {path}")
                 key = (row.get("label_atom_id", row.get("auth_atom_id", "")),
                        row.get("label_comp_id", row.get("auth_comp_id", "")),
                        row.get("label_asym_id", row.get("auth_asym_id", "")),
                        row.get("auth_seq_id", row.get("label_seq_id", "")))
-                out.append((key, float(row["Cartn_x"]), float(row["Cartn_y"]), float(row["Cartn_z"])))
+                x, y, z = float(row["Cartn_x"]), float(row["Cartn_y"]), float(row["Cartn_z"])
+                if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+                    raise ValueError(f"non-finite coordinate in {path}")
+                out.append((key, x, y, z))
     return out
 
 
@@ -146,36 +148,8 @@ def atoms(pdb):
     return out
 
 
-def _json_diff(a, b, path="$"):
-    if isinstance(a, bool) or isinstance(b, bool):
-        return None if (type(a) is type(b) and a == b) else f"{path}: {a!r} vs {b!r}"
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        fa, fb = float(a), float(b)
-        if math.isnan(fa) and math.isnan(fb):
-            return None
-        if not (math.isfinite(fa) and math.isfinite(fb)) or not math.isclose(
-                fa, fb, rel_tol=TOL_JSON_REL, abs_tol=TOL_JSON_ABS):
-            return f"{path}: {fa} vs {fb}"
-        return None
-    if type(a) is not type(b):
-        return f"{path}: {type(a).__name__} vs {type(b).__name__}"
-    if isinstance(a, dict):
-        if a.keys() != b.keys():
-            return f"{path}: keys {sorted(a)} vs {sorted(b)}"
-        for k in a:
-            diff = _json_diff(a[k], b[k], f"{path}.{k}")
-            if diff:
-                return diff
-        return None
-    if isinstance(a, list):
-        if len(a) != len(b):
-            return f"{path}: len {len(a)} vs {len(b)}"
-        for i, (xa, xb) in enumerate(zip(a, b)):
-            diff = _json_diff(xa, xb, f"{path}[{i}]")
-            if diff:
-                return diff
-        return None
-    return None if a == b else f"{path}: {a!r} vs {b!r}"
+def _reject_nonfinite(tok):
+    raise ValueError(f"non-finite JSON constant {tok!r}")
 
 
 def compare(cold, warm):
@@ -200,7 +174,7 @@ def check_outputs(port, flags, cold, out, server_flags=()):
         ws = suffix if warm_suffix is None else warm_suffix
         try:
             got = compare(cold_stem + suffix, out_stem + ws)
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, KeyError) as e:
             got = str(e)
         if isinstance(got, str):
             problems.append(f"{suffix}: {got}")
@@ -211,16 +185,17 @@ def check_outputs(port, flags, cold, out, server_flags=()):
             problems.append(f"{suffix}: {detail} from its cold fold")
         return detail
 
-    def compare_json(suffix):
+    def identical(suffix):
         try:
-            with open(cold_stem + suffix) as a, open(out_stem + suffix) as b:
-                ja, jb = json.load(a), json.load(b)
+            with open(cold_stem + suffix, "rb") as a, open(out_stem + suffix, "rb") as b:
+                ba, bb = a.read(), b.read()
+            if suffix.endswith(".json"):
+                json.loads(ba.decode("utf-8"), parse_constant=_reject_nonfinite)
+                json.loads(bb.decode("utf-8"), parse_constant=_reject_nonfinite)
+            if ba != bb:
+                problems.append(f"{suffix} differs from its cold fold")
         except (OSError, ValueError) as e:
             problems.append(f"{suffix}: {e}")
-            return
-        diff = _json_diff(ja, jb)
-        if diff:
-            problems.append(f"{suffix} differs from its cold fold ({diff})")
 
     def scope_seeds(scope):
         seed_list, single_seed, job = None, None, None
@@ -274,7 +249,7 @@ def check_outputs(port, flags, cold, out, server_flags=()):
     seeds = expected_seeds()
     for suffix in ("_confidences.json", "_summary_confidences.json"):
         if os.path.exists(cold_stem + suffix):
-            compare_json(suffix)
+            identical(suffix)
     # BioEmu2's gate compares the first sample only, written directly to --out.
     # AF3 writes numbered files when seeds > 1 OR samples > 1 (af3/src/af3.cu); EF2 when samples > 1.
     if port != "bioemu2" and (len(seeds) > 1 or samples > 1):
@@ -283,12 +258,12 @@ def check_outputs(port, flags, cold, out, server_flags=()):
             for k in range(samples):
                 stem = f"{prefix}_sample{k}"
                 structure(stem + cold_ext, stem + out_ext)
-                compare_json(stem + "_confidences.json")
-                compare_json(stem + "_summary_confidences.json")
+                identical(stem + "_confidences.json")
+                identical(stem + "_summary_confidences.json")
     if "--affinity" in options or os.path.exists(cold_stem + "_affinity.json"):
-        compare_json("_affinity.json")
+        identical("_affinity.json")
         if not problems:
-            detail += "  affinity ok"
+            detail += "  affinity identical"
     return detail, problems
 
 
