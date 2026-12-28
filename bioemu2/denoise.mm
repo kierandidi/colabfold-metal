@@ -40,11 +40,11 @@ void setDynamics(Denoiser& d, float dt, const float* coordsCond) {
   const int T = d.T, Dt = dimW(sc + "single_embed/weight", 0);
   const std::string taus = "w/" + sc + "dt_embed/taus", qf = "w/" + sc + "dt_embed/quality_factors";
   std::vector<float> emb = dampedHarmonic(dt, M.hostF(taus), M.len(taus), M.hostF(qf), M.len(qf));
-  float* de = uploadNew(emb.data(), emb.size());
+  mt::DeviceBufGuard<float> deGuard(uploadNew(emb.data(), emb.size()));
   float* dv = scratch<float>("be2.sc.dt", Dt);
-  linT(de, sc + "dt_embed_to_single/weight", dv, 1, (int)emb.size(), Dt);
+  linT(deGuard.get(), sc + "dt_embed_to_single/weight", dv, 1, (int)emb.size(), Dt);
   be2Run1d("be2_broadcast_add", (size_t)T * Dt, Be2BroadcastAddArgs{d.sc0, dv, (u64)T, (uint)Dt, 0});
-  release(de);
+  deGuard.reset();
   const std::string gt = "w/" + af + "dt_gate_embed/taus", lw = "w/" + af + "dt_gate_log_w";
   if (M.len(gt) != M.len(lw))
     die("BioEmu2: dt_gate_embed/taus (%zu) and dt_gate_log_w (%zu) lengths differ", M.len(gt), M.len(lw));
@@ -59,6 +59,7 @@ void setDynamics(Denoiser& d, float dt, const float* coordsCond) {
 
 Denoiser staticContext(const float* sTrunk, const float* zTrunk, const float* sInputs, int Si, const Tap& tap) {
   Denoiser d; d.T = D_.T; d.N = D_.N; d.Si = Si;
+  struct DenoiserGuard { Denoiser* p; ~DenoiserGuard() { if (p) freeDenoiser(*p); } } guard{&d};
   const int T = d.T, N = d.N;
   const size_t P = (size_t)T * T;
   // the pairwise conditioner
@@ -185,6 +186,7 @@ Denoiser staticContext(const float* sTrunk, const float* zTrunk, const float* sI
     layerNorm(sTrunk, sn2, T, Cs, Wf(SM + "s_trunk_to_a_0/weight"), Wf(SM + "s_trunk_to_a_0/bias"));
     linT(sn2, SM + "s_trunk_to_a_1/weight", d.a0, T, Cs, Dt);
   }
+  guard.p = nullptr;
   return d;
 }
 void freeDenoiser(Denoiser& d) {

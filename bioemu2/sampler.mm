@@ -12,7 +12,10 @@
 #include "bioemu2.h"
 #include "json.h"
 #include "../cpp/af3/src/rigid.cuh"     // (host code: the realigning samplers' weighted Kabsch, shared to the bit)
+#include <climits>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <random>
@@ -81,8 +84,9 @@ std::vector<std::vector<float>> sample(const Denoiser& d, const SamplerSettings&
   const size_t per = (size_t)N * 3;
   // the particles go through the denoiser together, `batch` at a time
   const int batch = std::max(1, std::min(n, BATCH_SAMPLES));
-  float* dx = allocT<float>(per * batch); float* dd = allocT<float>(per * batch);
-  float* dc = comp ? allocT<float>(per * batch) : nullptr;
+  mt::DeviceBufGuard<float> dxGuard(allocT<float>(per * batch)), ddGuard(allocT<float>(per * batch));
+  mt::DeviceBufGuard<float> dcGuard(comp ? allocT<float>(per * batch) : nullptr);
+  float* dx = dxGuard.get(); float* dd = ddGuard.get(); float* dc = dcGuard.get();
   const int steps = (int)levels.size() - 1;
   std::vector<float> stepSigmas(steps);
   for (int i = 0; i < steps; ++i) {
@@ -91,6 +95,7 @@ std::vector<std::vector<float>> sample(const Denoiser& d, const SamplerSettings&
     stepSigmas[i] = (float)(sigma * (1 + gamma));
   }
   setSigmaSchedule(stepSigmas.data(), steps);
+  struct SchedGuard { ~SchedGuard() { setSigmaSchedule(nullptr, 0); } } schedGuard;
   for (int i = 0; i < steps; ++i) {
     const double sigma = levels[i], next = levels[i + 1];
     const double gamma = next > s.gammaMin ? s.gamma0 : 0;
@@ -120,8 +125,7 @@ std::vector<std::vector<float>> sample(const Denoiser& d, const SamplerSettings&
       for (int k = 0; k < N * 3; ++k) x[p][k] = (float)(x[p][k] + f * (x[p][k] - den[p][k]));
     }
   }
-  setSigmaSchedule(nullptr, 0);
-  release(dx); release(dd); if (dc) release(dc);
+  dxGuard.reset(); ddGuard.reset(); dcGuard.reset();
   if (centreEnd) for (auto& v : x) centreMasked(v, mask);
   else for (auto& v : x) for (int a = 0; a < N; ++a) if (!mask[a]) v[a * 3] = v[a * 3 + 1] = v[a * 3 + 2] = 0.f;
   return x;
@@ -186,11 +190,18 @@ void writePdb(const std::string& templatePath, const std::string& out, const std
   std::string line;
   while (std::getline(*in, line)) {
     if ((line.rfind("ATOM", 0) == 0 || line.rfind("HETATM", 0) == 0) && line.size() >= 66) {
-      int atom = (int)lround(atof(line.substr(30, 8).c_str())) * 1000 + (int)lround(atof(line.substr(38, 8).c_str()));
-      if (atom < 0 || (size_t)atom >= nAtoms)
-        die("BioEmu2: %s names atom %d of %zu", templatePath.c_str(), atom, nAtoms);
+      char* e1 = nullptr; char* e2 = nullptr;
+      const double hiD = std::strtod(line.substr(30, 8).c_str(), &e1);
+      const double loD = std::strtod(line.substr(38, 8).c_str(), &e2);
+      if (e1 == nullptr || e2 == nullptr || !std::isfinite(hiD) || !std::isfinite(loD) ||
+          std::fabs(hiD) > 1e9 || std::fabs(loD) > 1e9)
+        die("BioEmu2: %s has invalid template atom index fields", templatePath.c_str());
+      const int64_t atom64 = (int64_t)std::llround(hiD) * 1000LL + (int64_t)std::llround(loD);
+      if (atom64 < 0 || (uint64_t)atom64 >= nAtoms)
+        die("BioEmu2: %s names atom %lld of %zu", templatePath.c_str(), (long long)atom64, nAtoms);
+      const size_t atom = (size_t)atom64;
       char coords[64];
-      snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f", x[(size_t)atom * 3], x[(size_t)atom * 3 + 1], x[(size_t)atom * 3 + 2]);
+      snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f", x[atom * 3], x[atom * 3 + 1], x[atom * 3 + 2]);
       line = line.substr(0, 30) + coords + line.substr(54);
     }
     text += line + "\n";
@@ -226,15 +237,21 @@ void writeConfidences(const std::string& dir, const std::string& pdb, int T, con
   std::vector<int> order;
   order.reserve(tokField->arr.size());
   for (auto& v : tokField->arr) {
-    const int idx = (int)v.num;
-    if (idx < 0 || idx >= T) die("confidence.template.json names token %d out of range [0, %d)", idx, T);
-    order.push_back(idx);
+    if (v.t != Json::NUM || !std::isfinite(v.num) || v.num < 0.0 || v.num >= (double)T || std::floor(v.num) != v.num)
+      die("confidence.template.json has invalid token index");
+    order.push_back((int)v.num);
   }
   const int n = (int)order.size();
   if (n != T) die("confidence.template.json names %d tokens of %d", n, T);
   auto& ids = idsField->arr; auto& res = resField->arr;
   if ((int)ids.size() != T || (int)res.size() != T)
     die("confidence.template.json array lengths (%zu, %zu) disagree with %d tokens", ids.size(), res.size(), T);
+  for (int i = 0; i < n; ++i) {
+    if (ids[i].t != Json::STR) die("confidence.template.json token_chain_ids[%d] is not a string", i);
+    if (res[i].t != Json::NUM || !std::isfinite(res[i].num) ||
+        res[i].num < (double)INT_MIN || res[i].num > (double)INT_MAX || std::floor(res[i].num) != res[i].num)
+      die("confidence.template.json token_res_ids[%d] is not a valid integer", i);
+  }
   if (contacts.size() < (size_t)T * T)
     die("BioEmu2: contact matrix has %zu entries for %d tokens", contacts.size(), T);
   std::string s = "{\"contact_probs\": [";
@@ -248,9 +265,9 @@ void writeConfidences(const std::string& dir, const std::string& pdb, int T, con
     s += "]";
   }
   s += "],\n \"pae\": null,\n \"token_plddts\": null,\n \"atom_plddts\": null,\n \"token_chain_ids\": [";
-  for (int i = 0; i < n; ++i) s += std::string(i ? ", " : "") + "\"" + ids[i].str + "\"";
+  for (int i = 0; i < n; ++i) s += std::string(i ? ", " : "") + "\"" + mt::jsonEscape(ids[i].str) + "\"";
   s += "],\n \"token_res_ids\": [";
-  for (int i = 0; i < n; ++i) s += (i ? ", " : "") + std::to_string((int)res[i].num);
+  for (int i = 0; i < n; ++i) s += (i ? ", " : "") + std::to_string((int)std::llround(res[i].num));
   s += "],\n \"note\": \"BioEmu2 has no confidence head: pLDDT, PAE and pTM are not predicted\"}\n";
   const std::string stem = stemOf(pdb);
   writeWhole(stem + "_confidences.json", s.data(), s.size());

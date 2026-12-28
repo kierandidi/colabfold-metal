@@ -5,6 +5,26 @@
 // ---------------------------------------------------------------- the atoms and their windowed pair
 void atomFeatures(const std::string& p, float* c, size_t N) {
   const int C = dimW(p + "proj_atom_continuous/weight", 0);
+  const int elemRows = dimW(p + "embed_element/weight", 0);
+  const int nameRows[4] = {
+    dimW(p + "embed_atom_name_chars_0/weight", 0), dimW(p + "embed_atom_name_chars_1/weight", 0),
+    dimW(p + "embed_atom_name_chars_2/weight", 0), dimW(p + "embed_atom_name_chars_3/weight", 0),
+  };
+  if (M.len("element") < N || M.len("name_encoding") < N * 4 || M.len("atom_pad_mask") < N)
+    die("BioEmu2: atom feature input arrays shorter than %zu atoms", N);
+  const int* pad = M.hostI("atom_pad_mask");
+  const int* elem = M.hostI("element");
+  const int* names = M.hostI("name_encoding");
+  for (size_t a = 0; a < N; ++a) {
+    if (!pad[a]) continue;
+    if (elem[a] < 0 || elem[a] >= elemRows)
+      die("BioEmu2: element[%zu] = %d out of range [0, %d)", a, elem[a], elemRows);
+    for (int q = 0; q < 4; ++q) {
+      const int ch = names[a * 4 + q];
+      if (ch < 0 || ch >= nameRows[q])
+        die("BioEmu2: name_encoding[%zu][%d] = %d out of range [0, %d)", a, q, ch, nameRows[q]);
+    }
+  }
   run1d("be2_atom_features", N * C,
         Be2AtomFeatArgs{Fin("template_coords"), Fin("charge"), Iin("element"), Iin("name_encoding"), Iin("atom_pad_mask"),
                         Wf(p + "proj_atom_continuous/weight"), Wf(p + "embed_element/weight"),

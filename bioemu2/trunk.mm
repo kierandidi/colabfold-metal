@@ -13,17 +13,41 @@ static const std::string SE = "sequence_embedder/";
 
 int* TOK_START = nullptr;
 void buildTokenStarts(int T, int N) {
+  if (T <= 0 || N <= 0) die("BioEmu2: invalid dimensions T=%d N=%d", T, N);
+  if (M.len("token_idx_at_atom") < (size_t)N || M.len("atom_pad_mask") < (size_t)N)
+    die("BioEmu2: token_idx_at_atom / atom_pad_mask shorter than %d atoms", N);
   const int* tok = M.hostI("token_idx_at_atom"); const int* pad = M.hostI("atom_pad_mask");
   std::vector<int> start(T + 1, -1);
-  int last = -1;
+  int last = -1, lastReal = -1;
+  bool seenPad = false;
   for (int a = 0; a < N; ++a) {
-    if (!pad[a]) continue;
+    if (!pad[a]) { seenPad = true; continue; }
+    if (seenPad) die("BioEmu2: real atom %d follows padding atom", a);
     if (tok[a] < 0 || tok[a] >= T) die("BioEmu2: token_idx_at_atom[%d] = %d out of range [0, %d)", a, tok[a], T);
     if (tok[a] < last) die("BioEmu2: a token's atoms are not contiguous");
     if (tok[a] != last) { for (int t = last + 1; t <= tok[a]; ++t) start[t] = a; last = tok[a]; }
+    lastReal = a;
   }
-  int real = 0; for (int a = 0; a < N; ++a) real += pad[a] != 0;
-  for (int t = last + 1; t <= T; ++t) start[t] = real;
+  const int end = lastReal + 1;
+  for (int t = last + 1; t <= T; ++t) start[t] = end;
+  if (M.len("token_center_atom_index") < (size_t)T)
+    die("BioEmu2: token_center_atom_index has %zu entries for %d tokens", M.len("token_center_atom_index"), T);
+  const int* centre = M.hostI("token_center_atom_index");
+  for (int t = 0; t < T; ++t) {
+    if (centre[t] < 0 || centre[t] >= N)
+      die("BioEmu2: token_center_atom_index[%d] = %d out of range [0, %d)", t, centre[t], N);
+  }
+  const size_t stTotal = (size_t)D_.S * (size_t)T;
+  if (M.len("msa") < stTotal)
+    die("BioEmu2: msa has %zu entries for %d x %d", M.len("msa"), D_.S, T);
+  const int msaCols = dimW(SE + "msa_module/msa_proj/weight", 1);
+  if (msaCols < 36) die("BioEmu2: msa_proj weight has %d cols (need >= 36)", msaCols);
+  const int msaMax = msaCols - 3;
+  const int* msa = M.hostI("msa");
+  for (size_t st = 0; st < stTotal; ++st) {
+    if (msa[st] < 0 || msa[st] >= msaMax)
+      die("BioEmu2: msa[%zu] = %d out of range [0, %d)", st, msa[st], msaMax);
+  }
   if (TOK_START) release(TOK_START);
   TOK_START = uploadNew(start.data(), start.size());
 }
@@ -49,9 +73,8 @@ void trunkInit(const float* sInputs, int Si, float* sInit, float* zInit, const T
         die("BioEmu2: method_feature[%d] = %d out of range [0, %d)", i, meth[i], methLimit);
       std::copy(emb + (size_t)meth[i] * Cs, emb + (size_t)(meth[i] + 1) * Cs, rows.begin() + (size_t)i * Cs);
     }
-    float* d = uploadNew(rows.data(), rows.size());
-    add(sInit, d, rows.size());
-    release(d);
+    mt::DeviceBufGuard<float> dGuard(uploadNew(rows.data(), rows.size()));
+    add(sInit, dGuard.get(), rows.size());
   }
   float* rows = scratch<float>("be2.zi.rows", (size_t)T * C); float* cols = scratch<float>("be2.zi.cols", (size_t)T * C);
   if (HALF) {

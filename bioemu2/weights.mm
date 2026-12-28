@@ -42,7 +42,14 @@ void loadBlobAsBundle(const std::string& dir, const std::function<bool(const std
     if (it == shapes.end()) die("BioEmu2: %s is not af3-any-model's bioemu2 blob (no %s)", dir.c_str(), n.c_str());
     return it->second;
   };
-  auto count = [](const std::vector<long long>& s) { size_t n = 1; for (long long d : s) n *= (size_t)d; return n; };
+  auto count = [](const std::vector<long long>& s) {
+    size_t n = 1;
+    for (long long d : s) {
+      if (d < 0 || (d > 0 && n > SIZE_MAX / (size_t)d)) die("BioEmu2: weight tensor shape overflow");
+      n *= (size_t)d;
+    }
+    return n;
+  };
   const std::vector<std::string> stacks = {"sequence_embedder/msa_module/layers/", "sequence_embedder/pairmixer_module/layers/",
                                            "structure_module/layers/"};
   struct PairStack { std::string stack, tag, transition; };
