@@ -193,7 +193,7 @@ int foldInput(const Opts& given) {
   // --save-distogram: <stem>_distogram.npy, the head's probabilities - the file cf-af3 and cf-af2 write; --distogram-logits:
   // <stem>_distogram_logits.npy, the logits (cuda/ef2's)
   const std::string stem = outStem(o.out);
-  if ((opts.distogramProbs || opts.distogram) && o.out != "/dev/null")
+  if ((opts.distogramProbs || opts.distogram) && !mt::isNullOutput(o.out))
     saveDistogram(z, T, C, opts.distogram ? stem + "_distogram_logits.npy" : "", opts.distogramProbs ? stem + "_distogram.npy" : "");
   releaseScratch({"dg."});
   if (!o.frames.empty() && !contacts.empty()) {
@@ -239,8 +239,8 @@ int foldInput(const Opts& given) {
       }
       char name[64]; snprintf(name, sizeof name, "/frame-%04d-%04d.pdb", step, steps);
       std::string path = o.frames + name;
-      writePdb(o.dir + "/pdb.template", path + ".tmp", moved);
-      rename((path + ".tmp").c_str(), path.c_str());
+      if (!writePdbFrame(o.dir + "/pdb.template", path, moved))
+        fprintf(stderr, "ef2: cannot write %s (skipping frame)\n", path.c_str());
     };
   }
   if (o.profile) profileStart();
@@ -265,25 +265,31 @@ int foldInput(const Opts& given) {
   // sample 0's call, which then runs exactly as a one-sample fold's, and each later sample gets a fresh z from it)
   const int* asymH = M.hostI("asym_id"); bool chains = false; for (int t = 1; t < T; ++t) chains |= asymH[t] != asymH[0];
   auto rankScore = [&](const Confidence& c) { return chains ? 0.8 * c.iptm + 0.2 * c.ptm : c.ptm; };
-  const bool writing = o.out != "/dev/null";
+  const bool writing = !mt::isNullOutput(o.out);
   std::vector<float> zCopy; if (NSAMP > 1) zCopy = download(z, (size_t)T * T * C);
   Confidence conf; int best = 0;
+  bool haveBest = false;
+  double bestRank = -INFINITY;
   for (int k = 0; k < NSAMP; ++k) {
     if (k) { zGuard.reset(uploadNew(zCopy.data(), zCopy.size())); upload(xd, moreCoords[k - 1].data(), (size_t)A * 12); }
     float* zRaw = zGuard.take();
     z = nullptr;
     Confidence c = confidenceHead(T, A, zRaw, sInputs, Si, xd, opts.scores && writing);
     if (NSAMP == 1) { conf = std::move(c); break; }
+    const double rs = rankScore(c);
     printf("  sample %d: mean pLDDT %.2f  pTM %.4f", k, 100 * c.meanPlddt, c.ptm);
     if (chains) printf("  ipTM %.4f", c.iptm);
-    printf("  ranking %.4f\n", rankScore(c));
+    printf("  ranking %.4f\n", rs);
     if (writing) {
       const std::string nm = stem + "_sample" + std::to_string(k) + o.out.substr(stem.size());
       std::vector<float> bk(A); for (int a = 0; a < A; ++a) bk[a] = 100.f * c.plddtAtom[a];
       writePdb(o.dir + "/pdb.template", nm, k ? moreCoords[k - 1] : coords, &bk);
       writeConfidences(nm, T, c, contacts);
     }
-    if (k == 0 || rankScore(c) > rankScore(conf)) { conf = std::move(c); best = k; }
+    if (k == 0 || (std::isfinite(rs) && (!haveBest || rs > bestRank))) {
+      conf = std::move(c); best = k;
+      if (std::isfinite(rs)) { haveBest = true; bestRank = rs; }
+    }
   }
   zCopy = {};
   if (NSAMP > 1) { printf("best: sample %d\n", best); if (best) coords = moreCoords[best - 1]; }
@@ -296,8 +302,8 @@ int foldInput(const Opts& given) {
   if (chains) printf("  ipTM %.4f", conf.iptm);
   printf("\n");
   writePdb(o.dir + "/pdb.template", o.out, coords, &bf);
-  if (o.out != "/dev/null") writeConfidences(o.out, T, conf, contacts);   // (as af3's: no <stem>_*.json beside /dev/null)
-  if (!conf.pairChainsIptm.empty()) {      // --confidence-arrays: cuda/ef2's five .npy beside the fold
+  if (writing) writeConfidences(o.out, T, conf, contacts);   // (as af3's: no <stem>_*.json beside /dev/null)
+  if (writing && !conf.pairChainsIptm.empty()) {      // --confidence-arrays: cuda/ef2's five .npy beside the fold
     const size_t nc = (size_t)std::lround(std::sqrt((double)conf.pairChainsIptm.size()));
     auto npy = [&](const std::string& name, const std::vector<float>& v, const std::vector<size_t>& shape) {
       FILE* f = openNpy(stem + name, shape);
@@ -367,10 +373,11 @@ int foldMain(int argc, char** argv) {
     else if (!strcmp(a, "--fast") || !strcmp(a, "--no-fp8") || !strncmp(a, "--warm=", 7)) {}
     else { fprintf(stderr, "unknown flag %s\n", a); return 1; }
   }
-  if (o.saveEmbeddings && (!serveDir.empty() || !o.frames.empty() || o.out == "/dev/null")) {
+  if (o.saveEmbeddings && (!serveDir.empty() || !o.frames.empty() || mt::isNullOutput(o.out))) {
     fprintf(stderr, "embedding export requires one local job with fixed passes and an output prefix\n");   // (cuda/ef2's)
     return 1;
   }
+  if (serveDir.empty() && !o.frames.empty() && !mt::framesDirReady(o.frames)) return 1;
   if (o.embeddingsOnly && (o.options.distogram || o.options.distogramProbs || o.options.scores)) {   // (it stops at the trunk)
     fprintf(stderr, "--embeddings-only stops before the distogram and the confidence head: no --distogram-logits, "
                     "--save-distogram or --confidence-arrays\n");
@@ -454,6 +461,7 @@ int foldMain(int argc, char** argv) {
       }
       if (badFlag) return 1;               // (the job fails; the server stays up)
       if (jobDefaults && !jobPasses) j.passes = RUN_DEFAULT_PASSES;
+      if (!j.frames.empty() && !mt::framesDirReady(j.frames)) return 1;
       M.loadInput(input); loadChainNames(input);   // (the job's chain ids, which the output files name chains by: cpp/structure.h)
       int code = foldInput(j);
       M.unloadInput();

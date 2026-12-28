@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
+#include <unistd.h>
 
 static std::string CACHED_PDB_TEMPLATE_PATH, CACHED_PDB_TEMPLATE_TEXT;
 static bool HAS_CACHED_PDB_TEMPLATE = false;
@@ -22,7 +23,7 @@ void cachePdbTemplate(const std::string& templatePath) {
   }
 }
 
-void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x, const std::vector<float>* bfactor) {
+static std::string formatPdb(const std::string& templatePath, const std::vector<float>& x, const std::vector<float>* bfactor) {
   std::istringstream cached;
   std::ifstream fileIn;
   std::istream* in = nullptr;
@@ -34,32 +35,53 @@ void writePdb(const std::string& templatePath, const std::string& out, const std
     if (!fileIn) die("no %s (the featuriser writes it)", templatePath.c_str());
     in = &fileIn;
   }
-  FILE* f = mt::openOut(out);
+  std::string text;
+  if (HAS_CACHED_PDB_TEMPLATE && templatePath == CACHED_PDB_TEMPLATE_PATH) text.reserve(CACHED_PDB_TEMPLATE_TEXT.size() + 64);
   std::string line;
   while (std::getline(*in, line)) {
     if ((line.rfind("ATOM", 0) == 0 || line.rfind("HETATM", 0) == 0) && line.size() >= 66) {
-      char* e1 = nullptr; char* e2 = nullptr;
-      const double hiD = std::strtod(line.substr(30, 8).c_str(), &e1);
-      const double loD = std::strtod(line.substr(38, 8).c_str(), &e2);
-      if (e1 == nullptr || e2 == nullptr || !std::isfinite(hiD) || !std::isfinite(loD) ||
-          std::fabs(hiD) > 1e9 || std::fabs(loD) > 1e9) {
-        fclose(f);
+      double hiD = 0.0, loD = 0.0;
+      if (!mt::parseTemplateField(line.substr(30, 8), hiD) ||
+          !mt::parseTemplateField(line.substr(38, 8), loD))
         die("%s: invalid template atom index fields", templatePath.c_str());
-      }
       const int64_t atom64 = (int64_t)std::llround(hiD) * 1000LL + (int64_t)std::llround(loD);
-      if (atom64 < 0 || (uint64_t)atom64 >= x.size() / 3 || (bfactor && (uint64_t)atom64 >= bfactor->size())) {
-        fclose(f);
+      if (atom64 < 0 || (uint64_t)atom64 >= x.size() / 3 || (bfactor && (uint64_t)atom64 >= bfactor->size()))
         die("%s: atom index %lld out of range for %zu atoms", templatePath.c_str(), (long long)atom64, x.size() / 3);
-      }
       const size_t atom = (size_t)atom64;
       char coords[64];
       snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f  1.00%6.2f", x[atom * 3], x[atom * 3 + 1], x[atom * 3 + 2],
                bfactor ? (*bfactor)[atom] : 0.0);
       line = line.substr(0, 30) + coords + line.substr(66);
     }
-    fprintf(f, "%s\n", line.c_str());
+    text += line;
+    text += '\n';
+  }
+  return text;
+}
+
+void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x, const std::vector<float>* bfactor) {
+  const std::string text = formatPdb(templatePath, x, bfactor);
+  if (mt::isNullOutput(out)) return;
+  FILE* f = mt::openOut(out);
+  if (fwrite(text.data(), 1, text.size(), f) != text.size()) {
+    fclose(f);
+    die("cannot write %s", out.c_str());
   }
   mt::closeOut(f, out);
+}
+
+bool writePdbFrame(const std::string& templatePath, const std::string& out, const std::vector<float>& x) {
+  const std::string text = formatPdb(templatePath, x, nullptr);
+  const std::string tmp = out + ".tmp";
+  FILE* f = fopen(tmp.c_str(), "wb");
+  if (!f) return false;
+  const bool ok = fwrite(text.data(), 1, text.size(), f) == text.size() && !ferror(f);
+  const bool closed = fclose(f) == 0;
+  if (!ok || !closed || rename(tmp.c_str(), out.c_str()) != 0) {
+    unlink(tmp.c_str());
+    return false;
+  }
+  return true;
 }
 
 // a square matrix as the confidence files write it: rows "[a, b, ...]" joined by ",\n  ", two decimals
@@ -70,7 +92,7 @@ static void appendMatrix2(std::string& j, const float* m, int L) {
     j += i ? ",\n  [" : "[";
     for (int c = 0; c < L; ++c) {
       if (c) j += ", ";
-      char b[32]; int n = snprintf(b, sizeof b, "%.2f", m[(size_t)i * L + c]); j.append(b, n);
+      mt::appendJsonFloat(j, m[(size_t)i * L + c], "%.2f");
     }
     j += "]";
   }
@@ -91,7 +113,7 @@ void writeConfidences(const std::string& pdb, int T, const Confidence& conf, con
     fwrite(j.data(), 1, j.size(), f);
   }
   fprintf(f, ",\n \"token_plddts\": [");
-  for (int i = 0; i < T; ++i) fprintf(f, "%s%.2f", i ? ", " : "", 100.f * conf.plddtToken[i]);
+  for (int i = 0; i < T; ++i) { if (i) fputs(", ", f); mt::writeJsonFloat(f, 100.f * conf.plddtToken[i], "%.2f"); }
   fprintf(f, "],\n \"token_chain_ids\": [");
   for (int i = 0; i < T; ++i) fprintf(f, "%s\"%s\"", i ? ", " : "", chainId(asym[i] - first + 1).c_str());
   fprintf(f, "],\n \"token_res_ids\": [");
@@ -100,7 +122,7 @@ void writeConfidences(const std::string& pdb, int T, const Confidence& conf, con
   mt::closeOut(f, stem + "_confidences.json");
   f = mt::openOut(stem + "_summary_confidences.json");
   // the chain-level fields as cuda/ef2 writes them - AlphaFold 3's (ptm.h) - chains in asym id order
-  auto num = [&](double v) { if (std::isfinite(v)) fprintf(f, "%.4f", v); else fprintf(f, "null"); };
+  auto num = [&](double v) { mt::writeJsonFloat(f, v, "%.4f"); };
   const int nc = (int)conf.chainPtm.size();
   fprintf(f, "{\"chain_ptm\": [");
   for (int a = 0; a < nc; ++a) { if (a) fprintf(f, ", "); num(conf.chainPtm[a]); }
@@ -116,9 +138,11 @@ void writeConfidences(const std::string& pdb, int T, const Confidence& conf, con
     for (int b = 0; b < nc; ++b) { if (b) fprintf(f, ", "); num(conf.chainPair[(size_t)a * nc + b]); }
     fprintf(f, "]");
   }
-  fprintf(f, "], ");
-  if (chains) fprintf(f, "\"ptm\": %.4f, \"iptm\": %.4f, \"mean_plddt\": %.2f}\n", conf.ptm, conf.iptm, 100 * conf.meanPlddt);
-  else fprintf(f, "\"ptm\": %.4f, \"iptm\": null, \"mean_plddt\": %.2f}\n", conf.ptm, 100 * conf.meanPlddt);
+  fprintf(f, "], \"ptm\": "); num(conf.ptm);
+  fputs(", \"iptm\": ", f);
+  if (chains) num(conf.iptm); else fputs("null", f);
+  fputs(", \"mean_plddt\": ", f); mt::writeJsonFloat(f, 100.0 * conf.meanPlddt, "%.2f");
+  fputs("}\n", f);
   mt::closeOut(f, stem + "_summary_confidences.json");
 }
 

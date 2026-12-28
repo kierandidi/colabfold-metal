@@ -128,6 +128,7 @@ int oracleArm(const Opts& o, int Si) {
 int foldInput(const Opts& given) {
   // --seed, else the job's modelSeeds[0] (the featuriser's job.seed, af3's rule), else 0
   Opts o = given;
+  if (!o.frames.empty() && !mt::framesDirReady(o.frames)) return 1;
   if (!o.seedGiven && M.has("job.seed")) o.seed = (uint64_t)M.meta("job.seed");
   double t0 = now();
   const int T = (int)M.meta("meta/tokens"), N = (int)M.meta("meta/atoms"), S = (int)M.meta("meta/msa_rows");
@@ -231,10 +232,12 @@ int foldInput(const Opts& given) {
     memReport("sampler");
     printf("sampler %.1f ms (%d sample(s), %d steps)\n", ms(t0), (int)out.size(), ss.steps);
     if (o.profile) profileReport("sampler", 2000);
-    const std::string stem = o.out.size() > 4 && o.out.substr(o.out.size() - 4) == ".pdb" ? o.out.substr(0, o.out.size() - 4) : o.out;
-    for (size_t k = 0; k < out.size(); ++k)
-      writePdb(o.dir + "/pdb.template", k == 0 ? o.out : stem + "_sample-" + std::to_string(k) + ".pdb", out[k]);
-    writeConfidences(o.dir, o.out, T, contacts);
+    if (!mt::isNullOutput(o.out)) {
+      const std::string stem = o.out.size() > 4 && o.out.substr(o.out.size() - 4) == ".pdb" ? o.out.substr(0, o.out.size() - 4) : o.out;
+      for (size_t k = 0; k < out.size(); ++k)
+        writePdb(o.dir + "/pdb.template", k == 0 ? o.out : stem + "_sample-" + std::to_string(k) + ".pdb", out[k]);
+      writeConfidences(o.dir, o.out, T, contacts);
+    }
     printf("-> %s%s\n", o.out.c_str(), out.size() > 1 ? (" (+" + std::to_string(out.size() - 1) + " more samples)").c_str() : "");
   }
   dGuard.p = nullptr;
@@ -322,6 +325,7 @@ int foldMain(int argc, char** argv) {
   if (blob.empty()) { fprintf(stderr, "--weights=<af3-any-model's bioemu2 blob directory>\n"); return 1; }
   if (samplerRefused(o)) return 1;
   if (o.steps < 2) { fprintf(stderr, "BioEmu2 samples with at least 2 steps, got %d\n", o.steps); return 1; }
+  if (serveDir.empty() && !o.frames.empty() && !mt::framesDirReady(o.frames)) return 1;
   if (o.profile) setProfiling(true);
   const double tStart = now();
   setSource("bioemu2", PORT_SOURCE);
@@ -352,6 +356,7 @@ int foldMain(int argc, char** argv) {
       }
       if (samplerRefused(j)) return 1;
       if (j.steps < 2) { fprintf(stderr, "Error: BioEmu2 samples with at least 2 steps, got %d\n", j.steps); return 1; }
+      if (!j.frames.empty() && !mt::framesDirReady(j.frames)) return 1;
       M.loadInput(input);
       const int code = foldInput(j);
       mt::sync();

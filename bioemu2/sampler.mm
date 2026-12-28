@@ -190,11 +190,9 @@ void writePdb(const std::string& templatePath, const std::string& out, const std
   std::string line;
   while (std::getline(*in, line)) {
     if ((line.rfind("ATOM", 0) == 0 || line.rfind("HETATM", 0) == 0) && line.size() >= 66) {
-      char* e1 = nullptr; char* e2 = nullptr;
-      const double hiD = std::strtod(line.substr(30, 8).c_str(), &e1);
-      const double loD = std::strtod(line.substr(38, 8).c_str(), &e2);
-      if (e1 == nullptr || e2 == nullptr || !std::isfinite(hiD) || !std::isfinite(loD) ||
-          std::fabs(hiD) > 1e9 || std::fabs(loD) > 1e9)
+      double hiD = 0.0, loD = 0.0;
+      if (!mt::parseTemplateField(line.substr(30, 8), hiD) ||
+          !mt::parseTemplateField(line.substr(38, 8), loD))
         die("BioEmu2: %s has invalid template atom index fields", templatePath.c_str());
       const int64_t atom64 = (int64_t)std::llround(hiD) * 1000LL + (int64_t)std::llround(loD);
       if (atom64 < 0 || (uint64_t)atom64 >= nAtoms)
@@ -215,6 +213,7 @@ static std::string stemOf(const std::string& pdb) {
 // <stem>_confidences.json and <stem>_summary_confidences.json in AlphaFold 3's layout: the contact probabilities and the
 // token ids in the job's token order - and NO pLDDT, PAE or pTM, which the checkpoint has no head for: null, not invented
 void writeConfidences(const std::string& dir, const std::string& pdb, int T, const std::vector<float>& contacts) {
+  if (mt::isNullOutput(pdb)) return;
   std::string rawJson;
   if (HAS_CACHED_CONF && dir == CACHED_DIR) {
     rawJson = CACHED_CONF_TEMPLATE;
@@ -255,12 +254,11 @@ void writeConfidences(const std::string& dir, const std::string& pdb, int T, con
   if (contacts.size() < (size_t)T * T)
     die("BioEmu2: contact matrix has %zu entries for %d tokens", contacts.size(), T);
   std::string s = "{\"contact_probs\": [";
-  char b[32];
   for (int i = 0; i < n; ++i) {
     s += i ? ",\n  [" : "[";
     for (int k = 0; k < n; ++k) {
-      snprintf(b, sizeof b, "%s%.2f", k ? ", " : "", contacts[(size_t)order[i] * T + order[k]]);
-      s += b;
+      if (k) s += ", ";
+      mt::appendJsonFloat(s, contacts[(size_t)order[i] * T + order[k]], "%.2f");
     }
     s += "]";
   }

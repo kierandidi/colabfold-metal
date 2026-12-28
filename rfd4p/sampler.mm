@@ -12,6 +12,7 @@
 // device each step from the current coordinates, which is the one feature that cannot be frozen or replayed.
 #include "rfd4p.h"
 #include "design.h"
+#include "host.h"
 #include <filesystem>
 // 🔴 THE SCHEDULES AND THE RANDOM SOURCE COME FROM cuda/rfd4p's OWN HOST HEADER, not from a second transcription
 // of flow.js. `cuda/rfd4p/src/schedule.h` is plain C++ - no CUDA in it - and carries the time schedules, the
@@ -810,7 +811,7 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
     // 🔴 ONE FILE A DESIGN, NUMBERED FROM ONE, and the plain name kept for a single design: a campaign that
     // overwrote its own output would report N designs and leave the last.
     std::string path = outPath;
-    if (std::max(designs, 1) > 1) {
+    if (!mt::isNullOutput(outPath) && std::max(designs, 1) > 1) {
       // (a dot in a directory's name is not an extension: ./out/design numbers as ./out/design_2 - colabfold-cuda cdb939f)
       size_t dot = outPath.find_last_of('.');
       if (dot != std::string::npos && outPath.find_last_of('/') != std::string::npos && dot < outPath.find_last_of('/')) dot = std::string::npos;
@@ -910,7 +911,7 @@ int generate(const std::string& genDir, const std::string& outPath, int designs,
     // 🔴 AND WHAT UPSTREAM'S EVALUATION WOULD SAY ABOUT IT: the design metrics under the job's own
     // `metrics_tags`, and the pre-oracle verdict - over the records just written, not a second reading of the
     // file. One file a design, numbered as the designs are.
-    if (!metricsPath.empty()) {
+    if (!metricsPath.empty() && !mt::isNullOutput(metricsPath)) {
       std::string mpath = metricsPath;
       if (design > 0) {
         size_t dot = mpath.rfind('.');
