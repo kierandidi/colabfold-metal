@@ -313,8 +313,8 @@ int foldInput(const std::string& dir, Options o) {
   // ranks best (cuda/af3's npyPath), so the arrays are the written structure's trunk's
   std::vector<std::string> pending;
   auto npyPath = [&](const std::string& name) { if (gi == 0) return name; pending.push_back(name); return name + ".part"; };
-  if (o.saveDistogram && o.out != "/dev/null") saveDistogram(t, npyPath(stem + "_distogram.npy"));
-  if (o.saveEmbeddings && o.out != "/dev/null") {
+  if (o.saveDistogram && !mt::isNullOutput(o.out)) saveDistogram(t, npyPath(stem + "_distogram.npy"));
+  if (o.saveEmbeddings && !mt::isNullOutput(o.out)) {
     const size_t nt = t.n;
     std::vector<float> single = download(t.single, nt * t.Cs), pair = download(t.pair, nt * nt * t.C);
     for (auto [name, data, shape] : {std::tuple{npyPath(stem + "_single_embeddings.npy"), &single, std::vector<size_t>{nt, (size_t)t.Cs}},
@@ -535,7 +535,7 @@ int foldMain(int argc, char** argv) {
   if (o.embeddingsOnly && (!o.frames.empty() || !serveDir.empty() || o.saveDistogram)) {
     fprintf(stderr, "--embeddings-only requires no frames, no server and no distogram\n"); return 1;
   }
-  if (o.embeddingsOnly && o.out == "/dev/null") { fprintf(stderr, "--embeddings-only needs unique output paths on disk\n"); return 1; }
+  if (o.embeddingsOnly && mt::isNullOutput(o.out)) { fprintf(stderr, "--embeddings-only needs unique output paths on disk\n"); return 1; }
   if (af3Defaults) { if (!setR) o.recycles = 10; if (!setS) o.samples = 5; }
   if (modelDefaults && !applyRunDefaults(family, setR, setS, setSteps, o)) return 1;
   if (o.embeddingsOnly && o.samples != 1) {

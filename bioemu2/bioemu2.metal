@@ -134,8 +134,8 @@ kernel void be2_window_attention(constant Be2WindowAttnArgs& a [[buffer(0)]], ui
     for (int d = 0; d < HD; ++d) l += q[d] * sk[j][d];
     l += b[j];
     float nm = max(mx, l);
-    float f = (mx == -INFINITY || nm == -INFINITY) ? 0.f : exp(mx - nm);
-    float e = (nm == -INFINITY) ? 0.f : exp(l - nm);
+    float f = (mx == -INFINITY) ? 0.f : exp(mx - nm);
+    float e = (l == -INFINITY) ? 0.f : exp(l - nm);
     sum = sum * f + e;
     for (int d = 0; d < HD; ++d) acc[d] = acc[d] * f + e * sv[j][d];
     mx = nm;
@@ -144,14 +144,14 @@ kernel void be2_window_attention(constant Be2WindowAttnArgs& a [[buffer(0)]], ui
   for (ushort o = 1; o < SPLIT; o <<= 1) {
     float om = simd_shuffle_xor(mx, o), os = simd_shuffle_xor(sum, o);
     float nm = max(mx, om);
-    float f = (mx == -INFINITY || nm == -INFINITY) ? 0.f : exp(mx - nm);
-    float fo = (om == -INFINITY || nm == -INFINITY) ? 0.f : exp(om - nm);
+    float f = (mx == -INFINITY) ? 0.f : exp(mx - nm);
+    float fo = (om == -INFINITY) ? 0.f : exp(om - nm);
     sum = sum * f + os * fo;
     for (int d = 0; d < HD; ++d) { float oa = simd_shuffle_xor(acc[d], o); acc[d] = acc[d] * f + oa * fo; }
     mx = nm;
   }
   if (part == 0) {
-    for (int d = 0; d < HD; ++d) a.out[qa * D + h * HD + d] = sum > 0.f ? acc[d] / sum : 0.f;
+    for (int d = 0; d < HD; ++d) a.out[qa * D + h * HD + d] = sum == 0.f ? 0.f : acc[d] / sum;
   }
 }
 // the fast arm's sliding-window attention: qkvg [rows][4D] in half, K/V staged in half (16 KB, half the threadgroup limit)
@@ -225,7 +225,7 @@ kernel void be2_window_attention_h(constant Be2WindowAttnHArgs& a [[buffer(0)]],
     thread auto& e = sc[j].thread_elements();
     thread auto& pe = p[j].thread_elements();
     _Pragma("clang loop unroll(full)") for (int t = 0; t < 2; ++t) {
-      float v = (mx == -INFINITY || e[t] == -INFINITY) ? 0.f : exp2(e[t] - mx);
+      float v = (e[t] == -INFINITY) ? 0.f : exp2(e[t] - mx);
       sum += v;
       pe[t] = (half)v;
     }
@@ -243,7 +243,7 @@ kernel void be2_window_attention_h(constant Be2WindowAttnHArgs& a [[buffer(0)]],
   const ulong qa = base + w * Q + qi;
   device const half* g = a.qkvg + qa * 4 * D + 3 * D + h * HD;
   device half* out = a.out + qa * D + h * HD;
-  const float inv = sum > 0.f ? 1.f / sum : 0.f;
+  const float inv = sum == 0.f ? 0.f : 1.f / sum;
   _Pragma("clang loop unroll(full)") for (int c = 0; c < DF; ++c) {
     thread auto& oe = o[c].thread_elements();
     const int d = c * 8 + sn;
@@ -271,15 +271,15 @@ kernel void be2_token_attention(LF_ARGS(Be2TokenAttnArgs)) {
     float l = 0; for (uint d = 0; d < HD; ++d) l += (qr[d] + a.qBias[h * HD + d]) * kr[d];
     l = l * scale + b[j];
     float nm = max(mx, l);
-    float f = (mx == -INFINITY || nm == -INFINITY) ? 0.f : exp(mx - nm);
-    float e = (nm == -INFINITY) ? 0.f : exp(l - nm);
+    float f = (mx == -INFINITY) ? 0.f : exp(mx - nm);
+    float e = (l == -INFINITY) ? 0.f : exp(l - nm);
     sum = sum * f + e;
     device const float* vr = kr + D;
     for (uint d = 0; d < HD; ++d) acc[d] = acc[d] * f + e * vr[d];
     mx = nm;
   }
   device float* o = a.out + ((ulong)s * a.T + i) * D + h * HD;
-  for (uint d = 0; d < HD; ++d) o[d] = sum > 0.f ? acc[d] / sum : 0.f;
+  for (uint d = 0; d < HD; ++d) o[d] = sum == 0.f ? 0.f : acc[d] / sum;
 }
 
 // ---------------------------------------------------------------- elementwise
