@@ -4,6 +4,10 @@
 // Boltz-2's bond-type embedding index from the port's bond code (1 single .. 4 aromatic, 5 covalent; 0 none): genuine
 // Boltz-2 feeds bond_type_ids + 1 (boltz/data/tokenize/boltz2.py), af3-any-model's model (orders + 1); cuda/af3's trunk.cuh
 inline int boltzBondType(int code) { return code > 0 && code < 6 ? code + 1 : 0; }
+// Boltz-2 cyclic relative residue-index wrap (matches PyTorch torch.round half-to-even via rint; cuda/af3/src/cyclic_policy.h)
+inline int wrapBoltz2Cyclic(int dRes, float p) {
+  return (p > 0.f && isfinite(p)) ? (int)((float)dRes - p * rint((float)dRes / p)) : dRes;
+}
 
 // ---------------------------------------------------------------- derived weights
 kernel void af3_concat_part(LF_ARGS(ConcatPartArgs)) {
@@ -160,7 +164,9 @@ kernel void af3_relenc(LF_ARGS(RelEncArgs)) {
     uint ij = lf_udiv((uint)t, C4), c4 = (uint)t - ij * C4, i = lf_udiv(ij, a.n), j = ij - i * a.n;
     const int maxIdx = 32, maxChain = 2, positionBins = 2 * maxIdx + 2;
     bool sameChain = a.r.asym[i] == a.r.asym[j], sameEntity = a.r.ent[i] == a.r.ent[j];
-    int c0 = sameChain ? clamp(a.r.ri[i] - a.r.ri[j] + maxIdx, 0, 2 * maxIdx) : 2 * maxIdx + 1;
+    int dRes = a.r.ri[i] - a.r.ri[j];
+    if (sameChain && a.r.cyc) dRes = wrapBoltz2Cyclic(dRes, a.r.cyc[j]);
+    int c0 = sameChain ? clamp(dRes + maxIdx, 0, 2 * maxIdx) : 2 * maxIdx + 1;
     bool sameResidue = sameChain && a.r.ri[i] == a.r.ri[j];
     int c1 = positionBins + (sameResidue ? clamp(a.r.ti[i] - a.r.ti[j] + maxIdx, 0, 2 * maxIdx) : 2 * maxIdx + 1);
     int c3 = positionBins * 2 + 1 + (sameEntity ? clamp(a.r.sym[i] - a.r.sym[j] + maxChain, 0, 2 * maxChain) : 2 * maxChain + 1);
@@ -174,7 +180,9 @@ kernel void af3_relenc(LF_ARGS(RelEncArgs)) {
   uint ij = lf_udiv((uint)t, a.C), c = (uint)t - ij * a.C, i = lf_udiv(ij, a.n), j = ij - i * a.n;
   const int maxIdx = 32, maxChain = 2, positionBins = 2 * maxIdx + 2;
   bool sameChain = a.r.asym[i] == a.r.asym[j], sameEntity = a.r.ent[i] == a.r.ent[j];
-  int c0 = sameChain ? clamp(a.r.ri[i] - a.r.ri[j] + maxIdx, 0, 2 * maxIdx) : 2 * maxIdx + 1;
+  int dRes = a.r.ri[i] - a.r.ri[j];
+  if (sameChain && a.r.cyc) dRes = wrapBoltz2Cyclic(dRes, a.r.cyc[j]);
+  int c0 = sameChain ? clamp(dRes + maxIdx, 0, 2 * maxIdx) : 2 * maxIdx + 1;
   bool sameResidue = sameChain && a.r.ri[i] == a.r.ri[j];
   int c1 = positionBins + (sameResidue ? clamp(a.r.ti[i] - a.r.ti[j] + maxIdx, 0, 2 * maxIdx) : 2 * maxIdx + 1);
   int c3 = positionBins * 2 + 1 + (sameEntity ? clamp(a.r.sym[i] - a.r.sym[j] + maxChain, 0, 2 * maxChain) : 2 * maxChain + 1);
@@ -1434,6 +1442,7 @@ kernel void af3_target_feat_sum(LF_ARGS(TargetFeatSumArgs)) {
   if (a.dnRes && a.isDna && a.isDna[token] != 0) v += (aa == 30 ? a.dnRes[c] : 0.f) + a.profile[token * 31 + 30] * a.dnProf[c];
   int mol = a.isLigand && a.isLigand[token] ? 3 : a.isRna && a.isRna[token] ? 2 : a.isDna && a.isDna[token] ? 1 : 0;
   v += a.wMol[mol * a.C + c];
+  if (a.cyc && a.wCyclic && a.cyc[token] > 0.f) v += min(a.cyc[token], 1.f) * a.wCyclic[c];
   v += a.wMethod[1 * a.C + c];                  // x-ray diffraction, the default method
   v += a.wMod[(a.isModified && a.isModified[token] ? 1 : 0) * a.C + c];
   a.tf[t] += v;
@@ -1450,7 +1459,9 @@ kernel void af3_pair_features(LF_ARGS(PairFeatArgs)) {
   if (c < a.Czt) { a.out[t] = a.trunkPair[ij * a.Czt + c]; return; }
   int k = (int)c - (int)a.Czt;
   bool sameChain = a.r.asym[i] == a.r.asym[j], sameEntity = a.r.ent[i] == a.r.ent[j];
-  int c0 = sameChain ? clamp(a.r.ri[i] - a.r.ri[j] + maxIdx, 0, 2 * maxIdx) : 2 * maxIdx + 1;
+  int dRes = a.r.ri[i] - a.r.ri[j];
+  if (sameChain && a.r.cyc) dRes = wrapBoltz2Cyclic(dRes, a.r.cyc[j]);
+  int c0 = sameChain ? clamp(dRes + maxIdx, 0, 2 * maxIdx) : 2 * maxIdx + 1;
   bool sameResidue = sameChain && a.r.ri[i] == a.r.ri[j];
   int c1 = positionBins + (sameResidue ? clamp(a.r.ti[i] - a.r.ti[j] + maxIdx, 0, 2 * maxIdx) : 2 * maxIdx + 1);
   int c2 = positionBins * 2;

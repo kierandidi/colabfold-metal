@@ -14,7 +14,7 @@ static const size_t CHUNK = (size_t)16 << 20;      // elements of a chunked pair
 static int round8(int n) { return (n + 7) / 8 * 8; }
 static RelIdx relIdx() {
   return {M.i("batch.features.residueIndex"), M.i("batch.features.tokenIndex"), M.i("batch.features.asymId"),
-          M.i("batch.features.entityId"), M.i("batch.features.symId")};
+          M.i("batch.features.entityId"), M.i("batch.features.symId"), boltz2CyclicPeriod()};
 }
 // the conditioning's plain transition: LN (scale, offset), SwiGLU, the projection added
 static void plainTransition(float* x, size_t rows, int C, const std::string& P, size_t padRows = 0) {

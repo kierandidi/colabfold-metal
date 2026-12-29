@@ -20,7 +20,7 @@ static void boltz2Reembed(float* pair, float* single, const Trunk& t, const floa
   ln(t.pair, pair, pairs, C, R + "zNormScale", R + "zNormOffset");
   if (lenW(R + "relPosProject") != (size_t)139 * C) die("relPosProject is not 139 x %d", C);
   RelIdx r{M.i("batch.features.residueIndex"), M.i("batch.features.tokenIndex"), M.i("batch.features.asymId"),
-           M.i("batch.features.entityId"), M.i("batch.features.symId")};
+           M.i("batch.features.entityId"), M.i("batch.features.symId"), boltz2CyclicPeriod()};
   run1d("af3_relenc", (C & 3) ? pairs * C : pairs * (C >> 2), RelEncArgs{r, W(R + "relPosProject"), pair, (uint)n, (uint)C});
   float* left = scratch<float>("conf.left", np * C); float* right = scratch<float>("conf.right", np * C);
   float* p1 = scratch<float>("conf.p1", np * C); float* p2 = scratch<float>("conf.p2", np * C);

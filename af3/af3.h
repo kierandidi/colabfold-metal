@@ -169,6 +169,7 @@ std::vector<float> expectedDistances(Trunk& t);      // each pair's predicted di
 
 // ---------------------------------------------------------------- target_feat (atom.mm)
 float* buildTargetFeat();
+const float* boltz2CyclicPeriod();       // boltz2: per-token cyclic period on device (null when none)
 extern float* TARGET_FEAT_STRUCTURE;     // chai-1: the diffusion module's own projection of the token features
 float* esmEmbeddings(int tokens, int& E);   // esm2.mm: ESM2 3B over each protein chain, gathered onto the tokens
 

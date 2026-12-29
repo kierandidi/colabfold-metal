@@ -9,7 +9,7 @@ static const int* Ib(const std::string& k) { return M.i(k); }
 static const float* Fb(const std::string& k) { return M.f(k); }
 static RelIdx relIdx() {
   return {Ib("batch.features.residueIndex"), Ib("batch.features.tokenIndex"), Ib("batch.features.asymId"),
-          Ib("batch.features.entityId"), Ib("batch.features.symId")};
+          Ib("batch.features.entityId"), Ib("batch.features.symId"), boltz2CyclicPeriod()};
 }
 
 Trunk makeTrunk(const float* targetFeat, int msaCap) {

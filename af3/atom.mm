@@ -2,11 +2,47 @@
 // runs again inside every denoiser call - and its block, which the decoder shares (cuda/af3/src/atom.cuh is the
 // reading). Atoms are attended in subsets: 32 queries against 128 keys each, biased per block by the atom pair.
 #include "af3.h"
+#include "cyclic_policy.h"
 #include <cmath>
 
 int NS = 1;
 float* TARGET_FEAT_STRUCTURE = nullptr;
 bool ADA_RAW = false;
+
+static bool BOLTZ2_CYCLIC_READY = false;
+static uint64_t BOLTZ2_CYCLIC_INPUT = 0;
+static float* BOLTZ2_CYCLIC_DEV = nullptr;
+
+static void resetBoltz2CyclicPeriod() {
+  BOLTZ2_CYCLIC_READY = false;
+  BOLTZ2_CYCLIC_INPUT = 0;
+  BOLTZ2_CYCLIC_DEV = nullptr;
+}
+
+const float* boltz2CyclicPeriod() {
+  if (!flag("trunk.dialect.targetFeatAtomOnly")) return nullptr;
+  const uint64_t input = M.inputGeneration();
+  if (BOLTZ2_CYCLIC_READY && BOLTZ2_CYCLIC_INPUT == input &&
+      (!BOLTZ2_CYCLIC_DEV || isDevice(BOLTZ2_CYCLIC_DEV)))
+    return BOLTZ2_CYCLIC_DEV;
+  BOLTZ2_CYCLIC_READY = true;
+  BOLTZ2_CYCLIC_INPUT = input;
+  BOLTZ2_CYCLIC_DEV = nullptr;
+  const int tokens = (int)M.meta("batch.tokens");
+  if (tokens <= 0) return nullptr;
+  const size_t n = (size_t)tokens;
+  const int* asym = M.has("batch.features.asymId") && M.len("batch.features.asymId") >= n ? M.hostI("batch.features.asymId") : nullptr;
+  const int* res = M.has("batch.features.residueIndex") && M.len("batch.features.residueIndex") >= n ? M.hostI("batch.features.residueIndex") : nullptr;
+  const int* lig = M.has("batch.isLigand") && M.len("batch.isLigand") >= n ? M.hostI("batch.isLigand") : nullptr;
+  const float* bonds = M.has("batch.bondMatrix") && M.len("batch.bondMatrix") == n * n ? M.hostF("batch.bondMatrix") : nullptr;
+  const int* explicitCyc = M.has("batch.features.cyclicPeriod") && M.len("batch.features.cyclicPeriod") >= n ? M.hostI("batch.features.cyclicPeriod") : nullptr;
+  std::vector<float> period = af3::resolveBoltz2CyclicPeriod(tokens, asym, res, lig, bonds, explicitCyc,
+                                                              M.has("batch.affinityBinder"));
+  if (!af3::hasPositiveCyclicPeriod(period)) return nullptr;
+  BOLTZ2_CYCLIC_DEV = scratch<float>("boltz2.cyclicPeriod", n);
+  upload(BOLTZ2_CYCLIC_DEV, period.data(), n * sizeof(float));
+  return BOLTZ2_CYCLIC_DEV;
+}
 
 Gather gatherOf(const std::string& name) {
   return {M.i(name + ".indices"), M.f(name + ".mask"), (int)M.len(name + ".indices")};
@@ -430,6 +466,8 @@ void encoderStep(const std::string& E, EncoderOut& o, const float* atomPositions
 
 // ---------------------------------------------------------------- target_feat
 float* buildTargetFeat() {
+  resetBoltz2CyclicPeriod();
+  const float* cyc = boltz2CyclicPeriod();
   int tokens = (int)M.meta("batch.tokens");
   if (flag("trunk.dialect.chaiTokenEmbedding")) {
     // chai-1: s_cat = [pooled atoms | token features (+ ESM2 3B's projection)]; the trunk's target_feat = s_cat W_trunk
@@ -474,8 +512,8 @@ float* buildTargetFeat() {
     auto flagged = [](const char* k) -> const int* { return M.has(k) ? M.i(k) : nullptr; };
     run1d("af3_target_feat_sum", (size_t)tokens * C,
           TargetFeatSumArgs{tf, M.i("batch.aatype"), M.f("batch.profile"), M.f("batch.deletionMean"), flagged("batch.isDna"),
-                            flagged("batch.isRna"), flagged("batch.isLigand"), flagged("batch.isModified"), W(S + "resType"),
-                            W(S + "msaProfile"), W(S + "molType"), W(S + "method"), W(S + "modified"),
+                            flagged("batch.isRna"), flagged("batch.isLigand"), flagged("batch.isModified"), cyc, W(S + "resType"),
+                            W(S + "msaProfile"), W(S + "molType"), hasW(S + "cyclic") ? W(S + "cyclic") : nullptr, W(S + "method"), W(S + "modified"),
                             hasW(S + "dnResType") ? W(S + "dnResType") : nullptr, hasW(S + "dnMsaProfile") ? W(S + "dnMsaProfile") : nullptr,
                             (uint)tokens, (uint)C});
   } else {
