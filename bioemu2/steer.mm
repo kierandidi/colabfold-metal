@@ -117,7 +117,17 @@ std::vector<std::vector<float>> steeredFold(const Denoiser& d, const SamplerSett
   // every particle through this port's denoiser, BATCH_SAMPLES at a time
   const size_t per = (size_t)N * 3;
   const int batch = std::max(1, std::min(n, BATCH_SAMPLES));
-  float* dx = allocT<float>(per * batch); float* dd = allocT<float>(per * batch);
+  float *dx = nullptr, *dd = nullptr;
+  struct SteerGuard {
+    float *&dx, *&dd;
+    ~SteerGuard() {
+      STEER_TIMES = {};
+      if (dx || dd) mt::sync();
+      if (dx) { release(dx); dx = nullptr; }
+      if (dd) { release(dd); dd = nullptr; }
+    }
+  } steerGuard{dx, dd};
+  dx = allocT<float>(per * batch); dd = allocT<float>(per * batch);
   double denoiseMs = 0;
   Denoise denoiser = [&](const Particles& xs, double sigma, const Particles*) {
     const double t0 = now();
@@ -144,7 +154,7 @@ std::vector<std::vector<float>> steeredFold(const Denoiser& d, const SamplerSett
          " realignment %.1f)\n", sampler.c_str(), specs.size(), denoiseMs, total - denoiseMs, STEER_TIMES.energies,
          STEER_TIMES.guidance, STEER_TIMES.align);
   STEER_TIMES = {};
-  release(dx); release(dd);
+  release(dx); dx = nullptr; release(dd); dd = nullptr;
   std::vector<float> fmask(mask.begin(), mask.end());
   std::vector<std::vector<float>> out;
   for (auto& v : x) {

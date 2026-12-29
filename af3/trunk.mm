@@ -138,7 +138,7 @@ static void templateEmbedding(Trunk& t) {
   const std::string P = "trunk.template.";
   int Ct = metaI(P + "channels");
   bool fused = flag(P + "fused");
-  if (!M.has("template.passes")) die("this input was exported before template passes: export it again");
+  if (!M.has("template.passes")) failJob("this input was exported before template passes: export it again");
   int passes = metaI("template.passes"), templates = metaI("template.templates");
   bool anyRepeat = false;
   for (int k = 0; k < passes; ++k)
@@ -171,7 +171,7 @@ static void templateEmbedding(Trunk& t) {
     if (repeat == 0.f) continue;                // a slot weighed zero (boltz2's empty ones)
     if (fused) {
       int K = metaI(S + "featuresK");
-      if (M.len(S + "featuresIdx") != pairs * K) die("%sfeatures: %zu entries, not %zu x %d", S.c_str(), M.len(S + "featuresIdx"), pairs, K);
+      if (M.len(S + "featuresIdx") != pairs * K) failJob("%sfeatures: %zu entries, not %zu x %d", S.c_str(), M.len(S + "featuresIdx"), pairs, K);
       if (lenW(P + "aProjection") != (size_t)width * Ct) die("%saProjection is not %d x %d", P.c_str(), width, Ct);
       run1d("af3_template_sparse_proj", (Ct & 3) ? pairs * Ct : pairs * (Ct >> 2),
             SparseProjArgs{act, query, Ib(S + "featuresIdx"), Fb(S + "featuresVal"), Wh(P + "aProjection"),
@@ -186,7 +186,7 @@ static void templateEmbedding(Trunk& t) {
             AddRowColArgs{act, query, row, col, Wopt(P + "templateFeatureBias"), (uint)n, (uint)Ct});
       if (M.has(S + "distogramBin")) {
         int bins = (int)(lenW(P + "templatePairEmbedding0") / Ct);
-        if (M.len(S + "distogramBin") != pairs || metaI(S + "distogramBins") != bins) die("%sdistogram: the wrong shape", S.c_str());
+        if (M.len(S + "distogramBin") != pairs || metaI(S + "distogramBins") != bins) failJob("%sdistogram: the wrong shape", S.c_str());
         run1d("af3_template_geometry", (Ct & 3) ? pairs * Ct : pairs * (Ct >> 2),
               TmplGeomArgs{act, Ib(S + "distogramBin"), Fb(S + "pseudoBetaMask2d"), Fb(S + "unitVector"), Fb(S + "backboneMask2d"),
                            W(P + "templatePairEmbedding0"), W(P + "templatePairEmbedding1"), W(P + "templatePairEmbedding4"),
@@ -870,7 +870,7 @@ void saveDistogram(Trunk& t, const std::string& path) {
   releaseScratch({"disto."});
   softmaxRows(p.data(), pairs, bins);
   FILE* f = openNpy(path, {n, n, (size_t)bins});
-  if (fwrite(p.data(), sizeof(float), p.size(), f) != p.size()) die("cannot write %s", path.c_str());
+  if (fwrite(p.data(), sizeof(float), p.size(), f) != p.size()) { fclose(f); remove((path + ".tmp").c_str()); failJob("cannot write %s", path.c_str()); }
   closeNpy(f, path);
 }
 // the distance each pair's distogram predicts: the expectation over the bin centres, the open first and last bins at

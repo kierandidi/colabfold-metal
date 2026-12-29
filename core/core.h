@@ -24,9 +24,11 @@ struct JobFailure : std::runtime_error {
 };
 
 [[noreturn]] void die(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
-[[noreturn]] void dieFatal(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
-// an output file opened, or the job ended naming it and the reason (die: a served job still writes its .done) - an
-// unchecked fopen handed fprintf a null and crashed the server (colabfold-cuda's openOut, #6)
+// a recoverable per-job failure (bad input, bad output path, bad per-job flag): throws JobFailure inside a served job
+// so the resident server stays up, and calls die() outside --serve (colabfold-cuda's lfFailJob)
+[[noreturn]] void failJob(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+// an output file opened, or the job ended naming it and the reason (failJob: a served job fails cleanly and writes its
+// .done) - an unchecked fopen handed fprintf a null and crashed the server (colabfold-cuda's openOut, #6)
 FILE* openOut(const std::string& path, const char* mode = "w");
 
 // ---------------------------------------------------------------- memory

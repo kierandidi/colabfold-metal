@@ -50,6 +50,7 @@ void trunkBlock(float* pair, const float* mask, int L, int C, const std::string&
 void trunkBlock(half* pair, const float* mask, int L, int C, const std::string& prefix, int b, bool nextFollows = false,
                 const std::string& lastNext = "");
 void emitTrunkLn(const void* x, const std::string& norm, half* buf);
+void clearTrunkEmitted();
 void prepareTrunkWeights();
 void prepareAtomWeights();
 void prepareDiffusionWeights();

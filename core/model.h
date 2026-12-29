@@ -97,7 +97,8 @@ class Model {
   std::map<std::string, double> metaV;
   std::map<std::string, void*> derivedW;
   std::vector<void*> inputBuffers;
-  std::vector<std::string> inputNames;
+  std::vector<std::string> inputTensorNames;
+  std::vector<std::string> inputMetaNames;
   uint64_t inputGen = 0;
   size_t weightHeld = 0;
 };

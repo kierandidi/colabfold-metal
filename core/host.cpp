@@ -8,23 +8,43 @@
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 
 namespace mt {
+void failJob(const char* fmt, ...) {
+  va_list ap, ap2;
+  va_start(ap, fmt);
+  va_copy(ap2, ap);
+  const int n = vsnprintf(nullptr, 0, fmt, ap);
+  va_end(ap);
+  std::string msg;
+  if (n > 0) {
+    msg.resize((size_t)n);
+    vsnprintf(msg.data(), (size_t)n + 1, fmt, ap2);
+  } else if (n < 0 && fmt) {
+    msg = fmt;
+  }
+  va_end(ap2);
+  if (!SERVE_DONE_PATH.empty()) throw JobFailure(msg);
+  die("%s", msg.c_str());
+}
 void writeWhole(const std::string& path, const void* data, size_t bytes) {
   if (path == "/dev/null") return;
   const std::string tmp = path + ".tmp";
   FILE* f = fopen(tmp.c_str(), "wb");
-  if (!f) die("cannot write %s: %s", path.c_str(), strerror(errno));
-  const bool wrote = bytes == 0 || fwrite(data, 1, bytes, f) == bytes;
+  if (!f) failJob("cannot write %s: %s", path.c_str(), strerror(errno));
+  const bool wrote = (bytes == 0 || fwrite(data, 1, bytes, f) == bytes) && !ferror(f);
+  const int writeErr = wrote ? 0 : (errno ? errno : EIO);
   const int closed = fclose(f);
+  const int closeErr = closed != 0 ? (errno ? errno : EIO) : 0;
   if (!wrote || closed != 0 || rename(tmp.c_str(), path.c_str()) != 0) {
-    const int err = errno;
+    const int err = writeErr ? writeErr : (closeErr ? closeErr : (errno ? errno : EIO));
     unlink(tmp.c_str());
-    die("cannot write %s: %s", path.c_str(), strerror(err ? err : EIO));
+    failJob("cannot write %s: %s", path.c_str(), strerror(err));
   }
 }
 bool framesDirReady(const std::string& dir) {
@@ -44,22 +64,26 @@ FILE* openNpy(const std::string& path, const std::vector<size_t>& shape) {
   header += std::string((64 - (10 + header.size() + 1) % 64) % 64, ' ') + "\n";
   const std::string tmp = path + ".tmp";
   FILE* f = fopen(tmp.c_str(), "wb");
-  if (!f) die("cannot write %s: %s", path.c_str(), strerror(errno));
+  if (!f) failJob("cannot write %s: %s", path.c_str(), strerror(errno));
   const unsigned short len = (unsigned short)header.size();
   if (fwrite("\x93NUMPY\x01\x00", 1, 8, f) != 8 || fwrite(&len, 2, 1, f) != 1 || fwrite(header.data(), 1, header.size(), f) != header.size()) {
     const int err = errno;
     fclose(f);
     unlink(tmp.c_str());
-    die("cannot write %s: %s", path.c_str(), strerror(err ? err : EIO));
+    failJob("cannot write %s: %s", path.c_str(), strerror(err ? err : EIO));
   }
   return f;
 }
 void closeNpy(FILE* f, const std::string& path) {
   const std::string tmp = path + ".tmp";
-  if (fclose(f) != 0 || rename(tmp.c_str(), path.c_str()) != 0) {
-    const int err = errno;
+  const bool bad = ferror(f) != 0;
+  const int err1 = bad ? (errno ? errno : EIO) : 0;
+  const int rc = fclose(f);
+  const int closeErr = rc != 0 ? (errno ? errno : EIO) : 0;
+  if (bad || rc != 0 || rename(tmp.c_str(), path.c_str()) != 0) {
+    const int err = closeErr ? closeErr : (err1 ? err1 : (errno ? errno : EIO));
     unlink(tmp.c_str());
-    die("cannot write %s: %s", path.c_str(), strerror(err ? err : EIO));
+    failJob("cannot write %s: %s", path.c_str(), strerror(err));
   }
 }
 void softmaxRows(float* rows, size_t count, int bins) {
@@ -100,6 +124,14 @@ void bestRotation(const std::vector<double>& moving, const std::vector<double>& 
   for (int k = 0; k < 9; ++k) R[k] = R0[k];
 }
 std::string SERVE_DONE_PATH;
+static bool dup2Retry(int oldfd, int newfd) {
+  while (dup2(oldfd, newfd) < 0) {
+    if (errno == EINTR) continue;
+    return false;
+  }
+  return true;
+}
+
 void serveJobs(const char* port, const std::string& dir,
                const std::function<int(const std::string&, const std::vector<std::string>&)>& fold) {
   printf("%s: serving %s\n", port, dir.c_str()); fflush(stdout);
@@ -126,24 +158,52 @@ void serveJobs(const char* port, const std::string& dir,
     job.close(); unlink((base + ".job").c_str());
     if (input == "quit") { printf("%s: stopped\n", port); return; }
     fflush(stdout); fflush(stderr);
-    int saved = dup(1), savedErr = dup(2), log = open((base + ".log").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (log >= 0) { dup2(log, 1); dup2(log, 2); close(log); }
-    SERVE_DONE_PATH = base + ".done";
     int code = 1;
-    try {
-      code = fold(input, flags);
-    } catch (const JobFailure&) {
-      code = 1;
-      mt::sync();
-      mt::releaseScratch();
-    } catch (const std::exception& e) {
-      fprintf(stderr, "localfold-metal: %s\n", e.what());
-      code = 1;
-      mt::sync();
-      mt::releaseScratch();
+    // (a job whose log cannot be opened is refused rather than folding onto the server's stdout/stderr)
+    const int log = open((base + ".log").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (log < 0) {
+      fprintf(stderr, "%s: cannot write %s.log: %s\n", port, base.c_str(), strerror(errno));
+      fflush(stderr);
+    } else {
+      const int saved = dup(1), savedErr = dup(2);
+      if (saved < 0 || savedErr < 0) {
+        const int err = errno;
+        if (saved >= 0) close(saved);
+        if (savedErr >= 0) close(savedErr);
+        close(log);
+        fprintf(stderr, "%s: cannot redirect %s.log: %s\n", port, base.c_str(), strerror(err));
+        fflush(stderr);
+      } else if (!dup2Retry(log, 1) || !dup2Retry(log, 2)) {
+        const int err = errno;
+        (void)dup2Retry(saved, 1);
+        (void)dup2Retry(savedErr, 2);
+        close(saved); close(savedErr); close(log);
+        fprintf(stderr, "%s: cannot redirect %s.log: %s\n", port, base.c_str(), strerror(err));
+        fflush(stderr);
+      } else {
+        close(log);
+        SERVE_DONE_PATH = base + ".done";
+        try {
+          code = fold(input, flags);
+        } catch (const JobFailure& e) {
+          fprintf(stderr, "localfold-metal: %s\n", e.what());
+          code = 1;
+          mt::sync();
+          mt::releaseScratch();
+        } catch (const std::exception& e) {
+          fprintf(stderr, "localfold-metal: %s\n", e.what());
+          code = 1;
+          mt::sync();
+          mt::releaseScratch();
+        }
+        SERVE_DONE_PATH.clear();
+        fflush(stdout); fflush(stderr);
+        const bool ok1 = dup2Retry(saved, 1);
+        const bool ok2 = dup2Retry(savedErr, 2);
+        close(saved); close(savedErr);
+        if (!ok1 || !ok2) _exit(1);
+      }
     }
-    SERVE_DONE_PATH.clear();
-    fflush(stdout); fflush(stderr); dup2(saved, 1); dup2(savedErr, 2); close(saved); close(savedErr);
     const std::string doneTmp = base + ".done.tmp";
     const std::string donePath = base + ".done";
     FILE* df = fopen(doneTmp.c_str(), "w");

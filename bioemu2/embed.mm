@@ -100,7 +100,7 @@ static const float* attentionHalf(const CondLayer& L, float* x, int R, int D, co
   half* o = scratch<half>(L.windowed ? "be2.cl.oh" : "be2.cl.toh", (size_t)pR * D);
   if (L.windowed) {
     if (D / L.heads != 32) die("BioEmu2: an atom head of %d (this port is written for 32)", D / L.heads);
-    if (R % WQ || perSample % WQ) die("BioEmu2: %d atom rows are not whole windows", R);
+    if (R % WQ || perSample % WQ) failJob("BioEmu2: %d atom rows are not whole windows", R);
     run("be2_window_attention_h", Grid{(uint32_t)(R / WQ), (uint32_t)L.heads, 1}, WQ * 4,
         Be2WindowAttnHArgs{qkvg, Wf(a + "proj_q_bias"), bias, Iin("atom_pad_mask"), o, (uint)perSample, (uint)L.heads});
   } else {
@@ -129,7 +129,7 @@ static void attentionF32(const CondLayer& L, float* x, float* h, int R, int D, c
   linT(h, a + "proj_g/weight", g, R, D, D);
   if (L.windowed) {
     if (D / L.heads != 32) die("BioEmu2: an atom head of %d (this port is written for 32)", D / L.heads);
-    if (R % WQ || perSample % WQ) die("BioEmu2: %d atom rows are not whole windows", R);
+    if (R % WQ || perSample % WQ) failJob("BioEmu2: %d atom rows are not whole windows", R);
     run("be2_window_attention", Grid{(uint32_t)(R / WQ), (uint32_t)L.heads, 1}, WQ * 4,
         Be2WindowAttnArgs{qkv, Wf(a + "proj_q_bias"), bias, Iin("atom_pad_mask"), o, (uint)perSample, (uint)L.heads});
   } else {

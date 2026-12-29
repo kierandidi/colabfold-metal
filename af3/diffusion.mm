@@ -645,9 +645,9 @@ void resolveMotif(bool structural) {
   SAMPLER.motifSlots.clear(); SAMPLER.motifXyz.clear();
   const std::string& file = SAMPLER.motifFile;
   if (file.empty()) return;
-  if (structural) die("--motif: not on a model with structural tokens");
+  if (structural) failJob("--motif: not on a model with structural tokens");
   std::ifstream mf(file);
-  if (!mf) die("--motif=%s: cannot read it", file.c_str());
+  if (!mf) failJob("--motif=%s: cannot read it", file.c_str());
   const int tokens = (int)M.meta("batch.tokens"), dense = metaI("batch.dense");
   // (names and chains as they are written: rf3's features name an atom token by its element alone)
   const int* names = M.hostI(M.has("batch.displayAtomNameChars") ? "batch.displayAtomNameChars" : "batch.refAtomNameChars");
@@ -657,7 +657,7 @@ void resolveMotif(bool structural) {
   while (mf >> token >> atom >> x >> y >> z) {
     // (a negative token is a whole chain, asymId -token: a ligand's atoms are a token each, so they are found by name
     // across the chain - and refused when the name is not exactly one atom of it)
-    if (token >= tokens) die("--motif: token %d of %d", token, tokens);
+    if (token >= tokens) failJob("--motif: token %d of %d", token, tokens);
     int found = -1, matches = 0;
     for (int tk = token >= 0 ? token : 0; tk < (token >= 0 ? token + 1 : tokens); ++tk) {
       if (token < 0 && asym[tk] != -token) continue;
@@ -669,10 +669,10 @@ void resolveMotif(bool structural) {
         if (name == atom) { found = (int)i; ++matches; }
       }
     }
-    if (matches != 1) die("--motif: %s %d has %d atoms named %s", token >= 0 ? "token" : "chain", token >= 0 ? token : -token, matches, atom.c_str());
+    if (matches != 1) failJob("--motif: %s %d has %d atoms named %s", token >= 0 ? "token" : "chain", token >= 0 ? token : -token, matches, atom.c_str());
     SAMPLER.motifSlots.push_back(found); SAMPLER.motifXyz.insert(SAMPLER.motifXyz.end(), {x, y, z});
   }
-  if (SAMPLER.motifSlots.size() < 3) die("--motif=%s: %zu atoms, a fit needs 3", file.c_str(), SAMPLER.motifSlots.size());
+  if (SAMPLER.motifSlots.size() < 3) failJob("--motif=%s: %zu atoms, a fit needs 3", file.c_str(), SAMPLER.motifSlots.size());
 }
 // The denoised estimate with the motif's atoms replaced: per sample, the target fitted onto the estimate's own motif
 // atoms (Kabsch, rigid.cuh, float64 on the host as cuda/af3's) and written over them. A copy - `d` is the denoiser's.
@@ -800,7 +800,7 @@ std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, const s
   std::vector<double> levels(steps + 1);
   if (flag("trunk.dialect.chaiSampler")) {
     if (SAMPLER.multistep || SAMPLER.splitAt > 0)
-      die("chai-1's sampler takes --schedule, --update, --no-churn and --step-scale, not --update=multistep or --schedule-split");
+      failJob("chai-1's sampler takes --schedule, --update, --no-churn and --step-scale, not --update=multistep or --schedule-split");
     sampleChai(steps, ns, atoms, dX, dSeeds, dMask, seeds, onStep);
   } else {
     if (SAMPLER.sigmaMax > 0) sigmaMax = SAMPLER.sigmaMax;
@@ -809,7 +809,7 @@ std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, const s
       levels[k] = SAMPLER.geometric ? 16 * std::exp(std::log(sigmaMax) + (double)k / steps * (std::log(sigmaMin) - std::log(sigmaMax)))
                                     : noiseSchedule((double)k / steps, 16, sigmaMin, sigmaMax, rho);
     if (SAMPLER.splitAt > 0) {  // two geometric segments, in A: 16 sigmaMax -> splitAt in splitAbove steps, then -> 16 sigmaMin
-      if (SAMPLER.splitAbove >= steps) die("--schedule-split: %d steps above, of %d", SAMPLER.splitAbove, steps);
+      if (SAMPLER.splitAbove >= steps) failJob("--schedule-split: %d steps above, of %d", SAMPLER.splitAbove, steps);
       const double top = std::log(16 * sigmaMax), mid = std::log(SAMPLER.splitAt), bottom = std::log(16 * sigmaMin);
       for (int k = 0; k <= steps; ++k)
         levels[k] = std::exp(k <= SAMPLER.splitAbove ? top + (double)k / SAMPLER.splitAbove * (mid - top)
@@ -818,7 +818,7 @@ std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, const s
     // how the schedule ends (cuda/af3/src/sampler.cuh): 1 N points then a 0, 2 the last 0, 3 a 0 appended
     const int tail = M.has(S + "scheduleTail") ? (int)M.meta(S + "scheduleTail") : 0;
     if (tail != 0 && SAMPLER.splitAt > 0)
-      die("this model's schedule ends its own way (scheduleTail %d): --schedule-split counts AlphaFold 3's endpoints", tail);
+      failJob("this model's schedule ends its own way (scheduleTail %d): --schedule-split counts AlphaFold 3's endpoints", tail);
     if (tail != 0) {
       const int points = tail == 1 ? steps : steps + 1;
       levels.assign(points + (tail == 1 || tail == 3 ? 1 : 0), 0.0);

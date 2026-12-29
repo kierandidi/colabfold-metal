@@ -12,7 +12,9 @@
 #include "bioemu2.h"
 #include "json.h"
 #include "../cpp/af3/src/rigid.cuh"     // (host code: the realigning samplers' weighted Kabsch, shared to the bit)
+#include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <random>
@@ -80,8 +82,19 @@ std::vector<std::vector<float>> sample(const Denoiser& d, const SamplerSettings&
   const size_t per = (size_t)N * 3;
   // the particles go through the denoiser together, `batch` at a time
   const int batch = std::max(1, std::min(n, BATCH_SAMPLES));
-  float* dx = allocT<float>(per * batch); float* dd = allocT<float>(per * batch);
-  float* dc = comp ? allocT<float>(per * batch) : nullptr;
+  float *dx = nullptr, *dd = nullptr, *dc = nullptr;
+  struct SampleGuard {
+    float *&dx, *&dd, *&dc;
+    ~SampleGuard() {
+      setSigmaSchedule(nullptr, 0);
+      if (dx || dd || dc) mt::sync();
+      if (dx) { release(dx); dx = nullptr; }
+      if (dd) { release(dd); dd = nullptr; }
+      if (dc) { release(dc); dc = nullptr; }
+    }
+  } guard{dx, dd, dc};
+  dx = allocT<float>(per * batch); dd = allocT<float>(per * batch);
+  if (comp) dc = allocT<float>(per * batch);
   const int steps = (int)levels.size() - 1;
   std::vector<float> stepSigmas(steps);
   for (int i = 0; i < steps; ++i) {
@@ -120,7 +133,7 @@ std::vector<std::vector<float>> sample(const Denoiser& d, const SamplerSettings&
     }
   }
   setSigmaSchedule(nullptr, 0);
-  release(dx); release(dd); if (dc) release(dc);
+  release(dx); dx = nullptr; release(dd); dd = nullptr; if (dc) { release(dc); dc = nullptr; }
   if (centreEnd) for (auto& v : x) centreMasked(v, mask);
   else for (auto& v : x) for (int a = 0; a < N; ++a) if (!mask[a]) v[a * 3] = v[a * 3 + 1] = v[a * 3 + 2] = 0.f;
   return x;
@@ -151,18 +164,31 @@ std::vector<std::vector<std::vector<float>>> propagate(const Denoiser& d, const 
 // the records of pdb.template (the featuriser's: an atom's index as x * 1000 + y) with these coordinates
 void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x) {
   std::ifstream in(templatePath);
-  if (!in) die("no %s (the featuriser writes it)", templatePath.c_str());
+  if (!in) failJob("no %s (the featuriser writes it)", templatePath.c_str());
   std::string text = "REMARK   1 BioEmu2 (bioemu2-preview): no confidence head - the B-factor column is zero, not a pLDDT\n";
   std::string line;
   while (std::getline(in, line)) {
     if ((line.rfind("ATOM", 0) == 0 || line.rfind("HETATM", 0) == 0) && line.size() >= 66) {
-      int atom = (int)lround(atof(line.substr(30, 8).c_str())) * 1000 + (int)lround(atof(line.substr(38, 8).c_str()));
+      char* endHi = nullptr; char* endLo = nullptr;
+      const std::string hiStr = line.substr(30, 8), loStr = line.substr(38, 8);
+      const double hi = std::strtod(hiStr.c_str(), &endHi);
+      const double lo = std::strtod(loStr.c_str(), &endLo);
+      const bool noHi = endHi == hiStr.c_str(), noLo = endLo == loStr.c_str();
+      while (endHi && *endHi && std::isspace((unsigned char)*endHi)) ++endHi;
+      while (endLo && *endLo && std::isspace((unsigned char)*endLo)) ++endLo;
+      if (noHi || noLo || (endHi && *endHi) || (endLo && *endLo) ||
+          !std::isfinite(hi) || !std::isfinite(lo) || std::fabs(hi) > 1e9 || std::fabs(lo) > 1e9)
+        failJob("BioEmu2: %s has non-finite or malformed atom index", templatePath.c_str());
+      const int64_t atom = (int64_t)llround(hi) * 1000LL + (int64_t)llround(lo);
+      if (atom < 0 || (size_t)atom >= x.size() / 3)
+        failJob("BioEmu2: %s references atom %lld outside [0, %zu)", templatePath.c_str(), (long long)atom, x.size() / 3);
       char coords[64];
-      snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f", x[atom * 3], x[atom * 3 + 1], x[atom * 3 + 2]);
+      snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f", x[(size_t)atom * 3], x[(size_t)atom * 3 + 1], x[(size_t)atom * 3 + 2]);
       line = line.substr(0, 30) + coords + line.substr(54);
     }
     text += line + "\n";
   }
+  if (in.bad()) failJob("BioEmu2: error reading %s", templatePath.c_str());
   writeWhole(out, text.data(), text.size());
 }
 
@@ -173,11 +199,11 @@ static std::string stemOf(const std::string& pdb) {
 // token ids in the job's token order - and NO pLDDT, PAE or pTM, which the checkpoint has no head for: null, not invented
 void writeConfidences(const std::string& dir, const std::string& pdb, int T, const std::vector<float>& contacts) {
   std::ifstream in(dir + "/confidence.template.json");
-  if (!in) die("no %s/confidence.template.json (the featuriser writes it)", dir.c_str());
+  if (!in) failJob("no %s/confidence.template.json (the featuriser writes it)", dir.c_str());
   Json j = Json::parse(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
   std::vector<int> order; for (auto& v : j.get("tokens")->arr) order.push_back((int)v.num);
   const int n = (int)order.size();
-  if (n != T) die("confidence.template.json names %d tokens of %d", n, T);
+  if (n != T) failJob("confidence.template.json names %d tokens of %d", n, T);
   std::string s = "{\"contact_probs\": [";
   char b[32];
   for (int i = 0; i < n; ++i) {

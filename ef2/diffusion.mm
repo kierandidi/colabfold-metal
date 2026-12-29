@@ -563,6 +563,18 @@ std::vector<std::vector<float>> sampleMany(const Denoiser& d, const SamplerSetti
   std::vector<double> sched = noiseSchedule(s, d.sigma);
   std::vector<float> mask = download(d.atoms.ctx.mask, A);
   std::vector<Walk> w(K);
+  struct WalkGuard {
+    std::vector<Walk>& w;
+    ~WalkGuard() {
+      bool any = false;
+      for (auto& v : w) any |= v.dx != nullptr || v.dd != nullptr;
+      if (any) mt::sync();
+      for (auto& v : w) {
+        if (v.dx) { release(v.dx); v.dx = nullptr; }
+        if (v.dd) { release(v.dd); v.dd = nullptr; }
+      }
+    }
+  } walkGuard{w};
   for (int k = 0; k < K; ++k) {
     Walk& v = w[k];
     v.rng.seed(seeds[k]); v.x.resize(A * 3); v.xd.resize(A * 3);
@@ -632,7 +644,7 @@ std::vector<std::vector<float>> sampleMany(const Denoiser& d, const SamplerSetti
       for (int e = 0; e < A * 3; ++e) v.x[e] = (float)(v.x[e] + f * (v.x[e] - v.xd[e]));
     }
   }
-  for (auto& v : w) { release(v.dx); release(v.dd); }
+  for (auto& v : w) { release(v.dx); v.dx = nullptr; release(v.dd); v.dd = nullptr; }
   if (stepsRun) *stepsRun = steps;
   std::vector<std::vector<float>> out;
   for (auto& v : w) out.push_back(std::move(v.x));

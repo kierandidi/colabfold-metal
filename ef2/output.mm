@@ -2,30 +2,42 @@
 // (<stem>_confidences.json, <stem>_summary_confidences.json) in cuda/af3's layout, so one reader takes every port's.
 #include "ef2.h"
 #include "../cpp/structure.h"   // (chainLabel: the job's chain ids)
+#include <cctype>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <fstream>
 
 void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x, const std::vector<float>* bfactor) {
   std::ifstream in(templatePath);
-  if (!in) die("no %s (the featuriser writes it)", templatePath.c_str());
-  FILE* f = mt::openOut(out);
-  if (!f) die("cannot write %s", out.c_str());
+  if (!in) mt::failJob("no %s (the featuriser writes it)", templatePath.c_str());
+  std::string text;
   std::string line;
   while (std::getline(in, line)) {
     if ((line.rfind("ATOM", 0) == 0 || line.rfind("HETATM", 0) == 0) && line.size() >= 66) {
-      int atom = (int)lround(atof(line.substr(30, 8).c_str())) * 1000 + (int)lround(atof(line.substr(38, 8).c_str()));
-      if (atom < 0 || (size_t)atom * 3 + 2 >= x.size() || (bfactor && (size_t)atom >= bfactor->size())) {
-        fclose(f);
-        die("pdb.template atom index %d out of range for %zu atoms", atom, x.size() / 3);
-      }
+      char* endHi = nullptr; char* endLo = nullptr;
+      const std::string hiStr = line.substr(30, 8), loStr = line.substr(38, 8);
+      const double hi = std::strtod(hiStr.c_str(), &endHi);
+      const double lo = std::strtod(loStr.c_str(), &endLo);
+      const bool noHi = endHi == hiStr.c_str(), noLo = endLo == loStr.c_str();
+      while (endHi && *endHi && std::isspace((unsigned char)*endHi)) ++endHi;
+      while (endLo && *endLo && std::isspace((unsigned char)*endLo)) ++endLo;
+      if (noHi || noLo || (endHi && *endHi) || (endLo && *endLo) ||
+          !std::isfinite(hi) || !std::isfinite(lo) || std::fabs(hi) > 1e9 || std::fabs(lo) > 1e9)
+        mt::failJob("pdb.template %s has non-finite or malformed atom index", templatePath.c_str());
+      const int64_t atom = (int64_t)std::llround(hi) * 1000LL + (int64_t)std::llround(lo);
+      if (atom < 0 || (size_t)atom >= x.size() / 3 || (bfactor && (size_t)atom >= bfactor->size()))
+        mt::failJob("pdb.template atom index %lld out of range for %zu atoms", (long long)atom, x.size() / 3);
       char coords[64];
-      snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f  1.00%6.2f", x[atom * 3], x[atom * 3 + 1], x[atom * 3 + 2],
-               bfactor ? (*bfactor)[atom] : 0.0);
+      snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f  1.00%6.2f", x[(size_t)atom * 3], x[(size_t)atom * 3 + 1], x[(size_t)atom * 3 + 2],
+               bfactor ? (*bfactor)[(size_t)atom] : 0.0);
       line = line.substr(0, 30) + coords + line.substr(66);
     }
-    fprintf(f, "%s\n", line.c_str());
+    text += line;
+    text += '\n';
   }
-  fclose(f);
+  if (in.bad()) mt::failJob("error reading %s", templatePath.c_str());
+  mt::writeWhole(out, text.data(), text.size());
 }
 
 // a square matrix as the confidence files write it: rows "[a, b, ...]" joined by ",\n  ", two decimals
@@ -49,7 +61,6 @@ void writeConfidences(const std::string& pdb, int T, const Confidence& conf, con
   bool chains = false; for (int t = 1; t < T; ++t) chains |= asym[t] != asym[0];
   int first = *std::min_element(asym.begin(), asym.end());
   FILE* f = mt::openOut(stem + "_confidences.json");
-  if (!f) die("cannot write %s_confidences.json", stem.c_str());
   {
     std::string j = "{\"pae\": ";
     appendMatrix2(j, conf.pae.data(), T);
@@ -65,7 +76,6 @@ void writeConfidences(const std::string& pdb, int T, const Confidence& conf, con
   fprintf(f, "]}\n");
   fclose(f);
   f = mt::openOut(stem + "_summary_confidences.json");
-  if (!f) die("cannot write %s_summary_confidences.json", stem.c_str());
   // the chain-level fields as cuda/ef2 writes them - AlphaFold 3's (ptm.h) - chains in asym id order
   auto num = [&](double v) { if (std::isfinite(v)) fprintf(f, "%.4f", v); else fprintf(f, "null"); };
   const int nc = (int)conf.chainPtm.size();

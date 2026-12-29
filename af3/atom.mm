@@ -237,7 +237,7 @@ EncoderOut prepareEncoder(const std::string& E, const std::string& refPrefix, co
   const bool chai = flag("trunk.dialect.chaiAtomStack");
   size_t atoms = (size_t)sh.tokens * sh.dense, qRows = (size_t)sh.subsets * sh.queries, kRows = (size_t)sh.subsets * sh.keys;
   Gather t2q = gatherOf("batch.tokenAtomsToQueries"), q2k = gatherOf("batch.queriesToKeys");
-  if ((size_t)t2q.count != qRows || (size_t)q2k.count != kRows) die("atom gathers %d/%d against %zu/%zu rows", t2q.count, q2k.count, qRows, kRows);
+  if ((size_t)t2q.count != qRows || (size_t)q2k.count != kRows) failJob("atom gathers %d/%d against %zu/%zu rows", t2q.count, q2k.count, qRows, kRows);
   float* cond = perAtomConditioning(refPrefix, (int)atoms);
   o.qCond = scratch<float>(E + ".qCond", qRows * C);
   convert(t2q, cond, o.qCond, C);
@@ -379,7 +379,7 @@ void encoderStep(const std::string& E, EncoderOut& o, const float* atomPositions
     if (lenW(E + ".atomPositionsToFeatures") != (size_t)3 * C) die("encoder: the positions projection is not 3 x C");
     float* grads = nullptr;
     if (chiral) {
-      if (!M.has("chiral.centers")) die("this bundle reads chirality centres the input lacks: export it again");
+      if (!M.has("chiral.centers")) failJob("this bundle reads chirality centres the input lacks: export it again");
       const ChiralIndex& ch = chiralIndex(atoms);
       grads = scratch<float>("enc.chiralGrads", atoms * NS * 3);
       run1d("af3_chiral_grad", atoms * NS,
@@ -447,7 +447,7 @@ float* buildTargetFeat() {
     const float* esm;
     if (M.has("batch.esmEmbeddings")) { esm = M.f("batch.esmEmbeddings"); E = (int)(M.len("batch.esmEmbeddings") / tokens); }
     else {
-      if (!M.has("esm.ids")) die("chai-1 reads ESM2 embeddings: the input has neither them nor esm.ids");
+      if (!M.has("esm.ids")) failJob("chai-1 reads ESM2 embeddings: the input has neither them nor esm.ids");
       if (!M.hasInt8("e/esm2/blocks/q/0/weights")) die("chai-1 reads ESM2: give --esm-weights=<a directory holding af3-any-model's lm/esm2.bin.zst>");
       esm = esmEmbeddings(tokens, E);
     }
@@ -457,7 +457,7 @@ float* buildTargetFeat() {
     int out = (int)(lenW(P + "singleProjInTrunk") / (Cp + C));
     float* tf = scratch<float>("targetFeat", (size_t)tokens * out);
     lin(cat, P + "singleProjInTrunk", tf, tokens, Cp + C, out);
-    if (TARGET_FEAT_STRUCTURE) release(TARGET_FEAT_STRUCTURE);
+    if (TARGET_FEAT_STRUCTURE) { release(TARGET_FEAT_STRUCTURE); TARGET_FEAT_STRUCTURE = nullptr; }
     TARGET_FEAT_STRUCTURE = allocT<float>((size_t)tokens * out);      // (read by the diffusion, after the trunk)
     lin(cat, P + "singleProjInStructure", TARGET_FEAT_STRUCTURE, tokens, Cp + C, out);
     releaseScratch({"targetFeat.encoder.", "targetFeat.reference.", "ab.", "enc.", "tf.", "esm."});

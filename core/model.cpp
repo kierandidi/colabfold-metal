@@ -97,7 +97,10 @@ double Model::meta(const std::string& name) const {
 int64_t Model::dim(const std::string& name, int k) const {
   const Tensor& x = at(name);
   if (k < 0) k += (int)x.shape.size();
-  if (k < 0 || k >= (int)x.shape.size()) die("%s has no dimension %d", name.c_str(), k);
+  if (k < 0 || k >= (int)x.shape.size()) {
+    if (x.segment == 0) failJob("%s has no dimension %d", name.c_str(), k);
+    die("%s has no dimension %d", name.c_str(), k);
+  }
   return x.shape[k];
 }
 static void dieRetired(const std::string& name) { die("%s was retired once its derived form was built, and is read again", name.c_str()); }
@@ -105,7 +108,10 @@ const float* Model::f(const std::string& name) {
   Tensor& x = const_cast<Tensor&>(at(name));
   if (!x.f32 && !x.f16 && !x.i32 && retired.count(name)) dieRetired(name);
   if (x.f32) return x.f32;
-  if (!x.f16) die("%s is not a float tensor", name.c_str());
+  if (!x.f16) {
+    if (x.segment == 0) failJob("%s is not a float tensor", name.c_str());
+    die("%s is not a float tensor", name.c_str());
+  }
   x.f32 = allocT<float>(x.n);
   x.madeF32 = true;
   toFloat(x.f16, x.f32, x.n);
@@ -115,14 +121,20 @@ const half* Model::h(const std::string& name) {
   Tensor& x = const_cast<Tensor&>(at(name));
   if (!x.f32 && !x.f16 && !x.i32 && retired.count(name)) dieRetired(name);
   if (x.f16) return x.f16;
-  if (!x.f32) die("%s is not a float tensor", name.c_str());
+  if (!x.f32) {
+    if (x.segment == 0) failJob("%s is not a float tensor", name.c_str());
+    die("%s is not a float tensor", name.c_str());
+  }
   x.f16 = allocT<half>(x.n);
   toHalf(x.f32, x.f16, x.n);
   return x.f16;
 }
 const int* Model::i(const std::string& name) {
   const Tensor& x = at(name);
-  if (!x.i32) die("%s is not an integer tensor", name.c_str());
+  if (!x.i32) {
+    if (x.segment == 0) failJob("%s is not an integer tensor", name.c_str());
+    die("%s is not an integer tensor", name.c_str());
+  }
   return x.i32;
 }
 std::vector<std::string> Model::allZero(const std::function<bool(const std::string&)>& want) {
@@ -611,11 +623,33 @@ void Model::loadBundleWalk(const std::string& dir, const std::vector<std::string
 void Model::loadInput(const std::string& dir) {
   ++inputGen;
   std::ifstream idx(dir + "/model.idx");
-  if (!idx) die("no %s/model.idx", dir.c_str());
+  if (!idx) failJob("no %s/model.idx", dir.c_str());
   int fd = open((dir + "/model.bin").c_str(), O_RDONLY);
-  if (fd < 0) die("no %s/model.bin", dir.c_str());
-  struct stat st; fstat(fd, &st);
+  if (fd < 0) failJob("no %s/model.bin", dir.c_str());
+  struct FdGuard {
+    int fd;
+    ~FdGuard() { if (fd >= 0) close(fd); }
+  } fdGuard{fd};
+  struct stat st;
+  if (fstat(fd, &st) != 0 || st.st_size < 0)
+    failJob("cannot stat %s/model.bin: %s", dir.c_str(), strerror(errno));
   size_t bytes = (size_t)st.st_size;
+  struct Rollback {
+    Model* self;
+    size_t tensorNames0, metaNames0, bufs0;
+    bool active = true;
+    ~Rollback() {
+      if (!active) return;
+      for (size_t k = tensorNames0; k < self->inputTensorNames.size(); ++k)
+        self->t.erase(self->inputTensorNames[k]);
+      self->inputTensorNames.resize(tensorNames0);
+      for (size_t k = metaNames0; k < self->inputMetaNames.size(); ++k)
+        self->metaV.erase(self->inputMetaNames[k]);
+      self->inputMetaNames.resize(metaNames0);
+      for (size_t k = bufs0; k < self->inputBuffers.size(); ++k) release(self->inputBuffers[k]);
+      self->inputBuffers.resize(bufs0);
+    }
+  } rollback{this, inputTensorNames.size(), inputMetaNames.size(), inputBuffers.size()};
   char* buf = (char*)alloc(std::max<size_t>(bytes, 16));
   inputBuffers.push_back(buf);
   sync();                                   // (the buffer is written on the host)
@@ -632,36 +666,53 @@ void Model::loadInput(const std::string& dir) {
     ssize_t r = pread(fd, h + got, want, (off_t)got);
     // r == 0 is EOF - a file shorter than `stat` reported - and carries no errno, so printing one there
     // would be a stale number in the one message this change exists to stop being misleading
-    if (r == 0) die("cannot read %s/model.bin: ended at %zu of %zu bytes", dir.c_str(), got, bytes);
-    if (r < 0) die("cannot read %s/model.bin (%zu of %zu bytes, errno %d: %s)", dir.c_str(), got, bytes,
-                   errno, strerror(errno));
+    if (r == 0) failJob("cannot read %s/model.bin: ended at %zu of %zu bytes", dir.c_str(), got, bytes);
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      failJob("cannot read %s/model.bin (%zu of %zu bytes, errno %d: %s)", dir.c_str(), got, bytes,
+              errno, strerror(errno));
+    }
     got += (size_t)r;
   }
   close(fd);
+  fdGuard.fd = -1;
   std::string line;
   while (std::getline(idx, line)) {
-    std::istringstream ls(line); char kind; std::string name; ls >> kind >> name;
-    if (kind == 'm') { double v; ls >> v; metaV[name] = v; inputNames.push_back(name); continue; }
-    size_t off, n; ls >> off >> n;
-    if ((off + n) * 4 > bytes) die("%s/model.bin is shorter than its index", dir.c_str());
+    std::istringstream ls(line); char kind; std::string name;
+    if (!(ls >> kind >> name)) continue;
+    if (kind == 'm') {
+      double v;
+      if (!(ls >> v)) failJob("%s/model.idx: malformed scalar %s", dir.c_str(), name.c_str());
+      if (metaV.count(name) || t.count(name)) failJob("%s is in two places", name.c_str());
+      inputMetaNames.push_back(name);
+      metaV[name] = v;
+      continue;
+    }
+    if (kind != 'f' && kind != 'i' && kind != 't')
+      failJob("%s/model.idx: unknown record kind '%c' for %s", dir.c_str(), kind, name.c_str());
+    size_t off, n;
+    if (!(ls >> off >> n)) failJob("%s/model.idx: malformed tensor %s", dir.c_str(), name.c_str());
+    if (off > bytes / 4 || n > bytes / 4 - off) failJob("%s/model.bin is shorter than its index", dir.c_str());
+    if (t.count(name) || metaV.count(name)) failJob("%s is in two places", name.c_str());
     Tensor x; x.n = n; x.shape = {(int64_t)n}; x.segment = 0;
     if (kind == 'i') x.i32 = (int*)(buf + off * 4);
     else x.f32 = (float*)(buf + off * 4);
-    if (t.count(name)) die("%s is in two places", name.c_str());
+    inputTensorNames.push_back(name);
     t[name] = x;
-    inputNames.push_back(name);
   }
+  rollback.active = false;
 }
 void Model::unloadInput() {
-  for (auto& n : inputNames) {
+  for (auto& n : inputTensorNames) {
     auto it = t.find(n);
     if (it != t.end()) {
       if (it->second.f16) release(it->second.f16);     // (made on demand from the input's float32)
       t.erase(it);
     }
-    metaV.erase(n);
   }
-  inputNames.clear();
+  inputTensorNames.clear();
+  for (auto& n : inputMetaNames) metaV.erase(n);
+  inputMetaNames.clear();
   for (void* b : inputBuffers) release(b);
   inputBuffers.clear();
 }

@@ -18,7 +18,8 @@ void buildTokenStarts(int T, int N) {
   int last = -1;
   for (int a = 0; a < N; ++a) {
     if (!pad[a]) continue;
-    if (tok[a] < last) die("BioEmu2: a token's atoms are not contiguous");
+    if (tok[a] < 0 || tok[a] >= T) failJob("BioEmu2: token_idx_at_atom[%d]=%d is outside [0, %d)", a, tok[a], T);
+    if (tok[a] < last) failJob("BioEmu2: a token's atoms are not contiguous");
     if (tok[a] != last) { for (int t = last + 1; t <= tok[a]; ++t) start[t] = a; last = tok[a]; }
   }
   int real = 0; for (int a = 0; a < N; ++a) real += pad[a] != 0;

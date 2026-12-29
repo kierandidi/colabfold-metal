@@ -128,6 +128,9 @@ int foldInput(const Opts& given) {
   Opts o = given;
   if (!o.seedGiven && M.has("job.seed")) o.seed = (uint64_t)M.meta("job.seed");
   double t0 = now();
+  if (!M.has("meta/tokens") || !M.has("meta/atoms") || !M.has("meta/msa_rows") ||
+      !M.has("meta/n_valid_rows") || !M.has("meta/mode") || !M.has("meta/real_atoms"))
+    failJob("BioEmu2: input is missing required meta/ scalars");
   const int T = (int)M.meta("meta/tokens"), N = (int)M.meta("meta/atoms"), S = (int)M.meta("meta/msa_rows");
   D_ = {T, N, S, (int)M.meta("meta/n_valid_rows")};
   const bool equilibrium = M.meta("meta/mode") == 1;
@@ -135,7 +138,7 @@ int foldInput(const Opts& given) {
   const int real = (int)M.meta("meta/real_atoms");
   {   // the real atoms first, the padding after them - what the oracle's and the output's atom order assume
     const int* pad = M.hostI("atom_pad_mask");
-    for (int a = 0; a < N; ++a) if ((a < real) != (pad[a] != 0)) die("BioEmu2: atom %d breaks the real-atoms-first layout", a);
+    for (int a = 0; a < N; ++a) if ((a < real) != (pad[a] != 0)) failJob("BioEmu2: atom %d breaks the real-atoms-first layout", a);
   }
   forgetRowMaps();
   printf("BioEmu2: %d tokens, %d atoms (%d padded), %d MSA rows, %s%s\n", T, real, N, S,
@@ -153,6 +156,8 @@ int foldInput(const Opts& given) {
     float*& sInputs; float*& sInit; float*& zInit; float*& s; float*& z;
     Denoiser& d; bool& hasDenoiser;
     ~FoldGuard() {
+      mt::sync();
+      forgetRowMaps();
       if (hasDenoiser) { freeDenoiser(d); hasDenoiser = false; }
       for (float** p : {&sInputs, &sInit, &zInit, &s, &z}) if (*p) { release(*p); *p = nullptr; }
       releaseScratch();
@@ -201,7 +206,6 @@ int foldInput(const Opts& given) {
         out = steeredFold(d, ss, o.sampler, o.potentials, o.seed, o.samples);
       } catch (const std::exception& e) {
         fprintf(stderr, "Error: %s\n", e.what());
-        freeDenoiser(d);
         return 1;
       }
     } else if (chain) {

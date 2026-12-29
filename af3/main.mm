@@ -14,7 +14,10 @@
 #include "standalone_api.h"
 #include "msa_draw.h"
 #include <unistd.h>
+#include <cctype>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -34,26 +37,50 @@ struct FrameWriter {
   std::string dir; int stride = 1, steps = 0, written = 0;
   std::vector<std::string> lines; std::vector<size_t> slots;
   const int* gather = nullptr;     // OpenDDE: a residue slot's structural atom (residueAtomGather; -1 none), as the PDB's
+  size_t deviceAtoms = 0;
   std::vector<double> reference; double refCentre[3] = {};
   static bool isAtom(const std::string& l) { return l.size() >= 66 && (!l.compare(0, 4, "ATOM") || !l.compare(0, 6, "HETATM")); }
-  bool start(const std::string& inputDir, const std::string& d, int totalSteps, const int* residueAtomGather = nullptr) {
+  bool start(const std::string& inputDir, const std::string& d, int totalSteps, size_t sampleAtoms,
+             const int* residueAtomGather = nullptr, size_t gatherCount = 0) {
     gather = residueAtomGather;
+    deviceAtoms = sampleAtoms;
+    const size_t slotCount = gather ? gatherCount : sampleAtoms;
     std::ifstream tf(inputDir + "/template.pdb");
     if (!tf) { fprintf(stderr, "frames: no %s/template.pdb, none written\n", inputDir.c_str()); return false; }
     for (std::string l; std::getline(tf, l);) {
       lines.push_back(l);
-      if (isAtom(l)) slots.push_back((size_t)std::lround(std::stod(l.substr(30, 8 + templateSpill(l)))));
+      if (isAtom(l)) {
+        const std::string slotStr = l.substr(30, 8 + templateSpill(l));
+        char* end = nullptr;
+        const double v = std::strtod(slotStr.c_str(), &end);
+        const bool noNum = end == slotStr.c_str();
+        while (end && *end && std::isspace((unsigned char)*end)) ++end;
+        if (noNum || (end && *end))
+          failJob("frames: invalid atom slot in %s/template.pdb", inputDir.c_str());
+        if (!std::isfinite(v) || v < 0.0 || v >= (double)slotCount)
+          failJob("frames: template.pdb slot %g out of range [0, %zu)", v, slotCount);
+        const int64_t slotSigned = (int64_t)std::llround(v);
+        if (slotSigned < 0 || (size_t)slotSigned >= slotCount)
+          failJob("frames: template.pdb slot %lld out of range [0, %zu)", (long long)slotSigned, slotCount);
+        slots.push_back((size_t)slotSigned);
+      }
     }
     dir = d; steps = totalSteps; stride = std::max(1, (steps + MAX - 1) / MAX);
     return true;
   }
   void offer(const float* device, int step) {
-    if (dir.empty() || !(step % stride == 0 || step == steps)) return;
+    if (dir.empty() || slots.empty() || !(step % stride == 0 || step == steps)) return;
     // (the sampler's atoms: the residues' dense slots, or OpenDDE's structural atoms the PDB gathers them from)
     std::vector<long> at(slots.size());
     long top = 0;
-    for (size_t a = 0; a < slots.size(); ++a) { at[a] = gather ? gather[slots[a]] : (long)slots[a]; top = std::max(top, at[a] + 1); }
-    std::vector<float> x = download(device, (size_t)top * 3);
+    for (size_t a = 0; a < slots.size(); ++a) {
+      const long idx = gather ? (long)gather[slots[a]] : (long)slots[a];
+      if (idx >= 0 && (size_t)idx >= deviceAtoms)
+        failJob("frames: template.pdb atom %ld out of range [0, %zu)", idx, deviceAtoms);
+      at[a] = idx;
+      top = std::max(top, idx + 1);
+    }
+    std::vector<float> x = top > 0 ? download(device, (size_t)top * 3) : std::vector<float>();
     std::vector<double> pts(slots.size() * 3);
     double c[3] = {};
     for (size_t a = 0; a < slots.size(); ++a)
@@ -64,13 +91,15 @@ struct FrameWriter {
     std::string out; char buf[32]; size_t a = 0;
     for (auto& line : lines) {
       if (a < slots.size() && isAtom(line)) {
+        const size_t spill = templateSpill(line);
         const double* p = &pts[a * 3];
         out += line.substr(0, 30);
         for (int d = 0; d < 3; ++d) {
           snprintf(buf, sizeof buf, "%8.3f", R[d * 3] * p[0] + R[d * 3 + 1] * p[1] + R[d * 3 + 2] * p[2] + refCentre[d]);
           out += buf;
         }
-        out += line.substr(54 + templateSpill(line)); out += '\n'; ++a;
+        if (line.size() > 54 + spill) out += line.substr(54 + spill);
+        out += '\n'; ++a;
       } else { out += line; out += '\n'; }
     }
     char name[64]; snprintf(name, sizeof name, "/frame-%04d.pdb", step);
@@ -160,6 +189,8 @@ int foldInput(const std::string& dir, Options o) {
   } inputGuard;
   M.loadInput(dir);
   setOutputInput(dir);
+  if (!M.has("batch.tokens") || !M.has("batch.dense") || !M.has("batch.sequences"))
+    failJob("input is missing batch.tokens / batch.dense / batch.sequences");
   int n = (int)M.meta("batch.tokens"), dense = metaI("batch.dense");
   // a family's own rows a pass where its dialect says (msaDepth: OpenDDE 1,280, Boltz-2 16,384), else AF3's 1,024 -
   // o is this input's own copy, and a --msa= given wins (cuda/af3's af3.cu)
@@ -217,19 +248,22 @@ int foldInput(const std::string& dir, Options o) {
   if (o.embeddingsOnly && seeds.size() != 1) { fprintf(stderr, "--embeddings-only requires exactly one seed (no confidence ranking)\n"); return 1; }
   printf("input: %d tokens\n", n);
   // target_feat, then the trunk's passes
-  double f0 = now();
-  float* tf = buildTargetFeat();
-  Trunk t = makeTrunk(tf, o.msaCap);
+  Trunk t{};
   Structural st{};
   struct Af3FoldGuard {
     Trunk& t; Structural& st;
     ~Af3FoldGuard() {
       DIFF_EXTRA_BIAS = nullptr;
+      mt::sync();
+      if (TARGET_FEAT_STRUCTURE) { release(TARGET_FEAT_STRUCTURE); TARGET_FEAT_STRUCTURE = nullptr; }
       freeDiffusion();
       freeStructural(st);
       freeTrunk(t);
     }
   } af3Guard{t, st};
+  double f0 = now();
+  float* tf = buildTargetFeat();
+  t = makeTrunk(tf, o.msaCap);
   // 🔴 A TRUNK A SEED, WHERE THE TRUNK DEPENDS ON THE SEED (cuda/af3's seedGroups): AlphaFold 3 runs its whole model
   // once a seed, so each seed's trunk draws its own MSA rows every pass (msa_draw.h). Where nothing is drawn every
   // seed's trunk is the same trunk, and it runs once for all of them.
@@ -309,6 +343,12 @@ int foldInput(const std::string& dir, Options o) {
   // --save-embeddings beside it. A later seed group's files go to <name>.part and replace the first's only if that seed
   // ranks best (cuda/af3's npyPath), so the arrays are the written structure's trunk's
   std::vector<std::string> pending;
+  struct PendingGuard {
+    std::vector<std::string>& pending;
+    ~PendingGuard() {
+      for (auto& name : pending) unlink((name + ".part").c_str());
+    }
+  } pendingGuard{pending};
   auto npyPath = [&](const std::string& name) { if (gi == 0) return name; pending.push_back(name); return name + ".part"; };
   if (o.saveDistogram && o.out != "/dev/null") saveDistogram(t, npyPath(stem + "_distogram.npy"));
   if (o.saveEmbeddings && o.out != "/dev/null") {
@@ -317,7 +357,7 @@ int foldInput(const std::string& dir, Options o) {
     for (auto [name, data, shape] : {std::tuple{npyPath(stem + "_single_embeddings.npy"), &single, std::vector<size_t>{nt, (size_t)t.Cs}},
                                      std::tuple{npyPath(stem + "_pair_embeddings.npy"), &pair, std::vector<size_t>{nt, nt, (size_t)t.C}}}) {
       FILE* f = openNpy(name, shape);
-      if (fwrite(data->data(), sizeof(float), data->size(), f) != data->size()) die("cannot write %s", name.c_str());
+      if (fwrite(data->data(), sizeof(float), data->size(), f) != data->size()) { fclose(f); remove((name + ".tmp").c_str()); failJob("cannot write %s", name.c_str()); }
       closeNpy(f, name);
     }
   }
@@ -369,7 +409,10 @@ int foldInput(const std::string& dir, Options o) {
     if (profiling()) profileStart();
     if (structural) prefixGuard.engage();      // (the structural tokens again, for this batch)
     FrameWriter frames;
-    if (!o.frames.empty() && c0 == 0 && gi == 0) frames.start(dir, o.frames, o.steps, structural ? M.hostI("structural.residueAtomGather") : nullptr);     // (the first batch's first sample)
+    if (!o.frames.empty() && c0 == 0 && gi == 0)
+      frames.start(dir, o.frames, o.steps, mask.size(),
+                   structural ? M.hostI("structural.residueAtomGather") : nullptr,
+                   structural ? M.len("structural.residueAtomGather") : 0);     // (the first batch's first sample)
     std::vector<float> xs = sample(o.steps, batch, mask, [&](const float* d, int step, int) { frames.offer(d, step); });
     if (structural) prefixGuard.restore();     // (back to the residues, for the files)
     if (profiling()) profileReport("diffusion", 30);
@@ -400,7 +443,7 @@ int foldInput(const std::string& dir, Options o) {
           : stem + (seeds.size() > 1 ? "_seed" + std::to_string(sd) : std::string()) + "_sample" + std::to_string(sk) + ext;
         std::vector<size_t> order;
         try { order = writeStructure(path, xk, ck.plddt.data()); }        // (writeCif throws on a file it cannot open)
-        catch (const std::exception& e) { die("%s", e.what()); }
+        catch (const std::exception& e) { failJob("%s", e.what()); }
         if (path != "/dev/null") writeConfidenceFiles(path, order, n, dense, ck, contact, score, ss);
         printf("  seed %llu sample %d: mean pLDDT %.2f  pTM %.4f  ipTM %.4f  ranking %.4f -> %s\n", (unsigned long long)sd, sk,
                ck.meanPlddt, ck.ptm, ck.iptm, score, path.c_str());
@@ -408,7 +451,7 @@ int foldInput(const std::string& dir, Options o) {
         ranking.push_back(row);
       }
       if (!std::isfinite(score) || !std::isfinite(ck.meanPlddt) || ck.ptm < -1)
-        die("sample %d: the fold is not finite (pLDDT %f, pTM %f) - a NaN upstream", sk, ck.meanPlddt, ck.ptm);
+        failJob("sample %d: the fold is not finite (pLDDT %f, pTM %f) - a NaN upstream", sk, ck.meanPlddt, ck.ptm);
       if (score > bestScore) {
         bestScore = score; best = std::move(ck); bestX = std::move(xk); bestS = ss; bestSeed = sd; bestSample = sk;
         bestContact = contact;           // (its own trunk's: one a seed)
@@ -420,6 +463,7 @@ int foldInput(const std::string& dir, Options o) {
     if (bestSeed == seedGroups[gi][0]) rename((name + ".part").c_str(), name.c_str());
     else unlink((name + ".part").c_str());
   }
+  pending.clear();
   freeDiffusion();
   if (structural) freeStructural(st);
   freeTrunk(t);
@@ -433,7 +477,7 @@ int foldInput(const std::string& dir, Options o) {
   }
   std::vector<size_t> order;
   try { order = writeStructure(o.out, bestX, best.plddt.data()); }
-  catch (const std::exception& e) { die("%s", e.what()); }
+  catch (const std::exception& e) { failJob("%s", e.what()); }
   if (o.out != "/dev/null") writeConfidenceFiles(o.out, order, n, dense, best, bestContact, bestScore, bestS);
   printf("mean pLDDT %.2f  pTM %.4f  ipTM %.4f  -> %s\n", best.meanPlddt, best.ptm, best.iptm, o.out.c_str());
   printf("fold: trunk %.1f ms (%d passes), diffusion %.1f ms (%d steps x %d), confidence %.1f ms, total %.1f ms\n", trunkMs,
@@ -571,6 +615,16 @@ int foldMain(int argc, char** argv) {
     // --seeds, --chai-second-order, --save-distogram, --save-embeddings, --motif
     const Options o0 = o; const SamplerOptions s0 = SAMPLER; const bool secondOrder0 = CHAI_SECOND_ORDER; const std::string draw0 = MSA_DRAW;
     serveJobs("af3", serveDir, [&](const std::string& input, const std::vector<std::string>& flags) {
+      struct JobCleanup {
+        const SamplerOptions& s0;
+        bool secondOrder0;
+        const std::string& draw0;
+        ~JobCleanup() {
+          SAMPLER = s0;
+          CHAI_SECOND_ORDER = secondOrder0;
+          MSA_DRAW = draw0;
+        }
+      } jobCleanup{s0, secondOrder0, draw0};
       Options j = o0; SAMPLER = s0; CHAI_SECOND_ORDER = secondOrder0; MSA_DRAW = draw0; bool badFlag = false; j.out = "fold.pdb"; j.frames.clear();
       bool jR = false, jS = false, jSteps = false, jAf3 = false, jModel = false;
       for (auto& f : flags) {

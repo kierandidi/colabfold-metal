@@ -58,7 +58,7 @@ void templateEmbeddingMonomer(float* pair, const float* pairMask, int L, int T) 
   const std::string PS = S + "template_pair_stack/__layer_stack_no_state/";
   const int C = 64, Cz = 128;
   size_t pairs = (size_t)L * L;
-  if (T > 8) die("at most 8 templates");
+  if (T > 8) failJob("at most 8 templates");
   float* reps = scratch<float>("mtmpl.reps", (size_t)T * pairs * C);
   int nb = (int)dimW(PS + "pair_transition/transition1/weights", 0);
   for (int k = 0; k < T; ++k) {

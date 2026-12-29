@@ -165,6 +165,9 @@ static void drawDropMasks(const DropMasks& m, unsigned seed, int pass, unsigned 
 }
 int foldInput(const std::string& dir, const std::string& out, int recycles, DropoutOptions dropout = {}) {
   double t0 = now();
+  if (!M.has("meta/tokens") || !M.has("meta/msa_rows") || !M.has("meta/extra_rows") ||
+      !M.has("meta/passes") || !M.has("meta/position_scale"))
+    failJob("input is missing required meta/ scalars");
   Trunk t{};
   t.L = (int)M.meta("meta/tokens"); t.N = (int)M.meta("meta/msa_rows"); t.E = (int)M.meta("meta/extra_rows");
   t.opmFirst = M.meta("meta/opm_first", 0) != 0;
@@ -172,7 +175,7 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
   bool multimer = M.meta("meta/multimer", 0) != 0;
   bool monomerTemplates = !multimer && templates > 0 && M.has("w/evoformer/template_embedding/attention/query_w");
   if (!multimer && templates > 0 && !monomerTemplates)
-    die("this checkpoint has no template embedder (models 3 to 5 are template-free): fold without --template");
+    failJob("this checkpoint has no template embedder (models 3 to 5 are template-free): fold without --template");
   if ((multimer || monomerTemplates) && M.has("w/evoformer/template_single_embedding/weights")) t.T = templates;
   if (dropout.enabled && multimer) { fprintf(stderr, "--use-dropout is supported only for AF2 monomers\n"); return 1; }
   if (!dropout.enabled && dropout.seed >= 0) { fprintf(stderr, "--seed on prepared features requires --use-dropout\n"); return 1; }
@@ -264,7 +267,7 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
         if (n && at + n <= raw.size()) upload(m->data, raw.data() + at, n);
         at += n;
       }
-      if (at != raw.size()) die("%s/masks-%d.bin: %zu bytes, this fold's masks %zu", dir, pass, raw.size(), at);
+      if (at != raw.size()) failJob("%s/masks-%d.bin: %zu bytes, this fold's masks %zu", dir, pass, raw.size(), at);
       printf("dropout: pass %d's masks from %s\n", pass, dir);
     }
 #endif
@@ -310,7 +313,7 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
         size_t count = 1; for (size_t d : shape) count *= d;
         std::vector<float> v = download(p, count);
         FILE* f = openNpy(name, shape);
-        if (fwrite(v.data(), sizeof(float), v.size(), f) != v.size()) die("cannot write %s", name.c_str());
+        if (fwrite(v.data(), sizeof(float), v.size(), f) != v.size()) { fclose(f); remove((name + ".tmp").c_str()); failJob("cannot write %s", name.c_str()); }
         closeNpy(f, name);
       }
       if (EMBEDDINGS_ONLY) {
@@ -462,7 +465,7 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
         softmaxRows(p.data(), pairs, 64);
         const std::string path = stem + "_distogram.npy";
         FILE* f = openNpy(path, {(size_t)L, (size_t)L, (size_t)64});
-        if (fwrite(p.data(), sizeof(float), p.size(), f) != p.size()) die("cannot write %s", path.c_str());
+        if (fwrite(p.data(), sizeof(float), p.size(), f) != p.size()) { fclose(f); remove((path + ".tmp").c_str()); failJob("cannot write %s", path.c_str()); }
         closeNpy(f, path);
       }
     }

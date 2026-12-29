@@ -5,7 +5,10 @@
 #include "af3.h"
 #include "output.h"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -37,19 +40,29 @@ std::vector<size_t> writePdb(const std::string& path, const std::vector<float>& 
   std::vector<size_t> order;
   // (the structure's coordinates checked before a record reads one: cuda/af3's 11e4b10)
   const size_t atomSlots = (size_t)M.meta("batch.tokens") * (size_t)M.meta("batch.dense");
-  if (x.size() < atomSlots * 3) die("the structure to write has %zu coordinates where %zu atom slots want %zu", x.size(), atomSlots, atomSlots * 3);
+  if (x.size() < atomSlots * 3) mt::failJob("the structure to write has %zu coordinates where %zu atom slots want %zu", x.size(), atomSlots, atomSlots * 3);
+  struct FileGuard {
+    FILE* f = nullptr;
+    ~FileGuard() { if (f) fclose(f); }
+  };
   std::ifstream tf(DATA_DIR + "/template.pdb");
   if (tf) {
-    FILE* f = mt::openOut(path);
+    FileGuard fg{mt::openOut(path)};
+    FILE* f = fg.f;
     std::string line;
     while (std::getline(tf, line)) {
       if (line.size() >= 66 && (!line.compare(0, 4, "ATOM") || !line.compare(0, 6, "HETATM"))) {
         const size_t spill = templateSpill(line);
-        const long slotSigned = std::lround(std::stod(line.substr(30, 8 + spill)));
-        if (slotSigned < 0 || (size_t)slotSigned >= atomSlots) {
-          fclose(f);
-          die("template.pdb slot %ld out of range [0, %zu)", slotSigned, atomSlots);
-        }
+        const std::string slotStr = line.substr(30, 8 + spill);
+        char* end = nullptr;
+        const double v = std::strtod(slotStr.c_str(), &end);
+        const bool noNum = end == slotStr.c_str();
+        while (end && *end && std::isspace((unsigned char)*end)) ++end;
+        if (noNum || (end && *end) || !std::isfinite(v) || v < 0.0 || v >= (double)atomSlots)
+          mt::failJob("template.pdb has invalid or out-of-range slot '%s' for [0, %zu)", slotStr.c_str(), atomSlots);
+        const int64_t slotSigned = (int64_t)std::llround(v);
+        if (slotSigned < 0 || (size_t)slotSigned >= atomSlots)
+          mt::failJob("template.pdb slot %lld out of range [0, %zu)", (long long)slotSigned, atomSlots);
         const size_t slot = (size_t)slotSigned;
         order.push_back(slot);
         char coords[64];
@@ -59,7 +72,11 @@ std::vector<size_t> writePdb(const std::string& path, const std::vector<float>& 
       }
       fprintf(f, "%s\n", line.c_str());
     }
-    fclose(f);
+    if (tf.bad()) mt::failJob("error reading %s/template.pdb", DATA_DIR.c_str());
+    const bool bad = ferror(f) != 0;
+    const int rc = fclose(fg.f);
+    fg.f = nullptr;
+    if (bad || rc != 0) mt::failJob("cannot write %s", path.c_str());
     return order;
   }
   static const char* RES[20] = {"ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
@@ -69,7 +86,8 @@ std::vector<size_t> writePdb(const std::string& path, const std::vector<float>& 
   const int* aatype = M.i("batch.aatype"); const int* names = M.i("batch.refAtomNameChars");
   const int* elem = M.i("batch.refElement"); const float* mask = M.f("batch.predDenseAtomMask");
   const int* chain = M.i("batch.asymId"); const int* resIdx = M.i("batch.residueIndex");
-  FILE* f = mt::openOut(path);
+  FileGuard fg{mt::openOut(path)};
+  FILE* f = fg.f;
   int serial = 1;
   for (int t = 0; t < n; ++t)
     for (int a = 0; a < dense; ++a) {
@@ -86,7 +104,10 @@ std::vector<size_t> writePdb(const std::string& path, const std::vector<float>& 
               x[i * 3 + 1], x[i * 3 + 2], 1.0, bfactors ? bfactors[i] : 0.0, el);
     }
   fprintf(f, "END\n");
-  fclose(f);
+  const bool bad = ferror(f) != 0;
+  const int rc = fclose(fg.f);
+  fg.f = nullptr;
+  if (bad || rc != 0) mt::failJob("cannot write %s", path.c_str());
   return order;
 }
 

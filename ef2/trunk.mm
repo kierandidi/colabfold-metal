@@ -13,7 +13,6 @@
 // between is float16.
 #include "ef2.h"
 #include <algorithm>
-#include <cstring>
 #include <random>
 #include <type_traits>
 
@@ -37,6 +36,7 @@ static const half* triGate(const std::string& Tn, int C) {
 // the norm's name (its Scale / Offset prefix) and the buffer, taken by the next update of the same; a miss drops it.
 static struct { const void* x = nullptr; std::string norm; half* buf = nullptr; } emitted;
 void emitTrunkLn(const void* x, const std::string& norm, half* buf) { emitted = {x, norm, buf}; }
+void clearTrunkEmitted() { emitted = {}; }
 static half* takeEmitted(const void* x, const std::string& norm) {
   const bool hit = emitted.x == x && emitted.norm == norm;
   emitted.x = nullptr;
@@ -314,7 +314,7 @@ std::string EF2_MSA_DRAW = "slot";
 bool msaDrawFlag(const char* f) {
   if (strncmp(f, "--msa-draw=", 11)) return false;
   std::string v = f + 11;
-  if (v != "slot" && v != "native") die("--msa-draw=%s: not slot or native", v.c_str());
+  if (v != "slot" && v != "native") throw std::runtime_error("--msa-draw=" + v + ": not slot or native");
   EF2_MSA_DRAW = v;
   return true;
 }
@@ -406,7 +406,7 @@ std::vector<float> contactMap(const float* z, int T, int C) {
   if (!M.has("contact_bins")) return {};
   int bins = (int)M.meta("meta/distogramBins");
   if ((int)M.meta("meta/contactBinsFor") != bins)
-    die("the input's contact bins were counted for a %d-bin distogram and this one has %d", (int)M.meta("meta/contactBinsFor"), bins);
+    failJob("the input's contact bins were counted for a %d-bin distogram and this one has %d", (int)M.meta("meta/contactBinsFor"), bins);
   size_t P = (size_t)T * T;
   int Bn = dimOf("f/distogram/weights", 1);
   float* probs = scratch<float>("dg.contacts", P);
@@ -428,19 +428,24 @@ void saveDistogram(const float* z, int T, int C, const std::string& logitsPath, 
   // turned into probabilities and appended: at most 64 MiB on the device and on the host (cuda/ef2's, streamed)
   size_t per = std::max<size_t>(1, std::min(P, ((size_t)64 << 20) / std::max(C, Bn) / 4));
   float* zs = scratch<float>("dg.sym", per * C); float* dg = scratch<float>("dg.logits", per * Bn);
-  FILE* lf = logitsPath.empty() ? nullptr : openNpy(logitsPath, {(size_t)T, (size_t)T, (size_t)Bn});
-  FILE* pf = probsPath.empty() ? nullptr : openNpy(probsPath, {(size_t)T, (size_t)T, (size_t)Bn});
+  struct NpyGuard {
+    FILE* f = nullptr; std::string path;
+    ~NpyGuard() { if (f) { fclose(f); remove((path + ".tmp").c_str()); } }
+    void close() { if (f) { FILE* g = f; f = nullptr; closeNpy(g, path); } }
+  };
+  NpyGuard lg{logitsPath.empty() ? nullptr : openNpy(logitsPath, {(size_t)T, (size_t)T, (size_t)Bn}), logitsPath};
+  NpyGuard pg{probsPath.empty() ? nullptr : openNpy(probsPath, {(size_t)T, (size_t)T, (size_t)Bn}), probsPath};
   for (size_t p0 = 0; p0 < P; p0 += per) {
     size_t n = std::min(per, P - p0);
     run1d("ef2_sym_rows", (n * C) >> 2, SymRowsArgs{z, zs, p0, n, (uint)T, (uint)C});
     lin(zs, "f/distogram/weights", dg, n, C, Bn, 0.f, distogramBias());
     std::vector<float> block = download(dg, n * Bn);
-    if (lf && fwrite(block.data(), sizeof(float), block.size(), lf) != block.size()) die("cannot write %s", logitsPath.c_str());
-    if (pf) {
+    if (lg.f && fwrite(block.data(), sizeof(float), block.size(), lg.f) != block.size()) failJob("cannot write %s", logitsPath.c_str());
+    if (pg.f) {
       softmaxRows(block.data(), n, Bn);
-      if (fwrite(block.data(), sizeof(float), block.size(), pf) != block.size()) die("cannot write %s", probsPath.c_str());
+      if (fwrite(block.data(), sizeof(float), block.size(), pg.f) != block.size()) failJob("cannot write %s", probsPath.c_str());
     }
   }
-  if (lf) closeNpy(lf, logitsPath);
-  if (pf) closeNpy(pf, probsPath);
+  lg.close();
+  pg.close();
 }
