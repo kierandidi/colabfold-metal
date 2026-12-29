@@ -42,11 +42,27 @@ void checkDecoderDims() {
 void decoderFeatures(const float* caNm, const float* zLatent, const int* tokenType, const int* seq, const float* pad,
                      float* feats) {
   const int n = D_.n, fdim = DD_.feat, types = DD_.types, latent = DD_.latent;
+  if (n <= 0) die("rfd4p decoder: invalid token count %d", n);
   // 🔴 ON THE HOST, AS EVERY OTHER PORT BUILDS ITS FEATURES. Two embedding lookups and a copy over n rows is
   // nothing beside the stack, and keeping the layout in one language is what lets `cpu/rfd4p/decoder.js` be read
   // as the spec line by line.
-  const float* ttTab = M.hostF("w/autoencoder.decoder.init_repr_factory.feat_creators.2.embedding.weight");
-  const float* seqTab = M.hostF("w/autoencoder.decoder.init_repr_factory.feat_creators.3.embedding.weight");
+  const std::string ttName = "w/autoencoder.decoder.init_repr_factory.feat_creators.2.embedding.weight";
+  const std::string seqName = "w/autoencoder.decoder.init_repr_factory.feat_creators.3.embedding.weight";
+  const int ttRows = (int)M.dim(ttName, 0), ttDim = (int)M.dim(ttName, 1);
+  const int seqRows = (int)M.dim(seqName, 0), seqDim = (int)M.dim(seqName, 1);
+  if (latent <= 0 || fdim <= 0 || types <= 0 || ttRows <= 0 || ttDim != 32 || seqRows <= 0 || seqDim != types ||
+      (size_t)3 + (size_t)latent + (size_t)ttDim + (size_t)seqDim > (size_t)fdim)
+    die("rfd4p decoder: invalid embedding layout (tt=[%d,%d], seq=[%d,%d], feat=%d)",
+        ttRows, ttDim, seqRows, seqDim, fdim);
+  requireLen(ttName, (size_t)ttRows * (size_t)ttDim, "rfd4p decoder");
+  requireLen(seqName, (size_t)seqRows * (size_t)seqDim, "rfd4p decoder");
+  std::string err;
+  if (!rfd4p_val::validateIndexRange(tokenType, n, ttRows, pad, "token_type", err))
+    die("rfd4p decoder: %s", err.c_str());
+  if (!rfd4p_val::validateIndexRange(seq, n, seqRows, pad, "residue_type", err))
+    die("rfd4p decoder: %s", err.c_str());
+  const float* ttTab = M.hostF(ttName);
+  const float* seqTab = M.hostF(seqName);
   // 🔴 BUILT IN HOST MEMORY AND UPLOADED, NOT WRITTEN THROUGH `host()`. That hands back the CPU side of a
   // shared buffer and is documented "read them after a sync"; writing it while the queue is busy is the race
   // that made the trunk right seven runs in eight elsewhere in this port. `upload` is in stream order.
@@ -116,6 +132,8 @@ void aeLayer(const std::string& prefix, int layer, float* s, const float* c, siz
 
 void decode(const float* feats, const int* attnIdx, int na, float* sOut, float* logits, float* coors, float* presence,
             float* sInitOut, float* perLayer) {
+  if (D_.n <= 0 || na <= 0 || na > D_.n || !attnIdx)
+    die("rfd4p decoder: invalid attended row count na=%d for n=%d", na, D_.n);
   const int D = DD_.D, C = DD_.C, fdim = DD_.feat;
   const std::string P = "autoencoder.decoder.";
   float* fg = scratch<float>("dec.fg", (size_t)na * fdim);

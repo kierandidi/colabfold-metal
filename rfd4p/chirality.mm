@@ -79,8 +79,13 @@ void properRotation(const double C[9], double R[9]) {
 
 }  // namespace
 
-void alignChirality(int n, const float* caNm, const float* chirClean, const int* frames, const int* owners,
-                    const float* pad, int frameWidth, float* out) {
+void alignChirality(int n, const float* caNm, const float* chirClean, size_t chirCleanLen, const int* frames,
+                    size_t framesLen, const int* owners, size_t ownersLen, const float* pad, int frameWidth,
+                    float* out) {
+  std::string err;
+  if (!rfd4p_val::validateChiralInputs(n, frameWidth, caNm, chirClean, chirCleanLen, frames, framesLen, owners,
+                                       ownersLen, pad, out, err))
+    die("rfd4p chirality: %s", err.c_str());
   const int S = 6;                       // MAX_CHIRAL_SLOTS
   const int K = frameWidth - 2;          // the neighbours a frame names
   const int W = 18;                      // the packed vectors a token: S slots of three

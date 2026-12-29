@@ -37,6 +37,7 @@ void checkEncoderDims() {
 
 void encoderFeatures(int n, const float* coorsNm, const float* atomMask, const float* chainIid,
                      const float* bondCounts, const int* element, const int* charge, float* feats) {
+  if (n <= 0) die("rfd4p encoder: invalid token count %d", n);
   const int fdim = ED_.feat;
   // The block offsets, read off the input's metadata because they are DERIVED FROM `feats_seq` and not a layout
   // anybody chose: reordering that list moves every block, and the exporter writes the offsets it used.
@@ -47,10 +48,30 @@ void encoderFeatures(int n, const float* coorsNm, const float* atomMask, const f
   const int ttCreator = (int)M.meta("meta/encTtCreator", 0), elChCreator = (int)M.meta("meta/encElChCreator", 5);
   const int slot = 8 + chDim;
   const std::string P = "autoencoder.encoder.init_repr_factory.feat_creators.";
-  const float* ttTab = M.hostF("w/" + P + std::to_string(ttCreator) + ".embedding.weight");
-  const float* elTab = M.hostF("w/" + P + std::to_string(elChCreator) + ".element_embedding.weight");
-  const float* chTab = M.hostF("w/" + P + std::to_string(elChCreator) + ".charge_embedding.weight");
+  const std::string ttName = "w/" + P + std::to_string(ttCreator) + ".embedding.weight";
+  const std::string elName = "w/" + P + std::to_string(elChCreator) + ".element_embedding.weight";
+  const std::string chName = "w/" + P + std::to_string(elChCreator) + ".charge_embedding.weight";
+  rfd4p_val::EncLayoutParams lp{};
+  lp.fdim = fdim;
+  lp.ttDim = ttDim; lp.chDim = chDim;
+  lp.oAbs = oAbs; lp.oRel = oRel; lp.oChain = oChain; lp.oBonds = oBonds; lp.oElCh = oElCh;
+  lp.ttRows = (int)M.dim(ttName, 0); lp.ttEmbDim = (int)M.dim(ttName, 1);
+  lp.elRows = (int)M.dim(elName, 0); lp.elDim = (int)M.dim(elName, 1);
+  lp.chRows = (int)M.dim(chName, 0); lp.chEmbDim = (int)M.dim(chName, 1);
+  std::string err;
+  if (!rfd4p_val::validateEncoderLayout(lp, err)) die("rfd4p encoder: %s", err.c_str());
+  requireLen(ttName, (size_t)lp.ttRows * (size_t)lp.ttEmbDim, "rfd4p encoder");
+  requireLen(elName, (size_t)lp.elRows * (size_t)lp.elDim, "rfd4p encoder");
+  requireLen(chName, (size_t)lp.chRows * (size_t)lp.chEmbDim, "rfd4p encoder");
+  requireLen("in/tokenType", (size_t)n, "rfd4p encoder");
+  const float* ttTab = M.hostF(ttName);
+  const float* elTab = M.hostF(elName);
+  const float* chTab = M.hostF(chName);
   const int* tokenType = M.hostI("in/tokenType");
+  if (!rfd4p_val::validateIndexRange(tokenType, n, lp.ttRows, nullptr, "token_type", err))
+    die("rfd4p encoder: %s", err.c_str());
+  if (!rfd4p_val::validatePresentAtomRange(element, atomMask, n, 37, lp.elRows, "element", err))
+    die("rfd4p encoder: %s", err.c_str());
 
   std::vector<float> out((size_t)n * fdim, 0.f);
   for (int i = 0; i < n; ++i) {
@@ -86,6 +107,8 @@ void encoderFeatures(int n, const float* coorsNm, const float* atomMask, const f
 }
 
 void encode(const float* feats, const int* attnIdx, int na, float* mean, float* logScale) {
+  if (D_.n <= 0 || na <= 0 || na > D_.n || !attnIdx)
+    die("rfd4p encoder: invalid attended row count na=%d for n=%d", na, D_.n);
   const int D = ED_.D, C = ED_.C, fdim = ED_.feat, L = ED_.latent;
   const std::string P = "autoencoder.encoder.";
   float* fg = scratch<float>("enc.fg", (size_t)na * fdim);

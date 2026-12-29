@@ -3,7 +3,20 @@
 #include "rfd4p.h"
 #include <vector>
 
+void requireLen(const std::string& key, size_t expected, const char* context) {
+  const bool present = M.has(key);
+  const size_t actual = present ? M.len(key) : 0;
+  if (!rfd4p_val::checkTensorLen(present, actual, expected)) {
+    if (!present) die("%s: missing required tensor %s (expected %zu elements)", context, key.c_str(), expected);
+    die("%s: tensor %s has %zu elements, expected %zu", context, key.c_str(), actual, expected);
+  }
+}
+
 void lin(const float* X, const std::string& w, float* Y, size_t rows, int in, int out, const float* bias, bool relu) {
+  size_t need = 0;
+  if (in <= 0 || out <= 0 || !rfd4p_val::checkedMul((size_t)out, (size_t)in, need))
+    die("rfd4p: invalid linear dimensions for %s (in=%d, out=%d)", w.c_str(), in, out);
+  requireLen("w/" + w, need, "rfd4p weight");
   Gemm g{};
   g.X = X; g.tx = F32;
   g.Y = Y; g.ty = F32;
@@ -92,6 +105,10 @@ void scaleAdd(float* x, const float* y, const float* cond, const std::string& pr
 
 void linH(const half* X, const std::string& w, half* Y, size_t rows, int in, int out, const float* bias, bool relu,
           int ldy) {
+  size_t need = 0;
+  if (in <= 0 || out <= 0 || !rfd4p_val::checkedMul((size_t)out, (size_t)in, need))
+    die("rfd4p: invalid linear dimensions for %s (in=%d, out=%d)", w.c_str(), in, out);
+  requireLen("w/" + w, need, "rfd4p weight");
   Gemm g{};
   g.X = X; g.tx = F16;
   g.W = M.h("w/" + w); g.tw = F16; g.transW = true;
@@ -103,6 +120,10 @@ void linH(const half* X, const std::string& w, half* Y, size_t rows, int in, int
 }
 
 void linHF(const half* X, const std::string& w, float* Y, size_t rows, int in, int out, const float* bias, bool relu) {
+  size_t need = 0;
+  if (in <= 0 || out <= 0 || !rfd4p_val::checkedMul((size_t)out, (size_t)in, need))
+    die("rfd4p: invalid linear dimensions for %s (in=%d, out=%d)", w.c_str(), in, out);
+  requireLen("w/" + w, need, "rfd4p weight");
   Gemm g{};
   g.X = X; g.tx = F16;
   g.W = M.h("w/" + w); g.tw = F16; g.transW = true;
@@ -163,7 +184,11 @@ const half* weightStack(const std::string& key, const std::vector<std::string>& 
 const half* triGateWeight(const std::string& prefix, int T, int P) {
   const std::vector<std::string> roles = {prefix + ".linear_a_p.weight", prefix + ".linear_a_g.weight",
                                           prefix + ".linear_b_p.weight", prefix + ".linear_b_g.weight"};
-  const size_t total = (size_t)P * 4 * T;
+  size_t roleLen = 0, total = 0;
+  if (T <= 0 || P <= 0 || T % 8 != 0 || !rfd4p_val::checkedMul((size_t)T, (size_t)P, roleLen) ||
+      !rfd4p_val::checkedMul(roleLen, 4, total))
+    die("rfd4p weight: invalid triangle gate dimensions T=%d P=%d for %s", T, P, prefix.c_str());
+  for (const std::string& role : roles) requireLen("w/" + role, roleLen, "rfd4p weight");
   return M.derived<half>("triQ:" + prefix, total, [&](half* out) {
     std::vector<half> packed(total);
     const float* w[4];
@@ -191,7 +216,12 @@ const float* triGateOnes(size_t rows) {
 /** A projection's weight with the RMSNorm that precedes it folded in: `W'[o][c] = W[o][c] * w[c]`. */
 const half* weightTimesNorm(const std::string& key, const std::string& weight, const std::string& norm,
                             int out, int in) {
-  return M.derived<half>("wxn:" + key, (size_t)out * in, [&](half* p) {
+  size_t wLen = 0;
+  if (out <= 0 || in <= 0 || !rfd4p_val::checkedMul((size_t)out, (size_t)in, wLen))
+    die("rfd4p weight: invalid weightTimesNorm dimensions out=%d in=%d for %s", out, in, weight.c_str());
+  requireLen("w/" + weight, wLen, "rfd4p weight");
+  requireLen("w/" + norm, (size_t)in, "rfd4p weight");
+  return M.derived<half>("wxn:" + key, wLen, [&](half* p) {
     const float* w = M.hostF("w/" + weight);
     const float* s = M.hostF("w/" + norm);
     std::vector<half> h((size_t)out * in);
@@ -235,9 +265,12 @@ const float* precomputeCond(const float* c, size_t rows, int layers, int dim, in
       const std::string L = "nn.transformer_layers." + std::to_string(l) + ".";
       for (int which = 0; which < 2; ++which) {
         const std::string A = L + (which == 0 ? "mhba.adaln." : "transition.adaln.");
+        requireLen("w/" + A + "norm_cond.weight", (size_t)condDim, "rfd4p weight");
         const float* wn = M.hostF("w/" + A + "norm_cond.weight");
         for (int part = 0; part < 2; ++part) {
-          const float* w = M.hostF("w/" + A + (part == 0 ? "to_gamma.0.weight" : "to_beta.weight"));
+          const std::string wKey = "w/" + A + (part == 0 ? "to_gamma.0.weight" : "to_beta.weight");
+          requireLen(wKey, (size_t)dim * (size_t)condDim, "rfd4p weight");
+          const float* w = M.hostF(wKey);
           const size_t base = (size_t)((l * 4 + which * 2 + part) * dim) * condDim;
           for (int r = 0; r < dim; ++r)
             for (int k = 0; k < condDim; ++k)
@@ -263,7 +296,9 @@ const float* precomputeCond(const float* c, size_t rows, int layers, int dim, in
       const std::string L = "nn.transformer_layers." + std::to_string(l) + ".";
       for (int which = 0; which < 2; ++which) {
         const std::string A = L + (which == 0 ? "mhba.adaln." : "transition.adaln.");
-        const float* b = M.hostF("w/" + A + "to_gamma.0.bias");
+        const std::string bKey = "w/" + A + "to_gamma.0.bias";
+        requireLen(bKey, (size_t)dim, "rfd4p weight");
+        const float* b = M.hostF(bKey);
         for (int r = 0; r < dim; ++r) host[(size_t)(l * 4 + which * 2) * dim + r] = b[r];
       }
     }

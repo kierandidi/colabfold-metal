@@ -14,9 +14,18 @@
 #include "core.h"
 #include "kernels.h"
 #include "model.h"
+#include "validation.h"
 #include <string>
 
 using namespace mt;
+
+struct MtReleaser {
+  void operator()(const void* p) const noexcept { mt::release(p); }
+};
+using BufGuard = rfd4p_val::BasicBufGuard<MtReleaser>;
+
+// Refuse missing or mis-sized input/weight tensors loudly before any host or device access reads past the end.
+void requireLen(const std::string& key, size_t expected, const char* context = "rfd4p");
 
 // The trunk's widths. Read off the weights rather than from config.json, and checked: a checkpoint whose shapes disagree
 // with what these kernels are built for is refused by name (`checkDims`).
@@ -211,8 +220,9 @@ extern double GATE_TRAJ_XT_BOUND;
 // ---------------------------------------------------------------- chirality.mm
 // `align_chirality`, recomputed every step: the clean packed vectors rotated onto the directions their frame's
 // neighbours have in the current noisy state. `out` is [n][18] and starts as a copy of `chirClean`.
-void alignChirality(int n, const float* caNm, const float* chirClean, const int* frames, const int* owners,
-                    const float* pad, int frameWidth, float* out);
+void alignChirality(int n, const float* caNm, const float* chirClean, size_t chirCleanLen, const int* frames,
+                    size_t framesLen, const int* owners, size_t ownersLen, const float* pad, int frameWidth,
+                    float* out);
 
 // ---------------------------------------------------------------- output.mm
 // the decoder's C_SEQ: the job's conditioned residues kept, an emitted token with none taking the argmax of the

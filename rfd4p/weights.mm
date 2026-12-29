@@ -55,4 +55,7 @@ void checkDims() {
   if (D_.D != want.D || D_.P != want.P || D_.C != want.C || D_.H != want.H || D_.T != want.T || D_.layers != want.layers)
     die("rfd4p: these weights are D=%d P=%d C=%d H=%d T=%d over %d layers; these kernels are built for %d/%d/%d/%d/%d over %d",
         D_.D, D_.P, D_.C, D_.H, D_.T, D_.layers, want.D, want.P, want.C, want.H, want.T, want.layers);
+  if (D_.seqDim < 35 || D_.condDim <= 0 || D_.pairDim <= 0 || D_.pairCondDim <= 0)
+    die("rfd4p: invalid feature widths in weights (seqDim=%d condDim=%d pairDim=%d pairCondDim=%d)",
+        D_.seqDim, D_.condDim, D_.pairDim, D_.pairCondDim);
 }

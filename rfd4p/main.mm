@@ -748,13 +748,25 @@ int main(int argc, char** argv) {
   // `--recycles=` overrides what the input was exported with, as cuda/rfd4p's does.
   D_.nRecycle = recycles > 0 ? recycles : (int)M.meta("meta/nRecycle", 1);
   const int n = D_.n;
-  const size_t nn = (size_t)n * n;
+  if (n <= 0) die("rfd4p: invalid token count %d", n);
+  if (D_.nRecycle <= 0) die("rfd4p: invalid recycle count %d", D_.nRecycle);
+  size_t nn = 0, seqNeed = 0, condNeed = 0, pairNeed = 0;
+  if (!rfd4p_val::checkedMul((size_t)n, (size_t)n, nn) ||
+      !rfd4p_val::checkedMul((size_t)n, (size_t)D_.seqDim, seqNeed) ||
+      !rfd4p_val::checkedMul((size_t)n, (size_t)D_.condDim, condNeed) ||
+      !rfd4p_val::checkedMul(nn, (size_t)D_.pairDim, pairNeed))
+    die("rfd4p: input tensor size overflow for n=%d", n);
   printf("rfd4p: %d tokens, %d recycle%s, weights %s (%.2f GB of weights in %.2f s)\n", n, D_.nRecycle,
          D_.nRecycle == 1 ? "" : "s", bundle.c_str(), M.weightBytes() / 1e9, now() - t0);
   if (memoryReport()) memReport("weights and input");
 
   // 🔴 THE FEATURES ARE THE ORACLE'S OWN, which is what makes a residual this port's. The featuriser is
   // `shared/rfd4p/features.js` through the input directory; nothing about a molecule is decided here yet.
+  requireLen("in/seq", seqNeed, "rfd4p input");
+  requireLen("in/cond0", condNeed, "rfd4p input");
+  if (M.has("in/cond1")) requireLen("in/cond1", condNeed, "rfd4p input");
+  requireLen("in/pair", pairNeed, "rfd4p input");
+  requireLen("in/pairCond", (size_t)D_.pairCondDim, "rfd4p input");
   const float* seqF = M.f("in/seq");
   const float* cond0 = M.f("in/cond0");
   const float* pairF = M.f("in/pair");
@@ -762,33 +774,39 @@ int main(int argc, char** argv) {
 
   // the attended tokens, as indices: `attn = padding_mask & ~is_in_context_conditioning`, which the input dir
   // carries ready-made. The autoencoder runs over these rows and nothing else.
+  BufGuard mainBufs;
   int attnCount = 0;
   int* attnIdx = nullptr;
   if (M.has("in/attnMask")) {
+    requireLen("in/attnMask", (size_t)n, "rfd4p input");
     const float* am = M.hostF("in/attnMask");
     std::vector<int> idx;
     for (int i = 0; i < n; ++i) if (am[i] != 0) idx.push_back(i);
     attnCount = (int)idx.size();
-    attnIdx = uploadNew(idx.data(), idx.size());
+    std::string attnErr;
+    if (!rfd4p_val::validateAttnIdx(idx.data(), attnCount, n, true, attnErr))
+      die("rfd4p input: %s", attnErr.c_str());
+    if (attnCount > 0) attnIdx = mainBufs.track(uploadNew(idx.data(), idx.size()));
   }
 
-  float* c = allocT<float>((size_t)n * D_.C);
-  float* sInit = allocT<float>((size_t)n * D_.D);
+  float* c = mainBufs.track(allocT<float>((size_t)n * D_.C));
+  float* sInit = mainBufs.track(allocT<float>((size_t)n * D_.D));
   // 🔴 THE GATE KEEPS THE TRACK IN THE ARM'S OWN PRECISION, so what it holds is what ships: under `--f16` the
   // pair track is half here too, and the comparisons go through a float copy rather than a float track.
   Z zInit;
-  if (HALF) zInit.h = allocT<half>(nn * D_.P); else zInit.f = allocT<float>(nn * D_.P);
-  float* zCmp = allocT<float>(nn * D_.P);
+  if (HALF) zInit.h = mainBufs.track(allocT<half>(nn * D_.P));
+  else zInit.f = mainBufs.track(allocT<float>(nn * D_.P));
+  float* zCmp = mainBufs.track(allocT<float>(nn * D_.P));
   auto asFloat = [&](Z zz) {
     if (!zz.h) return zz.f;
     toFloat(zz.h, zCmp, nn * D_.P);
     return zCmp;
   };
-  float* c1 = allocT<float>((size_t)n * D_.C);
-  float* bbCaS = allocT<float>((size_t)n * 3);
-  float* latentsS = allocT<float>((size_t)n * 32);
-  float* logitsS = allocT<float>((size_t)n * 147);
-  float* insertionS = allocT<float>(nn);
+  float* c1 = mainBufs.track(allocT<float>((size_t)n * D_.C));
+  float* bbCaS = mainBufs.track(allocT<float>((size_t)n * 3));
+  float* latentsS = mainBufs.track(allocT<float>((size_t)n * 32));
+  float* logitsS = mainBufs.track(allocT<float>((size_t)n * 147));
+  float* insertionS = mainBufs.track(allocT<float>(nn));
 
   condC(cond0, c, n);
   initSingle(seqF, sInit);
@@ -798,12 +816,14 @@ int main(int argc, char** argv) {
   // it prices a pass. The state is re-zeroed every time because the first cycle's input IS the init product
   // (trunk.mm says why), so a pass that inherited the last one's `s` would be timing a different computation.
   if (repeat > 0) {
-    float* rs = allocT<float>((size_t)n * D_.D);
+    BufGuard repeatBufs;
+    float* rs = repeatBufs.track(allocT<float>((size_t)n * D_.D));
     Z rz;
-    if (HALF) rz.h = allocT<half>(nn * D_.P); else rz.f = allocT<float>(nn * D_.P);
-    float* rbb = allocT<float>((size_t)n * 3);
-    float* rll = allocT<float>((size_t)n * 32);
-    float* rlg = allocT<float>((size_t)n * 147);
+    if (HALF) rz.h = repeatBufs.track(allocT<half>(nn * D_.P));
+    else rz.f = repeatBufs.track(allocT<float>(nn * D_.P));
+    float* rbb = repeatBufs.track(allocT<float>((size_t)n * 3));
+    float* rll = repeatBufs.track(allocT<float>((size_t)n * 32));
+    float* rlg = repeatBufs.track(allocT<float>((size_t)n * 147));
     double ms = 0;
     for (int i = 0; i < repeat; ++i) {
       fill(rs, 0, (size_t)n * D_.D * 4);
@@ -819,9 +839,10 @@ int main(int argc, char** argv) {
            D_.nRecycle == 1 ? "" : "s", repeat);
   }
 
-  float* s = allocT<float>((size_t)n * D_.D);
+  float* s = mainBufs.track(allocT<float>((size_t)n * D_.D));
 
   if (!oracle.empty()) {
+    BufGuard oracleBufs;
     printf("held to %s (cpu/rfd4p/reference.js over these same weights):\n", oracle.c_str());
     // 🔴 1e-6 FOR A FLOAT32 ARM, WHICH IS A REORDERING BOUND AND NOT A TOLERANCE ANYBODY PICKED: the reference
     // sums a row in source order on the host and the GEMM sums it in tiles, so the two differ by float
@@ -864,7 +885,8 @@ int main(int argc, char** argv) {
     // pair track is compared after each update rather than only at the end, which is how `cuda/rfd4p` found three
     // of its bugs (its README: "o/s0 rather than a finished trunk that was merely wrong").
     Z z;
-    if (HALF) z.h = allocT<half>(nn * D_.P); else z.f = allocT<float>(nn * D_.P);
+    if (HALF) z.h = oracleBufs.track(allocT<half>(nn * D_.P));
+    else z.f = oracleBufs.track(allocT<float>(nn * D_.P));
     auto loadZ = [&](const std::string& key) {
       if (z.h) toHalf(M.f(key), z.h, nn * D_.P);
       else copy(z.f, M.f(key), nn * D_.P * 4);
@@ -924,9 +946,10 @@ int main(int argc, char** argv) {
     // flight - the GPU's writes then arrive AFTER the zeroing and the state is not zero at all. It showed as a
     // chained trunk that was right seven runs in eight and 7.2e-5 in the eighth, from the same bytes: a
     // difference between runs is a race, never a precision question. A fresh allocation cannot be raced.
-    float* sc = allocT<float>((size_t)n * D_.D);
+    float* sc = oracleBufs.track(allocT<float>((size_t)n * D_.D));
     s = sc;
-    if (z.h) z.h = allocT<half>(nn * D_.P); else z.f = allocT<float>(nn * D_.P);
+    if (z.h) z.h = oracleBufs.track(allocT<half>(nn * D_.P));
+    else z.f = oracleBufs.track(allocT<float>(nn * D_.P));
     for (int cycle = 0; cycle < D_.nRecycle; ++cycle) {
       recycleIn(sInit, zInit, s, z);
       // the conditioning of every cycle after the first is built from the `recycleRemaining` features
@@ -946,10 +969,10 @@ int main(int argc, char** argv) {
         }
       }
     }
-    float* bbCa = allocT<float>((size_t)n * 3);
-    float* latents = allocT<float>((size_t)n * 32);
-    float* logits = allocT<float>((size_t)n * 147);
-    float* insertion = allocT<float>(nn);
+    float* bbCa = oracleBufs.track(allocT<float>((size_t)n * 3));
+    float* latents = oracleBufs.track(allocT<float>((size_t)n * 32));
+    float* logits = oracleBufs.track(allocT<float>((size_t)n * 147));
+    float* insertion = oracleBufs.track(allocT<float>(nn));
     heads(s, bbCa, latents, logits, insertion);
     check("chained bb_ca", "bbCa", bbCa, (size_t)n * 3, chainedBound);
     check("chained local_latents", "localLatents", latents, (size_t)n * 32, chainedBound);
@@ -969,20 +992,28 @@ int main(int argc, char** argv) {
     // trunk's own latents reach it in a generation, where the sampler closes the loop.
     if (M.has("d/feats") && M.has("in/zLatent")) {
       checkDecoderDims();
+      requireLen("in/caNm", (size_t)n * 3, "rfd4p decoder");
+      requireLen("in/zLatent", (size_t)n * (size_t)DD_.latent, "rfd4p decoder");
+      requireLen("in/tokenType", (size_t)n, "rfd4p decoder");
+      requireLen("in/decSeq", (size_t)n, "rfd4p decoder");
+      requireLen("in/mask", (size_t)n, "rfd4p decoder");
+      requireLen("in/attnMask", (size_t)n, "rfd4p decoder");
       const int na = attnCount;
-      float* feats = allocT<float>((size_t)n * DD_.feat);
+      if (na <= 0 || !attnIdx) die("rfd4p decoder: no attended tokens (na=%d)", na);
+      BufGuard decBufs;
+      float* feats = decBufs.track(allocT<float>((size_t)n * DD_.feat));
       decoderFeatures(M.hostF("in/caNm"), M.hostF("in/zLatent"), M.hostI("in/tokenType"), M.hostI("in/decSeq"),
                       M.hostF("in/mask"), feats);
       check("decoder feats", "d/feats", feats, (size_t)n * DD_.feat, decBound);
 
-      float* sd = allocT<float>((size_t)na * DD_.D);
-      float* sInitD = allocT<float>((size_t)na * DD_.D);
-      float* perLayer = allocT<float>((size_t)DD_.layers * na * DD_.D);
-      float* ada0 = allocT<float>((size_t)na * DD_.D);
-      float* attn0 = allocT<float>((size_t)na * DD_.D);
-      float* dLogits = allocT<float>((size_t)na * DD_.types);
-      float* dCoors = allocT<float>((size_t)na * 111);
-      float* dPresence = allocT<float>((size_t)na * 37);
+      float* sd = decBufs.track(allocT<float>((size_t)na * DD_.D));
+      float* sInitD = decBufs.track(allocT<float>((size_t)na * DD_.D));
+      float* perLayer = decBufs.track(allocT<float>((size_t)DD_.layers * na * DD_.D));
+      float* ada0 = decBufs.track(allocT<float>((size_t)na * DD_.D));
+      float* attn0 = decBufs.track(allocT<float>((size_t)na * DD_.D));
+      float* dLogits = decBufs.track(allocT<float>((size_t)na * DD_.types));
+      float* dCoors = decBufs.track(allocT<float>((size_t)na * 111));
+      float* dPresence = decBufs.track(allocT<float>((size_t)na * 37));
       DEC_TAP_ADA = ada0;
       DEC_TAP_ATTN = attn0;
       decode(feats, attnIdx, na, sd, dLogits, dCoors, dPresence, sInitD, perLayer);
@@ -1010,7 +1041,7 @@ int main(int argc, char** argv) {
         }
       }
 
-      float* full = allocT<float>((size_t)n * DD_.D);
+      float* full = decBufs.track(allocT<float>((size_t)n * DD_.D));
       auto scattered = [&](const float* src, int width) {
         float* out = scratch<float>("gate.scatter", (size_t)n * width);
         fill(out, 0, (size_t)n * width * 4);
@@ -1032,14 +1063,25 @@ int main(int argc, char** argv) {
 
     // ---- the autoencoder's encoder ------------------------------------------------------------------------
     if (M.has("e/feats")) {
+      requireLen("e/coorsNm", (size_t)n * 37 * 3, "rfd4p encoder");
+      requireLen("e/atomMask", (size_t)n * 37, "rfd4p encoder");
+      requireLen("e/chainIid", (size_t)n, "rfd4p encoder");
+      requireLen("e/bondCounts", (size_t)n * 370, "rfd4p encoder");
+      requireLen("e/element", (size_t)n * 37, "rfd4p encoder");
+      requireLen("e/charge", (size_t)n * 37, "rfd4p encoder");
+      requireLen("in/tokenType", (size_t)n, "rfd4p encoder");
+      requireLen("in/attnMask", (size_t)n, "rfd4p encoder");
+      requireLen("e/emit", (size_t)n, "rfd4p encoder");
       checkEncoderDims();
       const int na = attnCount;
-      float* ef = allocT<float>((size_t)n * ED_.feat);
+      if (na <= 0 || !attnIdx) die("rfd4p encoder: no attended tokens (na=%d)", na);
+      BufGuard encBufs;
+      float* ef = encBufs.track(allocT<float>((size_t)n * ED_.feat));
       encoderFeatures(n, M.hostF("e/coorsNm"), M.hostF("e/atomMask"), M.hostF("e/chainIid"), M.hostF("e/bondCounts"),
                       M.hostI("e/element"), M.hostI("e/charge"), ef);
       check("encoder feats", "e/feats", ef, (size_t)n * ED_.feat, bound);
-      float* mean = allocT<float>((size_t)na * ED_.latent);
-      float* logScale = allocT<float>((size_t)na * ED_.latent);
+      float* mean = encBufs.track(allocT<float>((size_t)na * ED_.latent));
+      float* logScale = encBufs.track(allocT<float>((size_t)na * ED_.latent));
       encode(ef, attnIdx, na, mean, logScale);
       // 🔴 THE LATENTS ARE EMITTED ROWS ONLY, so the comparison is against the oracle's own emit mask and not
       // the attention's: `emit = attn & supports_local_latent`, and a token that supports no latent has zeros
@@ -1047,7 +1089,7 @@ int main(int argc, char** argv) {
       const float* emit = M.hostF("e/emit");
       std::vector<int> eidx;
       for (int i = 0; i < n; ++i) if (emit[i] != 0) eidx.push_back(i);
-      int* ei = uploadNew(eidx.data(), eidx.size());
+      int* ei = eidx.empty() ? nullptr : encBufs.track(uploadNew(eidx.data(), eidx.size()));
       auto scatterEmitC = [&](const float* src, const char* name) {
         float* out = scratch<float>(std::string("gate.") + name, (size_t)n * ED_.latent);
         fill(out, 0, (size_t)n * ED_.latent * 4);
@@ -1059,7 +1101,12 @@ int main(int argc, char** argv) {
           int k = 0;
           for (int i = 0; i < n; ++i) { if (am[i] == 0) continue; if (emit[i] != 0) within.push_back(k); ++k; }
         }
-        int* wi = uploadNew(within.data(), within.size());
+        if (within.size() != eidx.size())
+          die("rfd4p encoder: e/emit has %zu emitted tokens but only %zu are attended by in/attnMask",
+              eidx.size(), within.size());
+        if (within.empty()) return out;
+        BufGuard scatterBufs;
+        int* wi = scatterBufs.track(uploadNew(within.data(), within.size()));
         gatherRows(src, gathered, wi, within.size(), ED_.latent);
         scatterRows(gathered, out, ei, eidx.size(), ED_.latent);
         return out;
