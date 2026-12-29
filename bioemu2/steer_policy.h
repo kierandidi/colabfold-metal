@@ -8,15 +8,15 @@
 namespace bioemu2_policy {
 
 inline bool parseResamplingGroupSize(const char* raw, int& out, std::string& err) {
-  if (!raw || !*raw || raw[0] == ' ' || raw[0] == '\t' || raw[0] == '+' || raw[0] == '-') {
-    err = std::string("--resampling-group-size expects an integer in [1, 100000], got '") + (raw ? raw : "") + "'";
+  if (!raw || !*raw || raw[0] < '0' || raw[0] > '9') {
+    err = std::string("--resampling-group-size expects an integer in [2, 100000], got '") + (raw ? raw : "") + "'";
     return false;
   }
   errno = 0;
   char* end = nullptr;
   long long v = std::strtoll(raw, &end, 10);
-  if (errno == ERANGE || end == raw || *end != '\0' || v < 1 || v > 100000) {
-    err = std::string("--resampling-group-size expects an integer in [1, 100000], got '") + raw + "'";
+  if (errno == ERANGE || end == raw || *end != '\0' || v < 2 || v > 100000) {
+    err = std::string("--resampling-group-size expects an integer in [2, 100000], got '") + raw + "'";
     return false;
   }
   out = (int)v;
@@ -24,17 +24,28 @@ inline bool parseResamplingGroupSize(const char* raw, int& out, std::string& err
 }
 
 inline bool checkSteeredSamplerConfig(const std::string& sampler, int samples, int resamplingGroupSize,
-                                      std::string& err) {
+                                      std::string& err, bool allowFkc = false) {
+  if (sampler == "edm_fkc" && !allowFkc) {
+    err = "BioEmu2's edm_fkc takes the potentials' gradient back through the denoiser, which this port does not have "
+          "(cuda/bioemu2's vjp.cuh): edm, edm_gd or edm_fk here";
+    return false;
+  }
   if (sampler != "edm" && sampler != "edm_gd" && sampler != "edm_fk" && sampler != "edm_fkc") {
-    err = "BioEmu2 sampler " + sampler + ": edm, edm_gd, edm_fk or edm_fkc";
+    err = allowFkc ? "BioEmu2 sampler " + sampler + ": edm, edm_gd, edm_fk or edm_fkc"
+                   : "BioEmu2 sampler " + sampler + ": edm, edm_gd or edm_fk";
     return false;
   }
-  if (resamplingGroupSize < 0) {
-    err = "invalid --resampling-group-size";
+  if (resamplingGroupSize < 0 || resamplingGroupSize == 1 || resamplingGroupSize > 100000) {
+    err = "--resampling-group-size expects an integer in [2, 100000], got " + std::to_string(resamplingGroupSize);
     return false;
   }
-  if (resamplingGroupSize > 0 && samples > 0 && (sampler == "edm_fk" || sampler == "edm_fkc") &&
-      samples % resamplingGroupSize != 0) {
+  const bool isResampling = (sampler == "edm_fk" || sampler == "edm_fkc");
+  if (resamplingGroupSize > 0 && !isResampling) {
+    err = std::string("--resampling-group-size is only supported with ") +
+          (allowFkc ? "edm_fk or edm_fkc" : "edm_fk") + ", not " + sampler;
+    return false;
+  }
+  if (resamplingGroupSize > 0 && samples > 0 && isResampling && samples % resamplingGroupSize != 0) {
     err = "--resampling-group-size=" + std::to_string(resamplingGroupSize) + " must divide --samples=" +
           std::to_string(samples);
     return false;

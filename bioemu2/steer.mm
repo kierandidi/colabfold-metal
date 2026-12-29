@@ -142,7 +142,18 @@ std::vector<std::vector<float>> steeredFold(const Denoiser& d, const SamplerSett
       for (int k = 0; k < b; ++k) for (size_t i = 0; i < per; ++i) hx[per * k + i] = (float)xs[p0 + k][i];
       if (c) {
         float* hc = (float*)host(dc);
-        for (int k = 0; k < b; ++k) for (size_t i = 0; i < per; ++i) hc[per * k + i] = (float)(*c)[p0 + k][i];
+        for (int k = 0; k < b; ++k) {
+          for (int a = 0; a < N; ++a) {
+            const size_t base = (size_t)a * 3;
+            if (mask[a]) {
+              hc[per * k + base]     = (float)(*c)[p0 + k][base];
+              hc[per * k + base + 1] = (float)(*c)[p0 + k][base + 1];
+              hc[per * k + base + 2] = (float)(*c)[p0 + k][base + 2];
+            } else {
+              hc[per * k + base] = hc[per * k + base + 1] = hc[per * k + base + 2] = 0.f;
+            }
+          }
+        }
       }
       denoise(d, dx, (float)sigma, dd, c ? dc : nullptr, b);
       mt::sync();
@@ -155,14 +166,20 @@ std::vector<std::vector<float>> steeredFold(const Denoiser& d, const SamplerSett
   SteerSettings so;
   so.steps = ss.steps; so.stepScale = ss.stepScale; so.noiseScale = ss.noiseScale; so.gamma0 = ss.gamma0; so.gammaMin = ss.gammaMin;
   so.resamplingInterval = sampler == "edm_fk" ? 3 : 0;
-  so.groupSize = resamplingGroupSize;
+  so.groupSize = sampler == "edm_fk" ? resamplingGroupSize : 0;
+  struct SteerTimesGuard {
+    ~SteerTimesGuard() { STEER_TIMES = {}; }
+  } steerTimesGuard;
   const double t0 = now();
+  // steeredSample writes the resampled/permuted companions back into `comp`, which we discard here.
+  // That is valid ONLY under checkSteeredPropagation's chain <= 1 invariant for resampling samplers
+  // (all particles start from the same centred x0, so every companion is identical). Lifting chain > 1
+  // for resampling samplers would require returning the permuted companion / trajectory ancestor map.
   Particles x = steeredSample(denoiser, t, mask, n, draws, so, specs, companions ? &comp : nullptr);
   const double total = (now() - t0) * 1e3;
   printf("steered (%s, %zu potentials): the denoiser %.1f ms, the host %.1f ms (FK energies %.1f, guidance %.1f,"
          " realignment %.1f)\n", sampler.c_str(), specs.size(), denoiseMs, total - denoiseMs, STEER_TIMES.energies,
          STEER_TIMES.guidance, STEER_TIMES.align);
-  STEER_TIMES = {};
   std::vector<float> fmask(mask.begin(), mask.end());
   std::vector<std::vector<float>> out;
   out.reserve(x.size());

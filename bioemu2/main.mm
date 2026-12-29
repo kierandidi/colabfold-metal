@@ -30,7 +30,6 @@ double ms(double t0) { return (now() - t0) * 1e3; }
 
 struct Opts { std::string dir, oracle, out = "fold.pdb", frames, sampler = "edm", potentials; uint64_t seed = 0;
               int samples = 5, steps = 200, passes = 4, resamplingGroupSize = 0;
-              std::string resamplingGroupSizeErr;
               bool defaults = false, samplesGiven = false, seedGiven = false;   // --defaults: the vendor CLI's 8 samples where unset
               double stepScale = -1; bool profile = false; };
 
@@ -134,6 +133,21 @@ int foldInput(const Opts& given) {
   D_ = {T, N, S, (int)M.meta("meta/n_valid_rows")};
   const bool equilibrium = M.meta("meta/mode") == 1;
   const int chain = (int)M.meta("meta/propagation_steps", 0);
+  if (chain < 0) {
+    fprintf(stderr, "Error: BioEmu2: invalid meta/propagation_steps=%d\n", chain);
+    return 1;
+  }
+  if (o.samples > 0 && o.sampler != "edm") {
+    std::string err;
+    if (!bioemu2_policy::checkSteeredPropagation(o.sampler, chain, err)) {
+      fprintf(stderr, "Error: %s\n", err.c_str());
+      return 1;
+    }
+  }
+  if (o.samples > 0 && chain > 0 && (N <= 0 || !M.has("x0") || M.len("x0") != (size_t)N * 3)) {
+    fprintf(stderr, "Error: BioEmu2: missing or wrong-length x0 for propagation\n");
+    return 1;
+  }
   const int real = (int)M.meta("meta/real_atoms");
   {   // the real atoms first, the padding after them - what the oracle's and the output's atom order assume
     const int* pad = M.hostI("atom_pad_mask");
@@ -184,12 +198,17 @@ int foldInput(const Opts& given) {
     ss.stepScale = o.stepScale > 0 ? o.stepScale : equilibrium || chain ? 1.0 : 1.5;
     std::vector<std::vector<float>> out;
     if (o.sampler != "edm") {
-      std::string err;
-      if (!bioemu2_policy::checkSteeredPropagation(o.sampler, chain, err)) {
-        fprintf(stderr, "Error: %s\n", err.c_str());
-        freeDenoiser(d);
-        return 1;
-      }
+      bool steeredOk = false;
+      struct SteeredCleanup {
+        bool& ok; Denoiser& d; float*& sInputs; float*& s; float*& z;
+        ~SteeredCleanup() {
+          if (ok) return;
+          mt::sync();
+          freeDenoiser(d);
+          for (float** p : {&sInputs, &s, &z}) if (*p) { mt::release(*p); *p = nullptr; }
+          mt::releaseScratch();
+        }
+      } steeredCleanup{steeredOk, d, sInputs, s, z};
       try {
         if (chain) {
           std::vector<float> x0(M.hostF("x0"), M.hostF("x0") + (size_t)N * 3);
@@ -198,9 +217,9 @@ int foldInput(const Opts& given) {
         } else {
           out = steeredFold(d, ss, o.sampler, o.potentials, o.seed, o.samples, o.resamplingGroupSize);
         }
+        steeredOk = true;
       } catch (const std::exception& e) {
         fprintf(stderr, "Error: %s\n", e.what());
-        freeDenoiser(d);
         return 1;
       }
     } else if (chain) {
@@ -250,8 +269,9 @@ int foldInput(const Opts& given) {
   return 0;
 }
 
-// a fold's own flags, the command line's and a served job's alike (false: not one of them)
-bool flagInto(const std::string& f, Opts& o) {
+// a fold's own flags, the command line's and a served job's alike: 1 taken, 0 not one of them, -1 refused (its
+// sentence printed)
+int flagInto(const std::string& f, Opts& o) {
   if (!f.compare(0, 6, "--out=")) o.out = f.substr(6);
   else if (!f.compare(0, 7, "--seed=")) { o.seed = strtoull(f.c_str() + 7, nullptr, 10); o.seedGiven = true; }
   else if (!f.compare(0, 8, "--steps=")) o.steps = atoi(f.c_str() + 8);
@@ -262,25 +282,23 @@ bool flagInto(const std::string& f, Opts& o) {
   else if (!f.compare(0, 10, "--sampler=")) o.sampler = f.substr(10);
   else if (!f.compare(0, 13, "--potentials=")) o.potentials = f.substr(13);
   else if (!f.compare(0, 24, "--resampling-group-size=")) {
-    o.resamplingGroupSizeErr.clear();
-    if (!bioemu2_policy::parseResamplingGroupSize(f.c_str() + 24, o.resamplingGroupSize, o.resamplingGroupSizeErr))
-      o.resamplingGroupSize = -1;
+    std::string err;
+    if (!bioemu2_policy::parseResamplingGroupSize(f.c_str() + 24, o.resamplingGroupSize, err)) {
+      fprintf(stderr, "Error: %s\n", err.c_str());
+      return -1;
+    }
   }
   else if (!f.compare(0, 9, "--frames=")) o.frames = f.substr(9);
-  else return false;
-  return true;
+  else return 0;
+  return 1;
 }
 // a sampler this port has, said by name otherwise (refused, not folded as though it had not been asked)
 // (and --defaults, applied here once every flag is read: the vendor CLI's --num-samples 8 - its edm sampler, 200 steps
 // and 4 passes are this port's already; cpp/featurise/run_defaults.h and cuda's bioemu2 likewise)
 bool samplerRefused(Opts& o) {
   if (o.defaults && !o.samplesGiven) o.samples = 8;
-  if (!o.resamplingGroupSizeErr.empty()) {
-    fprintf(stderr, "Error: %s\n", o.resamplingGroupSizeErr.c_str());
-    return true;
-  }
   std::string err;
-  if (!bioemu2_policy::checkSteeredSamplerConfig(o.sampler, o.samples, o.resamplingGroupSize, err)) {
+  if (!bioemu2_policy::checkSteeredSamplerConfig(o.sampler, o.samples, o.resamplingGroupSize, err, /*allowFkc=*/false)) {
     fprintf(stderr, "Error: %s\n", err.c_str());
     return true;
   }
@@ -323,7 +341,7 @@ int foldMain(int argc, char** argv) {
     else if (!strncmp(a, "--wait-input", 12)) waitInput = true;   // (the featuriser still writing the input: standalone.h)
     else if (!strncmp(a, "--serve=", 8)) serveDir = a + 8;
     else if (!strncmp(a, "--oracle=", 9)) o.oracle = a + 9;
-    else if (flagInto(a, o)) {}
+    else if (int r = flagInto(a, o)) { if (r < 0) return 1; }
     // (the float32 reference arm: what --oracle's float32 dump holds; --exact is the shared front end's name for it)
     else if (!strcmp(a, "--f32") || !strcmp(a, "--exact")) { HALF = false; exact |= !strcmp(a, "--exact"); }
     else if (!strcmp(a, "--profile")) o.profile = true;     // (every labelled dispatch timed: proportions, not speed)
@@ -356,8 +374,14 @@ int foldMain(int argc, char** argv) {
     // each job its input directory and its flags
     serveJobs("bioemu2", serveDir, [&](const std::string& input, const std::vector<std::string>& flags) {
       Opts j = o; j.dir = input; j.out = "fold.pdb"; j.oracle.clear(); j.frames.clear();
-      for (auto& f : flags)
-        if (!flagInto(f, j)) { fprintf(stderr, "Error: a BioEmu2 job's flag %s is not one this port reads\n", f.c_str()); return 1; }
+      bool jobSetGroupSize = false;
+      for (auto& f : flags) {
+        if (!f.compare(0, 24, "--resampling-group-size=")) jobSetGroupSize = true;
+        const int r = flagInto(f, j);
+        if (r < 0) return 1;
+        if (!r) { fprintf(stderr, "Error: a BioEmu2 job's flag %s is not one this port reads\n", f.c_str()); return 1; }
+      }
+      if (!jobSetGroupSize && j.sampler != "edm_fk" && j.sampler != "edm_fkc") j.resamplingGroupSize = 0;
       if (samplerRefused(j)) return 1;
       if (j.steps < 2) { fprintf(stderr, "Error: BioEmu2 samples with at least 2 steps, got %d\n", j.steps); return 1; }
       M.loadInput(input);

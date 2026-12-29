@@ -148,6 +148,8 @@ std::vector<std::vector<std::vector<float>>> propagate(const Denoiser& d, const 
   return frames;
 }
 
+// Steered propagation: chain lag-time steps from x0 with companion conditioning. Multi-step propagation (chain > 1)
+// with resampling samplers is refused up front by bioemu2_policy::checkSteeredPropagation.
 std::vector<std::vector<std::vector<float>>> propagateSteered(const Denoiser& d, const SamplerSettings& s,
                                                               const std::string& sampler, const std::string& potentials,
                                                               uint64_t seed, int n, int chain, const std::vector<float>& x0,

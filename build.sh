@@ -145,3 +145,11 @@ for port in "${ports[@]}"; do
   mv "$here/cf-$port.building" "$here/cf-$port"
   echo "built cf-$port"
 done
+
+for port in "${ports[@]}"; do
+  if [ "$port" = bioemu2 ] && [ -f "$here/tests/bioemu2_steer_policy_test.cpp" ]; then
+    clang++ -std=c++17 -O2 -Wall -Wextra -Werror -I "$here/bioemu2" \
+      "$here/tests/bioemu2_steer_policy_test.cpp" -o "$build/bioemu2_steer_policy_test"
+    "$build/bioemu2_steer_policy_test"
+  fi
+done
