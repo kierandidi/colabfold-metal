@@ -155,22 +155,54 @@ void Model::swapPrefix(const std::string& to, const std::string& from) {
   // batch.bondMatrix, a name the job's index never held: unloadInput left it in the table, pointing into a released
   // buffer, and a resident server's next job with a bond died "batch.bondMatrix is in two places". The moved names
   // are kept (swapMoved) and put back first.
-  auto swapIn = [&](auto& m, std::set<std::string>& moved) {
-    std::set<std::string> back; back.swap(moved);
-    for (auto& k : back) {
-      auto a = m.find(to + k);
-      if (a != m.end() && !m.count(from + k)) { m[from + k] = a->second; m.erase(a); }
+  auto exchangeKey = [](auto& m, const std::string& ka, const std::string& kb) {
+    auto a = m.find(ka), b = m.find(kb);
+    if (a != m.end() && b != m.end()) std::swap(a->second, b->second);
+    else if (a != m.end()) { m[kb] = std::move(a->second); m.erase(a); }
+    else if (b != m.end()) { m[ka] = std::move(b->second); m.erase(b); }
+  };
+  {
+    std::set<std::string> back; back.swap(swapMovedT);
+    for (const auto& k : back) {
+      const std::string ka = to + k, kb = from + k;
+      if (t.count(ka) && !t.count(kb)) exchangeKey(t, ka, kb);
     }
     std::vector<std::string> keys;
-    for (auto& [name, v] : m)
-      if (!name.compare(0, from.size(), from) && !back.count(name.substr(from.size()))) keys.push_back(name.substr(from.size()));
-    for (auto& k : keys) {
-      auto a = m.find(to + k), b = m.find(from + k);
-      if (a == m.end()) { m[to + k] = b->second; m.erase(b); moved.insert(k); }
-      else std::swap(a->second, b->second);
+    for (const auto& kv : t)
+      if (!kv.first.compare(0, from.size(), from) && !back.count(kv.first.substr(from.size())))
+        keys.push_back(kv.first.substr(from.size()));
+    for (const auto& k : keys) {
+      const std::string ka = to + k, kb = from + k;
+      if (!t.count(ka)) swapMovedT.insert(k);
+      exchangeKey(t, ka, kb);
     }
-  };
-  swapIn(t, swapMovedT); swapIn(metaV, swapMovedM); swapIn(metaRaw, swapMovedMRaw);
+  }
+  {
+    auto hasMeta = [&](const std::string& name) { return metaV.count(name) || metaRaw.count(name); };
+    std::set<std::string> back; back.swap(swapMovedM);
+    for (const auto& k : back) {
+      const std::string ka = to + k, kb = from + k;
+      if (hasMeta(ka) && !hasMeta(kb)) {
+        exchangeKey(metaV, ka, kb);
+        exchangeKey(metaRaw, ka, kb);
+      }
+    }
+    std::set<std::string> keys;
+    for (const auto& kv : metaRaw)
+      if (!kv.first.compare(0, from.size(), from) && !back.count(kv.first.substr(from.size())))
+        keys.insert(kv.first.substr(from.size()));
+    for (const auto& kv : metaV)
+      if (!kv.first.compare(0, from.size(), from) && !back.count(kv.first.substr(from.size())))
+        keys.insert(kv.first.substr(from.size()));
+    for (const auto& k : keys) {
+      const std::string ka = to + k, kb = from + k;
+      if (!hasMeta(ka)) swapMovedM.insert(k);
+      exchangeKey(metaV, ka, kb);
+      exchangeKey(metaRaw, ka, kb);
+    }
+  }
+  if (!swapMovedT.empty() || !swapMovedM.empty()) { swapTo = to; swapFrom = from; }
+  else { swapTo.clear(); swapFrom.clear(); }
 }
 void Model::dropFloatCopies(const std::string& prefix) {
   for (auto& [name, x] : t)
@@ -631,7 +663,8 @@ void Model::loadInput(const std::string& dir) {
     size_t prevNames;
     std::vector<std::string> addedTensors;
     std::set<std::string> touchedMeta;
-    std::vector<std::string> addedMeta;
+    std::vector<std::string> addedMetaV;
+    std::vector<std::string> addedMetaRaw;
     std::vector<std::pair<std::string, double>> savedMetaV;
     std::vector<std::pair<std::string, std::string>> savedMetaRaw;
     bool committed = false;
@@ -640,13 +673,14 @@ void Model::loadInput(const std::string& dir) {
       closeFd();
       if (committed) return;
       for (const auto& name : addedTensors) self.t.erase(name);
-      for (const auto& name : addedMeta) { self.metaV.erase(name); self.metaRaw.erase(name); }
+      for (const auto& name : addedMetaV) self.metaV.erase(name);
+      for (const auto& name : addedMetaRaw) self.metaRaw.erase(name);
       for (const auto& kv : savedMetaV) self.metaV[kv.first] = kv.second;
       for (const auto& kv : savedMetaRaw) self.metaRaw[kv.first] = kv.second;
       self.inputNames.resize(prevNames);
       if (buf) release(buf);
     }
-  } guard{*this, fd, nullptr, inputNames.size(), {}, {}, {}, {}, {}, false};
+  } guard{*this, fd, nullptr, inputNames.size(), {}, {}, {}, {}, {}, {}, false};
   struct stat st;
   if (fstat(fd, &st) != 0 || st.st_size < 0) die("cannot stat %s/model.bin", dir.c_str());
   size_t bytes = (size_t)st.st_size;
@@ -679,15 +713,18 @@ void Model::loadInput(const std::string& dir) {
     if (hdr == 0) continue;
     if (hdr < 0) die("%s/model.idx: malformed line '%s'", dir.c_str(), line.c_str());
     if (kind == 'm') {
-      std::string raw; double v = 0.0;
-      if (!parseMetaValueFromStream(ls, raw, v))
+      std::string raw;
+      if (!parseMetaTokenFromStream(ls, raw))
         die("%s/model.idx: invalid metadata line for %s", dir.c_str(), name.c_str());
       if (guard.touchedMeta.insert(name).second) {
         if (auto it = metaV.find(name); it != metaV.end()) guard.savedMetaV.push_back(*it);
-        else guard.addedMeta.push_back(name);
+        else guard.addedMetaV.push_back(name);
         if (auto it = metaRaw.find(name); it != metaRaw.end()) guard.savedMetaRaw.push_back(*it);
+        else guard.addedMetaRaw.push_back(name);
       }
-      metaV[name] = v;
+      double v = 0.0;
+      if (parseMetaDouble(raw, v)) metaV[name] = v;
+      else metaV.erase(name);
       metaRaw[name] = raw;
       inputNames.push_back(name);
       continue;
@@ -711,12 +748,36 @@ void Model::loadInput(const std::string& dir) {
   guard.committed = true;
 }
 void Model::unloadInput() {
-  for (auto& n : inputNames) {
-    auto it = t.find(n);
+  auto eraseTensor = [&](const std::string& name) {
+    auto it = t.find(name);
     if (it != t.end()) {
       if (it->second.f16) release(it->second.f16);     // (made on demand from the input's float32)
       t.erase(it);
     }
+  };
+  if (!swapMovedT.empty() || !swapMovedM.empty()) {
+    std::set<std::string> names(inputNames.begin(), inputNames.end());
+    for (auto it = swapMovedT.begin(); it != swapMovedT.end();) {
+      if (names.count(swapFrom + *it)) {
+        eraseTensor(swapTo + *it);
+        it = swapMovedT.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (auto it = swapMovedM.begin(); it != swapMovedM.end();) {
+      if (names.count(swapFrom + *it)) {
+        metaV.erase(swapTo + *it);
+        metaRaw.erase(swapTo + *it);
+        it = swapMovedM.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    if (swapMovedT.empty() && swapMovedM.empty()) { swapTo.clear(); swapFrom.clear(); }
+  }
+  for (auto& n : inputNames) {
+    eraseTensor(n);
     metaV.erase(n);
     metaRaw.erase(n);
   }

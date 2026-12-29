@@ -36,10 +36,14 @@ inline int parseRecordHeader(std::istream& ls, char& kind, std::string& name) {
 }
 
 // Parse the single value token of a `m <name> <val>` metadata line, rejecting missing or extra tokens.
-inline bool parseMetaValueFromStream(std::istream& ls, std::string& raw, double& out) {
+inline bool parseMetaTokenFromStream(std::istream& ls, std::string& raw) {
   std::string extra;
-  if (!(ls >> raw) || (ls >> extra)) return false;
-  return parseMetaDouble(raw, out);
+  return static_cast<bool>(ls >> raw) && !(ls >> extra);
+}
+
+// Parse a strictly numeric `m <name> <val>` metadata line (used by weight walks).
+inline bool parseMetaValueFromStream(std::istream& ls, std::string& raw, double& out) {
+  return parseMetaTokenFromStream(ls, raw) && parseMetaDouble(raw, out);
 }
 
 // Overflow-free bounds check for a 32-bit-word tensor slice [off, off + n) inside `bytes`.
@@ -118,7 +122,7 @@ class Model {
   // every entry `from<k>` exchanged with `to<k>` (moved where there is no `to<k>`): one batch put in place of another
   // (OpenDDE's structural tokens: sbatch.* for batch.* and back)
   void swapPrefix(const std::string& to, const std::string& from);
-  std::set<std::string> swapMovedT, swapMovedM, swapMovedMRaw;     // (what the last swapPrefix moved for want of a `to<k>`: put back by the next)
+  std::set<std::string> swapMovedT, swapMovedM;     // (what the last swapPrefix moved for want of a `to<k>`: put back by the next)
   // the float32 copies of half tensors made on demand: dropped (a stage that read them is done)
   void dropFloatCopies(const std::string& prefix);
   // the weights whose names `want` picks and whose every element is exactly zero (a NaN is not zero): read on the host
@@ -140,6 +144,7 @@ class Model {
   std::map<std::string, void*> derivedW;
   std::vector<void*> inputBuffers;
   std::vector<std::string> inputNames;
+  std::string swapTo, swapFrom;
   uint64_t inputGen = 0;
   size_t weightHeld = 0;
 };
