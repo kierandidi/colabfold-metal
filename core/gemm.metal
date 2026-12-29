@@ -997,26 +997,27 @@ kernel void lf_gemm_dual(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threadg
       continue;
     }
     const int jr = j + sm;
-    if (jr >= g.n) continue;
     _Pragma("clang loop unroll(full)")
     for (int b = 0; b < FC; ++b) {
       const int i = i0 + sc + b * 8;
       simdgroup_half8x8 vm;
       simdgroup_load(vm, Vs + (sr + a * 8) * WROW + sc + b * 8, WROW);
-      thread auto& eg = acc[a][b].thread_elements();
-      thread auto& ev = vm.thread_elements();
-      _Pragma("clang loop unroll(full)")
-      for (int t = 0; t < 2; ++t) {
-        const int ic = i + sn + t;
-        const float gval = eg[t] + bg2[b][t];
-        const float res = lf_ldf(C + (ulong)jr * g.ldc + ic) + (float)ev[t] * (1.f / (1.f + exp(-gval)));
-        if constexpr (metal::is_same_v<TC, half>) {
-          const half hv = (half)clamp(res, -65504.f, 65504.f);
-          D[(ulong)jr * g.ldd + ic] = hv;
-          if constexpr (LN) eg[t] = (float)hv;
-        } else {
-          D[(ulong)jr * g.ldd + ic] = res;
-          if constexpr (LN) eg[t] = res;
+      if (jr < g.n) {
+        thread auto& eg = acc[a][b].thread_elements();
+        thread auto& ev = vm.thread_elements();
+        _Pragma("clang loop unroll(full)")
+        for (int t = 0; t < 2; ++t) {
+          const int ic = i + sn + t;
+          const float gval = eg[t] + bg2[b][t];
+          const float res = lf_ldf(C + (ulong)jr * g.ldc + ic) + (float)ev[t] * (1.f / (1.f + exp(-gval)));
+          if constexpr (metal::is_same_v<TC, half>) {
+            const half hv = (half)clamp(res, -65504.f, 65504.f);
+            D[(ulong)jr * g.ldd + ic] = hv;
+            if constexpr (LN) eg[t] = (float)hv;
+          } else {
+            D[(ulong)jr * g.ldd + ic] = res;
+            if constexpr (LN) eg[t] = res;
+          }
         }
       }
     }
